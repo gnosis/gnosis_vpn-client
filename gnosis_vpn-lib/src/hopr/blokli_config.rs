@@ -15,6 +15,9 @@ const DEFAULT_CONNECTION_SYNC_TIMEOUT: Duration = Duration::from_secs(120);
 /// Only looked up while DNS is still open, so a slow answer is a broken resolver.
 const DEFAULT_RESOLVE_TIMEOUT: Duration = Duration::from_secs(3);
 
+/// Default tolerance for sync, in percentage of the total expected account and channel updates.
+const DEFAULT_SYNC_TOLERANCE: usize = 100;
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct BlokliConfig {
     pub connection_sync_timeout: Duration,
@@ -44,9 +47,7 @@ impl Default for BlokliConfig {
     fn default() -> Self {
         Self {
             connection_sync_timeout: DEFAULT_CONNECTION_SYNC_TIMEOUT,
-            // Edge client uses lower tolerance than full nodes (default 90%) because
-            // its blokli index typically covers only a fraction of all on-chain accounts.
-            sync_tolerance: 50,
+            sync_tolerance: DEFAULT_SYNC_TOLERANCE,
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
             resolve_timeout: DEFAULT_RESOLVE_TIMEOUT,
         }
