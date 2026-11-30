@@ -33,21 +33,12 @@ docker-build-pix-test: build-pix-test
     cp -f result-pix-test/bin/gnosis_vpn-root result-pix-test/bin/gnosis_vpn-worker result-pix-test/bin/gnosis_vpn-ctl docker/
     docker build --platform linux/x86_64 -t gnosis_vpn-client:pix-test docker/
 
-# build docker image (ARM64)
-docker-build-arm64: build-arm64
-    #!/usr/bin/env bash
-    set -o errexit -o nounset -o pipefail
-
-    cp -f result/bin/gnosis_vpn-root result/bin/gnosis_vpn-worker result/bin/gnosis_vpn-ctl docker/
-    docker build --platform linux/arm64 -t gnosis_vpn-client:arm64 docker/
-
-# run docker container detached; CONFIG_DIR must hold client.toml (+ the geoip db its geoip_db points at), GNOSISVPN_HOPR_BLOKLI_URL must be set; IDENTITY_DIR (hopr.id + hopr.pass) needs NETWORK
 # see gnosis_vpn-testenv's client-start for a full example against a live cluster
+# run docker container detached; CONFIG_DIR must hold client.toml plus the files its geoip_db and curvy_zk_dir point at, GNOSISVPN_HOPR_BLOKLI_URL must be set; IDENTITY_DIR (hopr.id + hopr.pass) needs NETWORK
 docker-run:
     #!/usr/bin/env bash
     set -o errexit -o nounset -o pipefail
 
-    log_level=$(if [ "${RUST_LOG:-}" = "" ]; then echo info; else echo "${RUST_LOG}"; fi)
     config_dir="${CONFIG_DIR:?CONFIG_DIR must point at a directory containing client.toml}"
     blokli_url="${GNOSISVPN_HOPR_BLOKLI_URL:?GNOSISVPN_HOPR_BLOKLI_URL must be set; the client ships no default}"
 
@@ -58,7 +49,7 @@ docker-run:
     fi
 
     docker run --detach --rm \
-        --env RUST_LOG=${log_level} \
+        --env RUST_LOG="${RUST_LOG:-info}" \
         --env GNOSISVPN_CONFIG_PATH=/config/client.toml \
         --env GNOSISVPN_HOPR_BLOKLI_URL="${blokli_url}" \
         --volume "${config_dir}:/config:ro" \
@@ -75,6 +66,7 @@ docker-stop:
 docker-enter:
     docker exec --interactive --tty gnosis_vpn-client sh
 
+# run system tests against a live network; CI calls this with SYSTEM_TEST_* set
 system-tests test_binary="gnosis_vpn-system_tests":
     #!/usr/bin/env bash
     set -euo pipefail
@@ -123,7 +115,7 @@ system-tests test_binary="gnosis_vpn-system_tests":
     echo "  worker:    ${SYSTEM_TEST_WORKER_BINARY}"
     echo "=========================="
 
-    # Refresh the sudo credential timestamp to avoid password prompt by expiration during long builds
+    # Refresh the sudo credential timestamp so it does not expire during the run
     sudo -v
 
     # Stands in for the desktop user, since the worker runs as whoever starts the client
@@ -133,7 +125,6 @@ system-tests test_binary="gnosis_vpn-system_tests":
     # The worker's per-user, per-network identity directory
     worker_network_dir="${worker_home}/.local/share/gnosisvpn/networks/${SYSTEM_TEST_NETWORK}"
     config_dir="/etc/gnosisvpn"
-    runtime_dir="/run/gnosisvpn"
     worker_binary="${worker_home}/gnosis_vpn-worker"
     ctl_binary="${worker_home}/gnosis_vpn-ctl"
 
@@ -149,17 +140,7 @@ system-tests test_binary="gnosis_vpn-system_tests":
         echo "INFO: User '${worker_user}' already exists"
     fi
 
-    # Verify that the worker user's home directory can be resolved
-    res_worker_home="$(getent passwd "${worker_user}" | cut -d: -f6)"
-    if [ -z "${res_worker_home}" ]; then
-        echo "Failed to resolve home for user ${worker_user}" >&2
-        exit 1
-    else
-        echo "Resolved home for user ${worker_user}: ${res_worker_home}"
-    fi
-
-    # Create worker home directory
-    sudo mkdir -p "${worker_network_dir}" "${config_dir}" "${runtime_dir}"
+    sudo mkdir -p "${worker_network_dir}" "${config_dir}"
 
     # The country database the installer ships, at the path the network config names
     geoip_tmp="$(mktemp)"
@@ -190,4 +171,4 @@ system-tests test_binary="gnosis_vpn-system_tests":
     sudo chmod 0755 "${worker_binary}" "${ctl_binary}"
 
     # Run the test binary with the appropriate environment variables
-    sudo CARGO_BIN_EXE_GNOSIS_VPN_ROOT="${SYSTEM_TEST_ROOT_BINARY}" CARGO_BIN_EXE_GNOSIS_VPN_WORKER="${worker_binary}" CARGO_BIN_EXE_GNOSIS_VPN_CTL="${ctl_binary}" SYSTEM_TEST_WORKER_USER="${worker_user}" GNOSISVPN_WORKER_BINARY="${worker_binary}" GNOSISVPN_FORCE_STATIC_ROUTING="true" RUST_LOG="debug" {{ test_binary }} --blokliUrl "${blokli_url}" "${expected_exits_args[@]}" "${pix_args[@]}"
+    sudo CARGO_BIN_EXE_GNOSIS_VPN_ROOT="${SYSTEM_TEST_ROOT_BINARY}" CARGO_BIN_EXE_GNOSIS_VPN_CTL="${ctl_binary}" SYSTEM_TEST_WORKER_USER="${worker_user}" GNOSISVPN_WORKER_BINARY="${worker_binary}" RUST_LOG="debug" {{ test_binary }} --blokliUrl "${blokli_url}" "${expected_exits_args[@]}" "${pix_args[@]}"
