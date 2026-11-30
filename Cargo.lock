@@ -3405,7 +3405,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c54e03a951783e8b327515db3f2a2fd0e3bed362a96b066f341ce66ed49b4ead"
 dependencies = [
  "data-encoding",
- "syn 1.0.109",
+ "syn 3.0.6",
 ]
 
 [[package]]
@@ -3709,7 +3709,7 @@ dependencies = [
 [[package]]
 name = "edgli"
 version = "5.3.1"
-source = "git+https://github.com/hoprnet/edge-client.git?branch=main#a5c2e1a55d9fa83226baab7ba8ea6af9d7cb826e"
+source = "git+https://github.com/hoprnet/edge-client.git?branch=main#c24beaddc85a5d8f946c9e9a94f2d437091702ec"
 dependencies = [
  "anyhow",
  "async-signal",
@@ -5009,7 +5009,7 @@ dependencies = [
 [[package]]
 name = "hopr-crypto-packet"
 version = "2.4.0"
-source = "git+https://github.com/hoprnet/hoprnet?branch=master#470809c2e8a232feb9a3006f970e92e4cdcd8148"
+source = "git+https://github.com/hoprnet/hoprnet?branch=master#2cebf2ca94b3208fc403ea89713fb73dc5d84ddf"
 dependencies = [
  "bimap",
  "bytes",
@@ -5048,7 +5048,7 @@ dependencies = [
 [[package]]
 name = "hopr-lib"
 version = "5.0.0-rc.6"
-source = "git+https://github.com/hoprnet/hoprnet?branch=master#470809c2e8a232feb9a3006f970e92e4cdcd8148"
+source = "git+https://github.com/hoprnet/hoprnet?branch=master#2cebf2ca94b3208fc403ea89713fb73dc5d84ddf"
 dependencies = [
  "anyhow",
  "async-broadcast",
@@ -5082,16 +5082,16 @@ dependencies = [
 
 [[package]]
 name = "hopr-network-graph"
-version = "0.13.0"
+version = "0.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0d4f9e796207f6ea3812f22b7c4f16a33d0d5fbadc086e5f5d8765f00b5e017a"
+checksum = "c44e43f615146382121293ebfe6f19d47246e0bf82c8a78c4e853d9404cbf940"
 dependencies = [
  "anyhow",
  "bimap",
  "futures",
  "futures-time",
  "hopr-api",
- "hopr-utilities 0.20.0",
+ "hopr-utilities 0.21.0",
  "humantime-serde",
  "indexmap 2.14.2",
  "lazy_static",
@@ -5110,7 +5110,7 @@ dependencies = [
 [[package]]
 name = "hopr-protocol-app"
 version = "1.3.0"
-source = "git+https://github.com/hoprnet/hoprnet?branch=master#470809c2e8a232feb9a3006f970e92e4cdcd8148"
+source = "git+https://github.com/hoprnet/hoprnet?branch=master#2cebf2ca94b3208fc403ea89713fb73dc5d84ddf"
 dependencies = [
  "bytes",
  "hopr-crypto-packet",
@@ -5123,7 +5123,7 @@ dependencies = [
 [[package]]
 name = "hopr-protocol-hopr"
 version = "6.6.0"
-source = "git+https://github.com/hoprnet/hoprnet?branch=master#470809c2e8a232feb9a3006f970e92e4cdcd8148"
+source = "git+https://github.com/hoprnet/hoprnet?branch=master#2cebf2ca94b3208fc403ea89713fb73dc5d84ddf"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5153,7 +5153,7 @@ dependencies = [
 [[package]]
 name = "hopr-protocol-pix"
 version = "0.3.1"
-source = "git+https://github.com/hoprnet/hoprnet?branch=master#470809c2e8a232feb9a3006f970e92e4cdcd8148"
+source = "git+https://github.com/hoprnet/hoprnet?branch=master#2cebf2ca94b3208fc403ea89713fb73dc5d84ddf"
 dependencies = [
  "ahash",
  "auto_impl",
@@ -5176,7 +5176,7 @@ dependencies = [
 [[package]]
 name = "hopr-protocol-session"
 version = "2.0.0"
-source = "git+https://github.com/hoprnet/hoprnet?branch=master#470809c2e8a232feb9a3006f970e92e4cdcd8148"
+source = "git+https://github.com/hoprnet/hoprnet?branch=master#2cebf2ca94b3208fc403ea89713fb73dc5d84ddf"
 dependencies = [
  "aquamarine",
  "asynchronous-codec",
@@ -5207,7 +5207,7 @@ dependencies = [
 [[package]]
 name = "hopr-protocol-start"
 version = "4.1.1"
-source = "git+https://github.com/hoprnet/hoprnet?branch=master#470809c2e8a232feb9a3006f970e92e4cdcd8148"
+source = "git+https://github.com/hoprnet/hoprnet?branch=master#2cebf2ca94b3208fc403ea89713fb73dc5d84ddf"
 dependencies = [
  "aquamarine",
  "flagset",
@@ -5222,9 +5222,9 @@ dependencies = [
 
 [[package]]
 name = "hopr-strategy"
-version = "10.0.0"
+version = "11.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9167bd6bae8491fd7ec93f9b12a58a07059be4bf489b2d91b186703437b82205"
+checksum = "699737cef8428049a72b2672a9f18bdb1ff8f97857fdbd4bf340ff4d63423e55"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5293,7 +5293,7 @@ dependencies = [
 [[package]]
 name = "hopr-transport"
 version = "0.54.4"
-source = "git+https://github.com/hoprnet/hoprnet?branch=master#470809c2e8a232feb9a3006f970e92e4cdcd8148"
+source = "git+https://github.com/hoprnet/hoprnet?branch=master#2cebf2ca94b3208fc403ea89713fb73dc5d84ddf"
 dependencies = [
  "ahash",
  "anyhow",
@@ -5342,7 +5342,7 @@ dependencies = [
 [[package]]
 name = "hopr-transport-mixer"
 version = "1.0.0"
-source = "git+https://github.com/hoprnet/hoprnet?branch=master#470809c2e8a232feb9a3006f970e92e4cdcd8148"
+source = "git+https://github.com/hoprnet/hoprnet?branch=master#2cebf2ca94b3208fc403ea89713fb73dc5d84ddf"
 dependencies = [
  "futures",
  "futures-timer",
@@ -5385,7 +5385,7 @@ dependencies = [
 [[package]]
 name = "hopr-transport-probe"
 version = "0.9.0"
-source = "git+https://github.com/hoprnet/hoprnet?branch=master#470809c2e8a232feb9a3006f970e92e4cdcd8148"
+source = "git+https://github.com/hoprnet/hoprnet?branch=master#2cebf2ca94b3208fc403ea89713fb73dc5d84ddf"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5412,7 +5412,7 @@ dependencies = [
 [[package]]
 name = "hopr-transport-session"
 version = "0.38.1"
-source = "git+https://github.com/hoprnet/hoprnet?branch=master#470809c2e8a232feb9a3006f970e92e4cdcd8148"
+source = "git+https://github.com/hoprnet/hoprnet?branch=master#2cebf2ca94b3208fc403ea89713fb73dc5d84ddf"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5446,7 +5446,7 @@ dependencies = [
 [[package]]
 name = "hopr-transport-tag-allocator"
 version = "0.2.0"
-source = "git+https://github.com/hoprnet/hoprnet?branch=master#470809c2e8a232feb9a3006f970e92e4cdcd8148"
+source = "git+https://github.com/hoprnet/hoprnet?branch=master#2cebf2ca94b3208fc403ea89713fb73dc5d84ddf"
 dependencies = [
  "hopr-protocol-app",
  "serde",
@@ -5596,7 +5596,6 @@ dependencies = [
  "socket2 0.6.5",
  "strum",
  "thiserror 2.0.21",
- "tokio",
  "tracing",
 ]
 
@@ -5665,7 +5664,7 @@ dependencies = [
 [[package]]
 name = "hopr-utils-tracing"
 version = "0.1.0"
-source = "git+https://github.com/hoprnet/hoprnet?branch=master#470809c2e8a232feb9a3006f970e92e4cdcd8148"
+source = "git+https://github.com/hoprnet/hoprnet?branch=master#2cebf2ca94b3208fc403ea89713fb73dc5d84ddf"
 dependencies = [
  "crossfire",
  "futures",
@@ -9950,7 +9949,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",

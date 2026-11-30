@@ -1,12 +1,12 @@
 [workspace]
-members  = ["gnosis_vpn*"]
+members = ["gnosis_vpn*"]
 resolver = "2"
 
 [workspace.package]
-edition      = "2024"
-license      = "LGPL-3.0-only"
+edition = "2024"
+license = "LGPL-3.0-only"
 rust-version = "1.94"
-version      = "1.3.1"
+version = "1.3.1"
 
 [workspace.metadata.crane]
 name = "gnosis_vpn"
@@ -34,7 +34,7 @@ exitcode = "~1.1.2"
 futures = "~0.3.34"
 futures-util = "~0.3.34"
 # only for the feature: edgli's `telemetry` doesn't forward `hopr-strategy/telemetry`
-hopr-strategy = { version = "~10.0.0", default-features = false, features = [
+hopr-strategy = { version = "~11.0.0", default-features = false, features = [
   "telemetry",
 ] }
 # Pinned by BRANCH to match edgli's own `hopr-lib` pin: cargo treats `?branch=X#sha` and
@@ -89,7 +89,7 @@ gnosis_vpn-lib = { path = "gnosis_vpn-lib", default-features = false }
 # this profile focuses on the best runtime performance and the smallest binary size
 [profile.release]
 codegen-units = 1
-lto           = "fat"
-opt-level     = 3
-panic         = "abort"
-strip         = true
+lto = "fat"
+opt-level = 3
+panic = "abort"
+strip = true
