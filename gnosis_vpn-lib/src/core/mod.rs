@@ -492,25 +492,11 @@ impl Core {
                 match cmd {
                     WorkerCommand::NerdStats => {
                         tracing::debug!("incoming nerd stats request");
-                        if let Some(watcher) = &self.ticket_params {
-                            let tickets = ticket_stats_status(watcher.current());
-                            let _ = resp.send(Response::NerdStats(Box::new(self.nerd_stats(tickets))));
-                            return true;
-                        }
-                        // Before the node runs, only the pre-node connector reads ticket parameters.
-                        let Some(ops) = self.incentive_operations.clone() else {
-                            let tickets = ipc::TicketStatsStatus::Waiting;
-                            let _ = resp.send(Response::NerdStats(Box::new(self.nerd_stats(tickets))));
-                            return true;
+                        let tickets = match &self.ticket_params {
+                            Some(watcher) => ticket_stats_status(watcher.current()),
+                            None => ipc::TicketStatsStatus::Waiting,
                         };
-                        let sender = results_sender.clone();
-                        tokio::spawn(async move {
-                            let res = match ops.ticket_stats().await {
-                                Ok(ts) => ticket_stats_status(ts),
-                                Err(e) => ipc::TicketStatsStatus::Error { message: e.to_string() },
-                            };
-                            let _ = sender.send(Results::NerdStatsTicketStats { res, resp }).await;
-                        });
+                        let _ = resp.send(Response::NerdStats(Box::new(self.nerd_stats(tickets))));
                     }
 
                     WorkerCommand::Status => {
@@ -1331,10 +1317,6 @@ impl Core {
                     // Nobody wants it; ProbeSession's Drop closes it.
                     None => drop(session),
                 }
-            }
-
-            Results::NerdStatsTicketStats { res, resp } => {
-                let _ = resp.send(Response::NerdStats(Box::new(self.nerd_stats(res))));
             }
         };
         return true;
@@ -2400,7 +2382,6 @@ impl Core {
         });
     }
 
-    /// Snapshot of everything `Command::Status` reports.
     fn nerd_stats(&self, tickets: ipc::TicketStatsStatus) -> ipc::NerdStats {
         let telemetry = nerd_stats_telemetry();
         let strategies = self
@@ -2430,6 +2411,7 @@ impl Core {
         }
     }
 
+    /// Snapshot of everything `Command::Status` reports.
     fn build_status(&self) -> ipc::Status {
         let runmode = match self.phase.clone() {
             Phase::Initial { issue } => RunMode::Init { issue },
@@ -2987,7 +2969,6 @@ fn connection_view(
     }
 }
 
-/// Best-effort telemetry for nerd stats; one scrape feeds both the strategy counters and the SURB gauges.
 fn ticket_stats_status(ts: edgli::blokli::TicketStats) -> ipc::TicketStatsStatus {
     ipc::TicketStatsStatus::Available(ipc::TicketStats {
         ticket_price: wire::wxhopr(ts.ticket_price),
@@ -2995,6 +2976,7 @@ fn ticket_stats_status(ts: edgli::blokli::TicketStats) -> ipc::TicketStatsStatus
     })
 }
 
+/// Best-effort telemetry for nerd stats; one scrape feeds both the strategy counters and the SURB gauges.
 fn nerd_stats_telemetry() -> Option<String> {
     match hopr::telemetry() {
         Ok(t) => Some(t),
@@ -3345,52 +3327,8 @@ mod tests {
         assert!(cache_dir.join("hopr.safe.stale").exists());
     }
 
-    /// Stands in for the pre-node connector; tests only check whether `Core` holds it.
-    struct UnusedIncentiveOperations;
-
-    fn unused() -> edgli::errors::EdgliError {
-        edgli::errors::EdgliError::OsError("not used in this test".to_string())
-    }
-
-    #[async_trait::async_trait]
-    impl IncentiveOperations for UnusedIncentiveOperations {
-        async fn retrieve_safe(&self) -> edgli::errors::Result<Option<edgli::blokli::SafeModuleDeploymentResult>> {
-            Err(unused())
-        }
-        async fn deploy_safe(
-            &self,
-            _token_amount: edgli::hopr_lib::api::types::primitive::prelude::HoprBalance,
-        ) -> edgli::errors::Result<edgli::blokli::SafeModuleDeploymentResult> {
-            Err(unused())
-        }
-        async fn ticket_stats(&self) -> edgli::errors::Result<edgli::blokli::TicketStats> {
-            Err(unused())
-        }
-        async fn max_fee_per_gas(&self) -> edgli::errors::Result<u128> {
-            Err(unused())
-        }
-        async fn compute_costs_to_start(&self) -> edgli::errors::Result<edgli::strategy::StartupCosts> {
-            Err(unused())
-        }
-        async fn balances(
-            &self,
-        ) -> edgli::errors::Result<(
-            edgli::hopr_lib::api::types::primitive::prelude::HoprBalance,
-            edgli::hopr_lib::api::types::primitive::prelude::XDaiBalance,
-        )> {
-            Err(unused())
-        }
-        async fn withdraw_wxhopr(
-            &self,
-            _safe_address: edgli::hopr_lib::api::types::primitive::prelude::Address,
-            _amount: edgli::hopr_lib::api::types::primitive::prelude::HoprBalance,
-        ) -> edgli::errors::Result<()> {
-            Err(unused())
-        }
-    }
-
     #[tokio::test]
-    async fn nerd_stats_waits_for_ticket_params_without_a_connector() {
+    async fn nerd_stats_waits_until_ticket_params_are_watched() {
         let TestCore { mut core, results, .. } = fresh_core().await;
 
         let (resp, response) = tokio::sync::oneshot::channel();
@@ -3414,18 +3352,6 @@ mod tests {
                 ..
             }
         ));
-    }
-
-    #[tokio::test]
-    async fn reaching_running_releases_the_pre_node_connector() {
-        let TestCore { mut core, results, .. } = fresh_core().await;
-        core.incentive_operations = Some(Arc::new(UnusedIncentiveOperations));
-
-        core.on_hopr_running(&results);
-        core.cancel_on_shutdown.cancel();
-
-        assert!(matches!(core.phase, Phase::HoprRunning));
-        assert!(core.incentive_operations.is_none());
     }
 
     #[tokio::test]

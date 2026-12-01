@@ -26,7 +26,7 @@ use crate::probe;
 use crate::route_health::RouteWalk;
 use crate::worker_params::{self, WorkerParams};
 use crate::{balance, connection, event, peer, ping, remote_data};
-use gnosis_vpn_ipc::{Response, StartupIssueKind, TicketStatsStatus};
+use gnosis_vpn_ipc::StartupIssueKind;
 
 use super::startup_issue;
 
@@ -134,10 +134,6 @@ pub(crate) enum Results {
     },
     /// Periodic read of the strategy reactor's health verdict.
     StrategySampleTick,
-    NerdStatsTicketStats {
-        res: TicketStatsStatus,
-        resp: oneshot::Sender<Response>,
-    },
     /// A quick probe finished; Core records it and offers `session` to a probe of that exit.
     QuickProbe {
         destination: Box<Destination>,
@@ -788,7 +784,6 @@ impl Display for Results {
             Results::RetryReactor => write!(f, "RetryReactor"),
             Results::RetryConnect { generation } => write!(f, "RetryConnect (gen {generation})"),
             Results::StrategySampleTick => write!(f, "StrategySampleTick"),
-            Results::NerdStatsTicketStats { .. } => write!(f, "NerdStatsTicketStats"),
             Results::TicketParams { res } => match res {
                 Ok(_) => write!(f, "TicketParams: Watching"),
                 Err(err) => write!(f, "TicketParams: Error({err})"),
