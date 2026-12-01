@@ -2897,8 +2897,7 @@ fn pump_exit_issue(phase: &connection::up::Phase) -> ipc::ConnectIssueKind {
     }
 }
 
-/// A different kind starts a new count: the earlier issue was got past.
-/// A new reason within the same kind keeps counting: the step still fails.
+/// Another kind starts over, as the earlier step was got past; another reason keeps counting.
 fn next_connect_issue(
     current: Option<ipc::ConnectIssue>,
     kind: ipc::ConnectIssueKind,
