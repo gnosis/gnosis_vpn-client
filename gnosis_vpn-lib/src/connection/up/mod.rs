@@ -143,7 +143,7 @@ pub(crate) enum Error {
     #[error("Hopr error: {0}")]
     Hopr(#[from] HoprError),
     #[error("Relayer side-car error: {0}")]
-    RelayerSidecar(HoprError),
+    RelayerSidecar(#[source] HoprError),
     #[error("Gvpn client error: {0}")]
     GvpnClient(#[from] gvpn_client::Error),
     #[error("Ping error: {0}")]
@@ -295,6 +295,24 @@ impl Error {
             Error::RemoteData(_) => internal(InternalFailure::RemoteData),
         }
     }
+
+    /// The kind already names the step, so only the cause is left for the status line.
+    pub fn message(&self) -> String {
+        match self {
+            Error::Ping(text) | Error::Runtime(text) | Error::Routing(text) => text.clone(),
+            Error::Payment(_) => self.to_string(),
+            other => root_cause(other),
+        }
+    }
+}
+
+/// The innermost error in the chain, for the status line; logs keep the full chain.
+pub(crate) fn root_cause(err: &dyn std::error::Error) -> String {
+    let mut current = err;
+    while let Some(source) = current.source() {
+        current = source;
+    }
+    current.to_string()
 }
 
 fn internal(reason: InternalFailure) -> ConnectIssueKind {
@@ -308,6 +326,13 @@ impl Setback {
             Setback::OpenPing(_) => ConnectIssueKind::ExitUnreachable,
             Setback::Ping(_) => ConnectIssueKind::TunnelUnverified,
             Setback::RelayerSidecar(_) => ConnectIssueKind::PaymentRouteUnavailable,
+        }
+    }
+
+    pub fn message(&self) -> String {
+        match self {
+            Setback::RegisterWg { error, .. } => error.clone(),
+            Setback::OpenPing(error) | Setback::Ping(error) | Setback::RelayerSidecar(error) => error.clone(),
         }
     }
 }
@@ -1575,6 +1600,11 @@ mod connect_step_tests {
             ConnectIssueKind::InsufficientFunds
         );
         assert_eq!(Error::Payment(Deposit::Failed).issue(), ConnectIssueKind::PaymentFailed);
+    }
+
+    #[test]
+    fn the_message_drops_the_wrapper_text() {
+        assert_eq!(Error::Routing("no path".to_string()).message(), "no path");
     }
 
     #[test]

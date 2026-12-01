@@ -610,3 +610,31 @@ fn connect_issue_names_its_kind_and_reason() {
         }),
     );
 }
+
+#[test]
+fn connect_issue_prints_kind_count_reason_and_cause() {
+    let issue = |kind, message: &str| ConnectIssue {
+        kind,
+        attempts: 2,
+        message: message.to_string(),
+    };
+    let timeout = ConnectIssueKind::RegistrationFailed {
+        reason: RegistrationFailure::Timeout,
+    };
+    let not_found = ConnectIssueKind::RegistrationFailed {
+        reason: RegistrationFailure::NotFound,
+    };
+
+    assert_eq!(
+        issue(timeout, "operation timed out").to_string(),
+        "registration failed (2x): timeout, operation timed out"
+    );
+    assert_eq!(
+        issue(not_found, "Registration not found").to_string(),
+        "registration failed (2x): registration not found"
+    );
+    assert_eq!(
+        issue(ConnectIssueKind::ExitUnreachable, "no route to peer").to_string(),
+        "exit unreachable (2x): no route to peer"
+    );
+}

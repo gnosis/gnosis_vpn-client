@@ -332,7 +332,17 @@ impl Display for ConnectPhase {
 
 impl Display for ConnectIssue {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        write!(f, "{} ({}x): {}", self.kind, self.attempts, self.message)
+        write!(f, "{} ({}x): ", self.kind, self.attempts)?;
+        let reason = match self.kind {
+            ConnectIssueKind::RegistrationFailed { reason } => reason.to_string(),
+            ConnectIssueKind::Internal { reason } => reason.to_string(),
+            _ => return f.write_str(&self.message),
+        };
+        // Some causes only restate the reason, e.g. "Registration not found".
+        if self.message.eq_ignore_ascii_case(&reason) {
+            return f.write_str(&reason);
+        }
+        write!(f, "{reason}, {}", self.message)
     }
 }
 
@@ -341,11 +351,11 @@ impl Display for ConnectIssueKind {
         match self {
             ConnectIssueKind::ExitUnreachable => write!(f, "exit unreachable"),
             ConnectIssueKind::PaymentRouteUnavailable => write!(f, "payment route unavailable"),
-            ConnectIssueKind::RegistrationFailed { reason } => write!(f, "registration failed: {reason}"),
+            ConnectIssueKind::RegistrationFailed { .. } => write!(f, "registration failed"),
             ConnectIssueKind::PaymentFailed => write!(f, "payment failed"),
             ConnectIssueKind::InsufficientFunds => write!(f, "insufficient funds"),
             ConnectIssueKind::TunnelUnverified => write!(f, "tunnel unverified"),
-            ConnectIssueKind::Internal { reason } => write!(f, "internal failure: {reason}"),
+            ConnectIssueKind::Internal { .. } => write!(f, "internal failure"),
         }
     }
 }

@@ -905,7 +905,7 @@ impl Core {
                             self.phase = Phase::Connecting(conn);
                         }
                         connection::up::Event::Setback(e) => {
-                            self.note_connect_issue(e.issue(), e.to_string());
+                            self.note_connect_issue(e.issue(), e.message());
                         }
                     },
                     phase => {
@@ -977,7 +977,7 @@ impl Core {
                             format!("wg pump exited: {}", exit.reason),
                             pump_exit_issue(&conn.phase.1),
                         ),
-                        None => (err.to_string(), err.issue()),
+                        None => (err.message(), err.issue()),
                     };
                     self.note_connect_issue(issue, error);
                     // By identity: a dropped target must still restart the worker, not stick in Connecting.
@@ -2898,13 +2898,17 @@ fn pump_exit_issue(phase: &connection::up::Phase) -> ipc::ConnectIssueKind {
 }
 
 /// A different kind starts a new count: the earlier issue was got past.
+/// A new reason within the same kind keeps counting: the step still fails.
 fn next_connect_issue(
     current: Option<ipc::ConnectIssue>,
     kind: ipc::ConnectIssueKind,
     message: String,
 ) -> ipc::ConnectIssue {
+    let same_kind = current
+        .as_ref()
+        .is_some_and(|issue| std::mem::discriminant(&issue.kind) == std::mem::discriminant(&kind));
     let attempts = match current {
-        Some(issue) if issue.kind == kind => issue.attempts + 1,
+        Some(issue) if same_kind => issue.attempts + 1,
         _ => 1,
     };
     ipc::ConnectIssue {
@@ -4011,7 +4015,7 @@ mod tests {
     }
 
     #[test]
-    fn another_registration_reason_starts_over() {
+    fn another_registration_reason_keeps_counting() {
         let timeout = ipc::ConnectIssueKind::RegistrationFailed {
             reason: ipc::RegistrationFailure::Timeout,
         };
@@ -4019,8 +4023,9 @@ mod tests {
             reason: ipc::RegistrationFailure::ConnectionReset,
         };
         let first = next_connect_issue(None, timeout, "timed out".to_string());
-        let other = next_connect_issue(Some(first), reset, "reset".to_string());
-        assert_eq!(other.attempts, 1);
+        let again = next_connect_issue(Some(first), reset, "reset".to_string());
+        assert_eq!(again.attempts, 2);
+        assert_eq!(again.kind, reset, "the latest reason wins");
     }
 
     #[test]

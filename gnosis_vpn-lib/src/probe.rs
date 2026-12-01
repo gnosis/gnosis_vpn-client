@@ -588,7 +588,7 @@ impl Checker {
             }
             Err(err) => {
                 tracing::warn!(?check, ?err, "probe check failed");
-                let error = err.to_string();
+                let error = crate::connection::up::root_cause(&err);
                 (
                     Event::Failed {
                         check,

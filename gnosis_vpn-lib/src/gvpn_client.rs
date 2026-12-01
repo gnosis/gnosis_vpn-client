@@ -44,14 +44,14 @@ pub struct Input {
 pub enum Error {
     #[error("Error parsing url: {0}")]
     Url(#[from] url::ParseError),
-    #[error("Error making http request: {0:?}")]
+    #[error("Error making http request")]
     Request(#[from] reqwest::Error),
-    #[error("Error connecting on specified port: {0:?}")]
-    SocketConnect(reqwest::Error),
-    #[error("Connection reset by peer: {0:?}")]
-    ConnectionReset(reqwest::Error),
-    #[error("Request timed out: {0:?}")]
-    Timeout(reqwest::Error),
+    #[error("Error connecting on specified port")]
+    SocketConnect(#[source] reqwest::Error),
+    #[error("Connection reset by peer")]
+    ConnectionReset(#[source] reqwest::Error),
+    #[error("Request timed out")]
+    Timeout(#[source] reqwest::Error),
     #[error("Registration not found")]
     RegistrationNotFound,
 }
@@ -352,6 +352,7 @@ pub(crate) mod tests {
         assert!(!err.is_listener_gone(), "{err:?}");
         assert!(matches!(err, Error::Timeout(_)), "{err:?}");
         assert_eq!(err.failure(), RegistrationFailure::Timeout);
+        assert_eq!(crate::connection::up::root_cause(&err), "operation timed out");
         let _ = held.join();
     }
 
