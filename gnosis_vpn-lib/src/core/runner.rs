@@ -26,7 +26,7 @@ use crate::probe;
 use crate::route_health::RouteWalk;
 use crate::worker_params::{self, WorkerParams};
 use crate::{balance, connection, event, peer, ping, remote_data};
-use gnosis_vpn_ipc::{Response, StartupIssueKind, TicketStatsStatus};
+use gnosis_vpn_ipc::StartupIssueKind;
 
 use super::startup_issue;
 
@@ -80,6 +80,9 @@ pub(crate) enum Results {
     ExitNodesRetry {
         error: String,
     },
+    TicketParams {
+        res: Result<edgli::TicketParamsWatcher, Error>,
+    },
     NodeWxhoprWithdraw {
         res: Result<(), Error>,
     },
@@ -131,10 +134,6 @@ pub(crate) enum Results {
     },
     /// Periodic read of the strategy reactor's health verdict.
     StrategySampleTick,
-    NerdStatsTicketStats {
-        res: TicketStatsStatus,
-        resp: oneshot::Sender<Response>,
-    },
     /// A quick probe finished; Core records it and offers `session` to a probe of that exit.
     QuickProbe {
         destination: Box<Destination>,
@@ -298,12 +297,19 @@ pub(crate) async fn hopr(
 }
 
 pub(crate) async fn node_wxhopr_withdraw(
-    incentive_operations: Arc<dyn IncentiveOperations>,
-    safe_address: Address,
+    worker_params: WorkerParams,
+    blokli_config: BlokliConfig,
+    hopr: Arc<Hopr>,
     results_sender: mpsc::Sender<Results>,
 ) {
-    let res = run_node_wxhopr_withdraw(incentive_operations, safe_address).await;
+    let res = run_node_wxhopr_withdraw(&worker_params, blokli_config, hopr).await;
     let _ = results_sender.send(Results::NodeWxhoprWithdraw { res }).await;
+}
+
+/// The watcher seeds itself with a chain read, so it is built off the core loop.
+pub(crate) async fn watch_ticket_params(hopr: Arc<Hopr>, results_sender: mpsc::Sender<Results>) {
+    let res = hopr.watch_ticket_params().await.map_err(Error::from);
+    let _ = results_sender.send(Results::TicketParams { res }).await;
 }
 
 pub(crate) async fn wait_for_running(hopr: Arc<Hopr>, results_sender: mpsc::Sender<Results>) {
@@ -469,21 +475,27 @@ pub(crate) async fn watch_exit_nodes(
     }
 }
 
+/// The node's connector withdraws from the Safe, so a temporary safeless one moves node-wallet funds.
 async fn run_node_wxhopr_withdraw(
-    incentive_operations: Arc<dyn IncentiveOperations>,
-    safe_address: Address,
+    worker_params: &WorkerParams,
+    blokli_config: BlokliConfig,
+    hopr: Arc<Hopr>,
 ) -> Result<(), Error> {
+    let safe_address = hopr.info().safe_address;
     (|| {
-        let incentive_operations = incentive_operations.clone();
+        let hopr = hopr.clone();
+        let blokli_config = blokli_config.clone();
         async move {
-            let (wxhopr, _xdai) = incentive_operations.balances().await.map_err(Error::Chain)?;
-            if !wxhopr.is_zero() {
-                tracing::info!(%wxhopr, %safe_address, "withdrawing node wxHOPR to safe");
-                incentive_operations
-                    .withdraw_wxhopr(safe_address, wxhopr)
-                    .await
-                    .map_err(Error::Chain)?;
+            let wxhopr = hopr.node_wxhopr().await?;
+            if wxhopr.is_zero() {
+                return Ok(());
             }
+            tracing::info!(%wxhopr, %safe_address, "withdrawing node wxHOPR to safe");
+            let incentive_operations = worker_params.create_incentive_operations(blokli_config).await?;
+            incentive_operations
+                .withdraw_wxhopr(safe_address, wxhopr)
+                .await
+                .map_err(Error::Chain)?;
             Ok(())
         }
     })
@@ -772,7 +784,10 @@ impl Display for Results {
             Results::RetryReactor => write!(f, "RetryReactor"),
             Results::RetryConnect { generation } => write!(f, "RetryConnect (gen {generation})"),
             Results::StrategySampleTick => write!(f, "StrategySampleTick"),
-            Results::NerdStatsTicketStats { .. } => write!(f, "NerdStatsTicketStats"),
+            Results::TicketParams { res } => match res {
+                Ok(_) => write!(f, "TicketParams: Watching"),
+                Err(err) => write!(f, "TicketParams: Error({err})"),
+            },
             Results::QuickProbe {
                 destination, outcome, ..
             } => match outcome {

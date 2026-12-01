@@ -43,4 +43,7 @@ pub enum HoprError {
 
     #[error("Failed to watch exit node registry: {0}")]
     ExitNodeWatch(String),
+
+    #[error("Failed to watch ticket parameters: {0}")]
+    TicketParamsWatch(#[source] edgli::errors::EdgliError),
 }

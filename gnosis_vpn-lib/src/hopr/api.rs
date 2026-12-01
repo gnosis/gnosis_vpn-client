@@ -12,7 +12,7 @@ use edgli::{
             types::{
                 crypto::prelude::OffchainPublicKey,
                 internal::{NodeId, channels::ChannelStatus, path::ValidatedPath},
-                primitive::prelude::Address,
+                primitive::prelude::{Address, HoprBalance},
             },
         },
         errors::HoprLibError,
@@ -474,6 +474,13 @@ impl Hopr {
         })
     }
 
+    /// wxHOPR on the node wallet, which belongs in the Safe.
+    #[tracing::instrument(skip(self), level = "debug", ret, err)]
+    pub async fn node_wxhopr(&self) -> Result<HoprBalance, HoprError> {
+        let node_balances = self.edgli.balances().await.map_err(HoprError::HoprLib)?;
+        Ok(node_balances.node_wxhopr)
+    }
+
     #[tracing::instrument(skip(self), level = "debug")]
     pub fn status(&self) -> edgli::hopr_lib::api::node::HoprState {
         tracing::trace!("query hopr status");
@@ -487,6 +494,15 @@ impl Hopr {
         self.edgli
             .watch_exit_nodes(initial)
             .map_err(|e| HoprError::ExitNodeWatch(e.to_string()))
+    }
+
+    /// Live ticket price and winning probability off this node's chain connector.
+    #[tracing::instrument(skip_all, level = "debug", err)]
+    pub async fn watch_ticket_params(&self) -> Result<edgli::TicketParamsWatcher, HoprError> {
+        self.edgli
+            .watch_ticket_params()
+            .await
+            .map_err(HoprError::TicketParamsWatch)
     }
 
     #[tracing::instrument(skip(self), level = "debug")]
