@@ -147,8 +147,6 @@ pub struct Core {
     pix_funding: Option<tokio::task::JoinHandle<()>>,
     channel_maintenance: channel_maintenance::Supervisor,
     route_healths: HashMap<ExitKey, RouteHealth>,
-    /// Last logged routability summary; None until the first walk of a running node.
-    exits_routable_logged: Option<bool>,
     /// The last announced-peers snapshot, so an exit discovered between fetches gets its country at once.
     announced_ipv4: HashMap<Address, Vec<net::Ipv4Addr>>,
     /// The one long-lived probe session; connections register over it.
@@ -319,7 +317,6 @@ impl Core {
             ongoing_disconnections: Vec::new(),
             pending_unregisters: Vec::new(),
             route_healths,
-            exits_routable_logged: None,
             announced_ipv4: HashMap::new(),
             probe: None,
             probe_generation: 0,
@@ -866,6 +863,7 @@ impl Core {
             },
 
             Results::Routability { map } => {
+                let was_any_routable = self.route_healths.values().any(|rh| rh.is_routable());
                 let mut became_routable = false;
                 for (key, walked) in map {
                     if let Some(rh) = self.route_healths.get_mut(&key) {
@@ -875,16 +873,11 @@ impl Core {
                         }
                     }
                 }
-                let routable = self.route_healths.values().filter(|rh| rh.is_routable()).count();
-                let total = self.route_healths.len();
-                let is_any_routable = routable > 0;
-                if self.exits_routable_logged != Some(is_any_routable) {
-                    self.exits_routable_logged = Some(is_any_routable);
-                    if is_any_routable {
-                        tracing::info!(routable, total, "exit routable - probing allowed");
-                    } else {
-                        tracing::info!(routable, total, "no exit routable - probing paused");
-                    }
+                let is_any_routable = self.route_healths.values().any(|rh| rh.is_routable());
+                if is_any_routable && !was_any_routable {
+                    tracing::info!("exit routable - probing allowed");
+                } else if was_any_routable && !is_any_routable {
+                    tracing::info!("no exit routable - probing paused");
                 }
                 if became_routable && self.target.is_some() {
                     self.act_on_target(results_sender);
@@ -2803,7 +2796,6 @@ impl Core {
     fn on_hopr_running(&mut self, results_sender: &mpsc::Sender<Results>) {
         self.phase = Phase::HoprRunning;
         self.channel_settle = balance::ChannelSettle::new(Instant::now());
-        self.exits_routable_logged = None;
         self.spawn_exit_node_discovery_runner(results_sender, Duration::ZERO);
         self.spawn_ideal_balance_recommendation_runner(results_sender, Duration::ZERO);
         self.spawn_capacity_allocations_runner(results_sender, Duration::ZERO);
