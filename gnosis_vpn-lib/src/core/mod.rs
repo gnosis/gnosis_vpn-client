@@ -102,6 +102,7 @@ pub struct Core {
     cancel_node_wxhopr: CancellationToken,
     cancel_on_shutdown: CancellationToken,
     cancel_presafe_queries: CancellationToken,
+    cancel_cached_safe_check: CancellationToken,
     cancel_balances: CancellationToken,
     // Tracks the connection's NepTUN pump task so teardown can wait for it to
     // stop (dropping its TUN fd) before asking root to tear down routing;
@@ -129,6 +130,8 @@ pub struct Core {
     /// Dropping it stops the watch task.
     ticket_params: Option<edgli::TicketParamsWatcher>,
     hopr: Option<Arc<Hopr>>,
+    /// Aborted when the chain disagrees with the Safe the node is starting with.
+    hopr_runner: Option<tokio::task::JoinHandle<()>>,
     minimum_balance_recommendation: Option<balance::BalanceRecommendation>,
     // Safe deployment waits on the recommendation, so its failure blocks startup too.
     minimum_balance_recommendation_issue: Option<ipc::StartupIssue>,
@@ -214,6 +217,7 @@ enum Phase {
     },
     /// construct edge client
     Starting {
+        safe_module: SafeModule,
         edgli_init_state: Option<EdgliInitState>,
         issue: Option<ipc::StartupIssue>,
     },
@@ -287,6 +291,7 @@ impl Core {
             cancel_node_wxhopr: cancel_on_shutdown.child_token(),
             cancel_on_shutdown: cancel_on_shutdown.clone(),
             cancel_presafe_queries: cancel_on_shutdown.child_token(),
+            cancel_cached_safe_check: cancel_on_shutdown.child_token(),
             cancel_balances: cancel_on_shutdown.child_token(),
             wg_pump_tasks: TaskTracker::new(),
             cancel_routability: cancel_on_shutdown.child_token(),
@@ -302,6 +307,7 @@ impl Core {
             // runtime data
             phase: Phase::Initial { issue: None },
             hopr: None,
+            hopr_runner: None,
             incentive_operations: None,
             ticket_params: None,
             minimum_balance_recommendation: None,
@@ -701,9 +707,10 @@ impl Core {
                 }
             },
             Results::HoprConstruction(edgli_state) => {
-                if let Phase::Starting { issue, .. } = &self.phase {
+                if let Phase::Starting { safe_module, issue, .. } = &self.phase {
                     // Progress within an attempt isn't recovery; only a started node clears the issue.
                     self.phase = Phase::Starting {
+                        safe_module: safe_module.clone(),
                         edgli_init_state: Some(edgli_state),
                         issue: issue.clone(),
                     };
@@ -792,6 +799,9 @@ impl Core {
 
             Results::NodeBalance { res } => self.on_results_node_balance(res, results_sender).await,
             Results::QuerySafe { res } => self.on_results_query_safe(res, results_sender).await,
+            Results::CachedSafeChecked { chain_safe } => {
+                self.on_results_cached_safe_checked(chain_safe, results_sender).await
+            }
             Results::DeploySafe { res } => self.on_results_deploy_safe(res, results_sender).await,
 
             Results::PersistSafe { res, safe_module } => match res {
@@ -804,25 +814,28 @@ impl Core {
                 }
             },
 
-            Results::Hopr { res } => match res {
-                Ok(hopr) => {
-                    tracing::info!("hopr runner started successfully");
-                    self.phase = Phase::HoprSyncing;
-                    self.hopr = Some(Arc::new(hopr));
-                    self.spawn_node_wxhopr_withdraw_runner(results_sender, Duration::ZERO);
-                    self.try_start_reactor(results_sender).await;
-                    self.spawn_strategy_sample_runner(results_sender, Duration::ZERO);
-                    self.spawn_wait_for_running(results_sender, Duration::from_secs(1));
-                }
-                Err(err) => {
-                    // A cached safe from another network otherwise fails hopr construction forever.
-                    tracing::error!(?err, "hopr runner failed to start - re-checking safe on chain");
-                    if let Err(err) = hopr_config::set_aside_safe(&self.worker_params.network_cache_dir()).await {
-                        tracing::warn!(?err, "failed to set aside cached safe module");
+            Results::Hopr { res } => {
+                self.hopr_runner = None;
+                self.cancel_cached_safe_check.cancel();
+                self.cancel_cached_safe_check = self.cancel_on_shutdown.child_token();
+                match res {
+                    Ok(hopr) => {
+                        tracing::info!("hopr runner started successfully");
+                        self.phase = Phase::HoprSyncing;
+                        self.hopr = Some(Arc::new(hopr));
+                        self.spawn_node_wxhopr_withdraw_runner(results_sender, Duration::ZERO);
+                        self.try_start_reactor(results_sender).await;
+                        self.spawn_strategy_sample_runner(results_sender, Duration::ZERO);
+                        self.spawn_wait_for_running(results_sender, Duration::from_secs(1));
                     }
-                    self.check_safe_on_chain(results_sender);
+                    Err(err) => {
+                        // Safety net when the cached safe check never got an answer.
+                        tracing::error!(?err, "hopr runner failed to start - re-checking safe on chain");
+                        self.set_aside_cached_safe().await;
+                        self.check_safe_on_chain(results_sender);
+                    }
                 }
-            },
+            }
 
             // The runner retries indefinitely so res is always Ok; log just in case.
             Results::NodeWxhoprWithdraw { res } => {
@@ -1634,8 +1647,9 @@ impl Core {
         match res {
             Ok(safe_module) => {
                 tracing::debug!(?safe_module, "found existing safe module - starting hopr runner");
-                // start edge client with existing safe module
+                // The cache may belong to another network or identity, so the chain gets asked meanwhile.
                 self.start_hopr_runner(safe_module, results_sender, Duration::ZERO);
+                self.spawn_cached_safe_check_runner(results_sender);
             }
             Err(err) => {
                 if matches!(err, hopr_config::Error::NoFile) {
@@ -1732,7 +1746,7 @@ impl Core {
         let hopr_config_options = self.config.connection.hopr_config();
         let probe_local_addresses = self.config.connection.probe_local_addresses;
         let results_sender = results_sender.clone();
-        tokio::spawn(async move {
+        self.hopr_runner = Some(tokio::spawn(async move {
             cancel
                 .run_until_cancelled(async move {
                     time::sleep(delay).await;
@@ -1746,16 +1760,88 @@ impl Core {
                     )
                     .await;
                 })
-                .await
-        });
+                .await;
+        }));
     }
 
     fn start_hopr_runner(&mut self, safe_module: SafeModule, results_sender: &mpsc::Sender<Results>, delay: Duration) {
         self.phase = Phase::Starting {
+            safe_module: safe_module.clone(),
             edgli_init_state: None,
             issue: None,
         };
         self.spawn_hopr_runner(safe_module, results_sender, delay);
+    }
+
+    fn spawn_cached_safe_check_runner(&self, results_sender: &mpsc::Sender<Results>) {
+        let cancel = self.cancel_cached_safe_check.clone();
+        let results_sender = results_sender.clone();
+        if let Some(incentive_operations) = self.incentive_operations.clone() {
+            tokio::spawn(async move {
+                cancel
+                    .run_until_cancelled(runner::check_cached_safe(incentive_operations, results_sender))
+                    .await
+            });
+        }
+    }
+
+    /// Returns false when the runner already finished: its result is queued and decides instead.
+    async fn abort_hopr_runner(&mut self) -> bool {
+        let Some(handle) = self.hopr_runner.take() else {
+            return false;
+        };
+        handle.abort();
+        // Awaiting ensures the old attempt released the ticket store before a new one opens it.
+        let outcome = handle.await;
+        outcome.is_err_and(|err| err.is_cancelled())
+    }
+
+    async fn set_aside_cached_safe(&self) {
+        if let Err(err) = hopr_config::set_aside_safe(&self.worker_params.network_cache_dir()).await {
+            tracing::warn!(?err, "failed to set aside cached safe module");
+        }
+    }
+
+    async fn on_results_cached_safe_checked(
+        &mut self,
+        chain_safe: Option<SafeModule>,
+        results_sender: &mpsc::Sender<Results>,
+    ) {
+        let Phase::Starting {
+            safe_module: cached_safe,
+            ..
+        } = &self.phase
+        else {
+            tracing::warn!(?chain_safe, phase = ?self.phase, "ignoring cached safe check in unexpected phase");
+            return;
+        };
+        let cache_confirmed = chain_safe.as_ref().is_some_and(|chain| chain.matches(cached_safe));
+        if cache_confirmed {
+            tracing::info!("cached safe module confirmed on chain");
+            return;
+        }
+        if !self.abort_hopr_runner().await {
+            tracing::warn!(
+                ?chain_safe,
+                "cached safe differs from chain but the hopr runner already finished"
+            );
+            return;
+        }
+        self.set_aside_cached_safe().await;
+        match chain_safe {
+            Some(chain_safe) => {
+                tracing::warn!(
+                    ?chain_safe,
+                    "cached safe module differs from chain - restarting hopr runner"
+                );
+                self.start_hopr_runner(chain_safe.clone(), results_sender, Duration::ZERO);
+                self.spawn_store_safe(chain_safe, results_sender, Duration::ZERO);
+            }
+            None => {
+                tracing::warn!("no safe module on chain for cached one - checking safe on chain");
+                self.check_safe_on_chain(results_sender);
+            }
+        }
     }
 
     fn spawn_minimum_balance_recommendation_runner(&self, results_sender: &mpsc::Sender<Results>, delay: Duration) {
@@ -2445,6 +2531,7 @@ impl Core {
             Phase::Starting {
                 edgli_init_state,
                 issue,
+                ..
             } => command::warmup(edgli_init_state, None, issue),
             Phase::HoprSyncing => command::warmup(None, self.hopr.as_ref().map(|h| h.status()), None),
             Phase::HoprRunning | Phase::Connecting(_) | Phase::Connected(_) => {
@@ -3304,10 +3391,151 @@ mod tests {
             .await
             .expect("store cached safe");
         test.core.phase = Phase::Starting {
+            safe_module: cached_safe(),
             edgli_init_state: None,
             issue: None,
         };
+        test.core.hopr_runner = Some(tokio::spawn(std::future::pending()));
         test
+    }
+
+    fn chain_safe() -> SafeModule {
+        SafeModule {
+            safe_address: "0x1111111111111111111111111111111111111111".to_string(),
+            module_address: "0x2222222222222222222222222222222222222222".to_string(),
+        }
+    }
+
+    fn starting_safe(phase: &Phase) -> Option<SafeModule> {
+        match phase {
+            Phase::Starting { safe_module, .. } => Some(safe_module.clone()),
+            _ => None,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cached_safe_confirmed_on_chain_keeps_the_start_going() {
+        let TestCore {
+            mut core,
+            results,
+            _state_home,
+            ..
+        } = core_starting_with_cached_safe().await;
+        let mut confirmed = cached_safe();
+        confirmed.module_address = confirmed.module_address.to_lowercase();
+
+        core.on_results(
+            Results::CachedSafeChecked {
+                chain_safe: Some(confirmed),
+            },
+            &results,
+        )
+        .await;
+        core.cancel_on_shutdown.cancel();
+
+        let runner = core.hopr_runner.as_ref().expect("runner kept");
+        assert!(!runner.is_finished());
+        assert!(hopr_config::safe_file(&core.worker_params.network_cache_dir()).exists());
+    }
+
+    #[tokio::test]
+    async fn a_different_safe_on_chain_restarts_the_node_with_it() {
+        let TestCore {
+            mut core,
+            results,
+            _state_home,
+            ..
+        } = core_starting_with_cached_safe().await;
+        let old_runner = core.hopr_runner.as_ref().expect("runner").abort_handle();
+
+        core.on_results(
+            Results::CachedSafeChecked {
+                chain_safe: Some(chain_safe()),
+            },
+            &results,
+        )
+        .await;
+        core.cancel_on_shutdown.cancel();
+
+        assert!(old_runner.is_finished());
+        assert!(core.hopr_runner.is_some());
+        let restarted_with = starting_safe(&core.phase).expect("still starting");
+        assert!(restarted_with.matches(&chain_safe()));
+        let cache_dir = core.worker_params.network_cache_dir();
+        assert!(cache_dir.join("hopr.safe.stale").exists());
+    }
+
+    #[tokio::test]
+    async fn no_safe_on_chain_sets_the_cached_safe_aside_and_checks_the_chain() {
+        let TestCore {
+            mut core,
+            results,
+            _state_home,
+            ..
+        } = core_starting_with_cached_safe().await;
+        let cache_dir = core.worker_params.network_cache_dir();
+
+        core.on_results(Results::CachedSafeChecked { chain_safe: None }, &results)
+            .await;
+        core.cancel_on_shutdown.cancel();
+
+        assert!(matches!(core.phase, Phase::CheckingSafe { .. }));
+        assert!(core.hopr_runner.is_none());
+        assert!(!hopr_config::safe_file(&cache_dir).exists());
+        assert!(cache_dir.join("hopr.safe.stale").exists());
+    }
+
+    #[tokio::test]
+    async fn a_finished_runner_leaves_the_decision_to_its_queued_result() {
+        let TestCore {
+            mut core,
+            results,
+            _state_home,
+            ..
+        } = core_starting_with_cached_safe().await;
+        let finished = tokio::spawn(async {});
+        while !finished.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        core.hopr_runner = Some(finished);
+
+        core.on_results(
+            Results::CachedSafeChecked {
+                chain_safe: Some(chain_safe()),
+            },
+            &results,
+        )
+        .await;
+        core.cancel_on_shutdown.cancel();
+
+        let still_cached = starting_safe(&core.phase).expect("still starting");
+        assert!(still_cached.matches(&cached_safe()));
+        assert!(hopr_config::safe_file(&core.worker_params.network_cache_dir()).exists());
+    }
+
+    #[tokio::test]
+    async fn a_finished_start_stops_the_cached_safe_check() {
+        let TestCore {
+            mut core,
+            results,
+            _state_home,
+            ..
+        } = core_starting_with_cached_safe().await;
+        let check = core.cancel_cached_safe_check.clone();
+
+        core.on_results(
+            Results::Hopr {
+                res: Err(runner::Error::Chain(edgli::errors::EdgliError::OsError(
+                    "safe does not exist".to_string(),
+                ))),
+            },
+            &results,
+        )
+        .await;
+        core.cancel_on_shutdown.cancel();
+
+        assert!(check.is_cancelled());
+        assert!(core.hopr_runner.is_none());
     }
 
     #[tokio::test]
