@@ -863,6 +863,7 @@ impl Core {
             },
 
             Results::Routability { map } => {
+                let was_any_routable = self.route_healths.values().any(|rh| rh.is_routable());
                 let mut became_routable = false;
                 for (key, walked) in map {
                     if let Some(rh) = self.route_healths.get_mut(&key) {
@@ -871,6 +872,12 @@ impl Core {
                             Err(err) => rh.with_error(err),
                         }
                     }
+                }
+                let is_any_routable = self.route_healths.values().any(|rh| rh.is_routable());
+                if is_any_routable && !was_any_routable {
+                    tracing::info!("exit routable - probing allowed");
+                } else if was_any_routable && !is_any_routable {
+                    tracing::info!("no exit routable - probing paused");
                 }
                 if became_routable && self.target.is_some() {
                     self.act_on_target(results_sender);
@@ -1992,9 +1999,11 @@ impl Core {
         if self.hopr.is_none() {
             return ipc::ProbeResponse::NotReady;
         }
-        if let Some(rh) = self.route_healths.get(&dest.key())
-            && rh.is_not_allowed()
-        {
+        let Some(rh) = self.route_healths.get(&dest.key()) else {
+            return ipc::ProbeResponse::DestinationNotFound;
+        };
+        // Without a walked path every session open fails path selection; the app re-asks until one exists.
+        if !rh.can_probe() {
             return ipc::ProbeResponse::UnableToProbe {
                 destination: command::destination(&dest),
                 route_health: rh.state().clone(),
@@ -2086,7 +2095,7 @@ impl Core {
             let _ = resp.send(Response::QuickProbe(ipc::QuickProbeResponse::DestinationNotFound));
             return;
         };
-        if !route_health.is_routable() && !route_health.is_incompatible_api() {
+        if !route_health.can_probe() {
             let state = route_health.state().clone();
             let _ = resp.send(Response::QuickProbe(ipc::QuickProbeResponse::UnableToProbe {
                 destination: command::destination(&dest),
