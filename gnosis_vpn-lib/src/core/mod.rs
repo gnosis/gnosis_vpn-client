@@ -863,6 +863,9 @@ impl Core {
             },
 
             Results::Routability { map } => {
+                // None before the first walk, so a node starting without channels logs it too.
+                let walked_before = self.route_healths.values().any(|rh| rh.walk().is_some());
+                let was_any_routable = walked_before.then(|| self.route_healths.values().any(RouteHealth::is_routable));
                 let mut became_routable = false;
                 for (key, walked) in map {
                     if let Some(rh) = self.route_healths.get_mut(&key) {
@@ -870,6 +873,16 @@ impl Core {
                             Ok(walk) => became_routable |= rh.apply_walk(walk),
                             Err(err) => rh.with_error(err),
                         }
+                    }
+                }
+                let routable = self.route_healths.values().filter(|rh| rh.is_routable()).count();
+                let total = self.route_healths.len();
+                let is_any_routable = routable > 0;
+                if was_any_routable != Some(is_any_routable) {
+                    if is_any_routable {
+                        tracing::info!(routable, total, "exit routable - probing allowed");
+                    } else {
+                        tracing::info!(routable, total, "no exit routable - probing paused");
                     }
                 }
                 if became_routable && self.target.is_some() {
@@ -1992,9 +2005,11 @@ impl Core {
         if self.hopr.is_none() {
             return ipc::ProbeResponse::NotReady;
         }
-        if let Some(rh) = self.route_healths.get(&dest.key())
-            && rh.is_not_allowed()
-        {
+        let Some(rh) = self.route_healths.get(&dest.key()) else {
+            return ipc::ProbeResponse::DestinationNotFound;
+        };
+        // Without a walked path every session open fails path selection; the app re-asks until one exists.
+        if !rh.can_probe() {
             return ipc::ProbeResponse::UnableToProbe {
                 destination: command::destination(&dest),
                 route_health: rh.state().clone(),
@@ -2086,7 +2101,7 @@ impl Core {
             let _ = resp.send(Response::QuickProbe(ipc::QuickProbeResponse::DestinationNotFound));
             return;
         };
-        if !route_health.is_routable() && !route_health.is_incompatible_api() {
+        if !route_health.can_probe() {
             let state = route_health.state().clone();
             let _ = resp.send(Response::QuickProbe(ipc::QuickProbeResponse::UnableToProbe {
                 destination: command::destination(&dest),
