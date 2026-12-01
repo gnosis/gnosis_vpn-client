@@ -292,7 +292,10 @@ async fn register(
     .notify(|err: &gvpn_client::Error, dur: Duration| {
         tracing::warn!(error = ?err, "register wg pubkey failed - will retry after {:?}", dur);
         let tx = results_sender.clone();
-        let payload = setback(Setback::RegisterWg(err.to_string()));
+        let payload = setback(Setback::RegisterWg {
+            reason: err.failure(),
+            error: err.to_string(),
+        });
         tokio::spawn(async move {
             let _ = tx.send(payload).await;
         });

@@ -1,6 +1,8 @@
 use edgli::hopr_lib::api::types::internal::protocol::HoprPseudonym;
 use edgli::hopr_lib::exports::transport::{HoprSessionConfigurator, SurbBalancerConfig};
-use gnosis_vpn_ipc::{ConnectIssueKind, ConnectStep, PaymentProgress, PixChunkStats, PixPhase};
+use gnosis_vpn_ipc::{
+    ConnectIssueKind, ConnectStep, InternalFailure, PaymentProgress, PixChunkStats, PixPhase, RegistrationFailure,
+};
 use thiserror::Error;
 
 use std::collections::VecDeque;
@@ -130,7 +132,7 @@ fn ramp_position(ramp: SurbRamp, target: SurbBalancerConfig, now: SystemTime) ->
 
 #[derive(Debug)]
 pub enum Setback {
-    RegisterWg(String),
+    RegisterWg { reason: RegistrationFailure, error: String },
     OpenPing(String),
     Ping(String),
     RelayerSidecar(String),
@@ -282,15 +284,25 @@ impl Error {
         match self {
             Error::Hopr(_) => ConnectIssueKind::ExitUnreachable,
             Error::RelayerSidecar(_) => ConnectIssueKind::PaymentRouteUnavailable,
-            Error::GvpnClient(_) => ConnectIssueKind::RegistrationFailed,
+            Error::GvpnClient(err) => ConnectIssueKind::RegistrationFailed { reason: err.failure() },
             Error::Ping(_) => ConnectIssueKind::TunnelUnverified,
             Error::Payment(Deposit::Refused) => ConnectIssueKind::InsufficientFunds,
             Error::Payment(_) => ConnectIssueKind::PaymentFailed,
-            Error::Runtime(_)
-            | Error::SurbConfig(_)
-            | Error::Routing(_)
-            | Error::WireGuard(_)
-            | Error::RemoteData(_) => ConnectIssueKind::Other,
+            Error::Runtime(_) => ConnectIssueKind::Internal {
+                reason: InternalFailure::Runtime,
+            },
+            Error::SurbConfig(_) => ConnectIssueKind::Internal {
+                reason: InternalFailure::SurbConfig,
+            },
+            Error::Routing(_) => ConnectIssueKind::Internal {
+                reason: InternalFailure::Routing,
+            },
+            Error::WireGuard(_) => ConnectIssueKind::Internal {
+                reason: InternalFailure::WireGuard,
+            },
+            Error::RemoteData(_) => ConnectIssueKind::Internal {
+                reason: InternalFailure::RemoteData,
+            },
         }
     }
 }
@@ -298,7 +310,7 @@ impl Error {
 impl Setback {
     pub fn issue(&self) -> ConnectIssueKind {
         match self {
-            Setback::RegisterWg(_) => ConnectIssueKind::RegistrationFailed,
+            Setback::RegisterWg { reason, .. } => ConnectIssueKind::RegistrationFailed { reason: *reason },
             Setback::OpenPing(_) => ConnectIssueKind::ExitUnreachable,
             Setback::Ping(_) => ConnectIssueKind::TunnelUnverified,
             Setback::RelayerSidecar(_) => ConnectIssueKind::PaymentRouteUnavailable,
@@ -311,7 +323,7 @@ impl Progress {
     pub fn resolves(&self, issue: ConnectIssueKind) -> bool {
         match self {
             Progress::RelayerSidecar(_) => issue == ConnectIssueKind::PaymentRouteUnavailable,
-            Progress::OpenPing(_) => issue == ConnectIssueKind::RegistrationFailed,
+            Progress::OpenPing(_) => matches!(issue, ConnectIssueKind::RegistrationFailed { .. }),
             Progress::StaticWgTunnel(_) => issue == ConnectIssueKind::ExitUnreachable,
             // The exit answers on the session, so failing pings are the payment wait.
             Progress::AwaitingPayment => issue == ConnectIssueKind::TunnelUnverified,
@@ -745,7 +757,7 @@ impl Display for Progress {
 impl Display for Setback {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Setback::RegisterWg(err) => write!(f, "Failed to register WireGuard key: {err}"),
+            Setback::RegisterWg { error, .. } => write!(f, "Failed to register WireGuard key: {error}"),
             Setback::OpenPing(err) => write!(f, "Failed to open main connection: {err}"),
             Setback::Ping(err) => write!(f, "Ping verification failed: {err}"),
             Setback::RelayerSidecar(err) => write!(f, "Failed to open the payment relayer route: {err}"),
@@ -1569,6 +1581,16 @@ mod connect_step_tests {
             ConnectIssueKind::InsufficientFunds
         );
         assert_eq!(Error::Payment(Deposit::Failed).issue(), ConnectIssueKind::PaymentFailed);
+    }
+
+    #[test]
+    fn host_side_errors_name_their_internal_reason() {
+        assert_eq!(
+            Error::Routing("no path".to_string()).issue(),
+            ConnectIssueKind::Internal {
+                reason: InternalFailure::Routing
+            }
+        );
     }
 
     #[test]

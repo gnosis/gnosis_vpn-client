@@ -8,7 +8,7 @@ use std::fmt::{self, Display};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
-use gnosis_vpn_ipc::{ApiVersion, ExitVersions, Health};
+use gnosis_vpn_ipc::{ApiVersion, ExitVersions, Health, RegistrationFailure};
 
 use crate::remote_data;
 
@@ -57,6 +57,17 @@ pub enum Error {
 }
 
 impl Error {
+    pub fn failure(&self) -> RegistrationFailure {
+        match self {
+            Error::Url(_) => RegistrationFailure::InvalidUrl,
+            Error::Request(_) => RegistrationFailure::Request,
+            Error::SocketConnect(_) => RegistrationFailure::LocalListenerUnreachable,
+            Error::ConnectionReset(_) => RegistrationFailure::ConnectionReset,
+            Error::Timeout(_) => RegistrationFailure::Timeout,
+            Error::RegistrationNotFound => RegistrationFailure::NotFound,
+        }
+    }
+
     /// The request never reached the exit: the host could not connect to its own session listener.
     pub fn is_local_connect(&self) -> bool {
         matches!(self, Error::SocketConnect(_))
@@ -339,7 +350,14 @@ pub(crate) mod tests {
         assert!(!err.is_local_connect(), "{err:?}");
         assert!(!err.is_listener_gone(), "{err:?}");
         assert!(matches!(err, Error::Timeout(_)), "{err:?}");
+        assert_eq!(err.failure(), RegistrationFailure::Timeout);
         let _ = held.join();
+    }
+
+    #[tokio::test]
+    async fn a_refused_local_connect_reads_as_an_unreachable_listener() {
+        let err = closed_listener_error().await;
+        assert_eq!(err.failure(), RegistrationFailure::LocalListenerUnreachable);
     }
 
     /// The freed port can be taken again by a parallel test, so retry until the connect is refused.

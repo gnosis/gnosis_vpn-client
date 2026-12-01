@@ -46,7 +46,7 @@ fn a_request_travels_in_a_versioned_envelope() {
     };
     round_trips(
         &envelope,
-        json!({"protocol": 6, "request": {"type": "connect", "destination": "berlin"}}),
+        json!({"protocol": 7, "request": {"type": "connect", "destination": "berlin"}}),
     );
 }
 
@@ -581,7 +581,7 @@ fn traffic_start_replies_are_tagged_objects() {
 }
 
 #[test]
-fn connect_issue_names_its_kind_without_internals() {
+fn connect_issue_names_its_kind_and_reason() {
     round_trips(
         &Connection::Reconnecting {
             destination: "berlin".into(),
@@ -589,8 +589,11 @@ fn connect_issue_names_its_kind_without_internals() {
             phase: Some(ConnectPhase::KillswitchLockdown),
             step: Some(ConnectStep::Securing),
             issue: Some(ConnectIssue {
-                kind: ConnectIssueKind::PaymentRouteUnavailable,
+                kind: ConnectIssueKind::RegistrationFailed {
+                    reason: RegistrationFailure::Timeout,
+                },
                 attempts: 2,
+                message: "Request timed out".to_string(),
             }),
         },
         json!({
@@ -599,7 +602,11 @@ fn connect_issue_names_its_kind_without_internals() {
             "since": 1_000,
             "phase": {"type": "killswitch_lockdown"},
             "step": {"type": "securing"},
-            "issue": {"kind": {"type": "payment_route_unavailable"}, "attempts": 2}
+            "issue": {
+                "kind": {"type": "registration_failed", "reason": {"type": "timeout"}},
+                "attempts": 2,
+                "message": "Request timed out"
+            }
         }),
     );
 }
