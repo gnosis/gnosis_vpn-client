@@ -80,6 +80,9 @@ pub(crate) enum Results {
     ExitNodesRetry {
         error: String,
     },
+    TicketParams {
+        res: Result<edgli::TicketParamsWatcher, Error>,
+    },
     NodeWxhoprWithdraw {
         res: Result<(), Error>,
     },
@@ -305,6 +308,12 @@ pub(crate) async fn node_wxhopr_withdraw(
 ) {
     let res = run_node_wxhopr_withdraw(&worker_params, blokli_config, hopr).await;
     let _ = results_sender.send(Results::NodeWxhoprWithdraw { res }).await;
+}
+
+/// The watcher seeds itself with a chain read, so it is built off the core loop.
+pub(crate) async fn watch_ticket_params(hopr: Arc<Hopr>, results_sender: mpsc::Sender<Results>) {
+    let res = hopr.watch_ticket_params().await.map_err(Error::from);
+    let _ = results_sender.send(Results::TicketParams { res }).await;
 }
 
 pub(crate) async fn wait_for_running(hopr: Arc<Hopr>, results_sender: mpsc::Sender<Results>) {
@@ -780,6 +789,10 @@ impl Display for Results {
             Results::RetryConnect { generation } => write!(f, "RetryConnect (gen {generation})"),
             Results::StrategySampleTick => write!(f, "StrategySampleTick"),
             Results::NerdStatsTicketStats { .. } => write!(f, "NerdStatsTicketStats"),
+            Results::TicketParams { res } => match res {
+                Ok(_) => write!(f, "TicketParams: Watching"),
+                Err(err) => write!(f, "TicketParams: Error({err})"),
+            },
             Results::QuickProbe {
                 destination, outcome, ..
             } => match outcome {

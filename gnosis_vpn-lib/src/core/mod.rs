@@ -4,7 +4,7 @@ use edgli::blokli::IncentiveOperations;
 use edgli::hopr_lib::api::types::internal::protocol::HoprPseudonym;
 use edgli::hopr_lib::api::types::primitive::prelude::ToHex;
 use edgli::hopr_lib::builder::Keypair;
-use futures_util::future::{AbortHandle, BoxFuture};
+use futures_util::future::AbortHandle;
 use thiserror::Error;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time;
@@ -126,6 +126,8 @@ pub struct Core {
     // runtime data
     phase: Phase,
     incentive_operations: Option<Arc<dyn IncentiveOperations>>,
+    /// Dropping it stops the watch task.
+    ticket_params: Option<edgli::TicketParamsWatcher>,
     hopr: Option<Arc<Hopr>>,
     minimum_balance_recommendation: Option<balance::BalanceRecommendation>,
     // Safe deployment waits on the recommendation, so its failure blocks startup too.
@@ -301,6 +303,7 @@ impl Core {
             phase: Phase::Initial { issue: None },
             hopr: None,
             incentive_operations: None,
+            ticket_params: None,
             minimum_balance_recommendation: None,
             minimum_balance_recommendation_issue: None,
             ideal_balance_recommendation: None,
@@ -489,38 +492,24 @@ impl Core {
                 match cmd {
                     WorkerCommand::NerdStats => {
                         tracing::debug!("incoming nerd stats request");
-                        // The pre-node connector is gone once the node runs.
-                        let ticket_stats: BoxFuture<'static, Result<edgli::blokli::TicketStats, String>> =
-                            match (self.hopr.clone(), self.incentive_operations.clone()) {
-                                (Some(hopr), _) => {
-                                    Box::pin(async move { hopr.ticket_stats().await.map_err(|e| e.to_string()) })
-                                }
-                                (None, Some(ops)) => {
-                                    Box::pin(async move { ops.ticket_stats().await.map_err(|e| e.to_string()) })
-                                }
-                                (None, None) => {
-                                    let _ = resp.send(Response::NerdStats(Box::new(ipc::NerdStats::NoInfo {
-                                        tickets: ipc::TicketStatsStatus::Waiting,
-                                        strategies: None,
-                                    })));
-                                    return true;
-                                }
-                            };
+                        if let Some(watcher) = &self.ticket_params {
+                            let tickets = ticket_stats_status(watcher.current());
+                            let _ = resp.send(Response::NerdStats(Box::new(self.nerd_stats(tickets))));
+                            return true;
+                        }
+                        // Before the node runs, only the pre-node connector reads ticket parameters.
+                        let Some(ops) = self.incentive_operations.clone() else {
+                            let tickets = ipc::TicketStatsStatus::Waiting;
+                            let _ = resp.send(Response::NerdStats(Box::new(self.nerd_stats(tickets))));
+                            return true;
+                        };
                         let sender = results_sender.clone();
                         tokio::spawn(async move {
-                            let ticket_stats_status = match ticket_stats.await {
-                                Ok(ts) => ipc::TicketStatsStatus::Available(ipc::TicketStats {
-                                    ticket_price: wire::wxhopr(ts.ticket_price),
-                                    winning_probability: ts.winning_probability.into(),
-                                }),
-                                Err(message) => ipc::TicketStatsStatus::Error { message },
+                            let res = match ops.ticket_stats().await {
+                                Ok(ts) => ticket_stats_status(ts),
+                                Err(e) => ipc::TicketStatsStatus::Error { message: e.to_string() },
                             };
-                            let _ = sender
-                                .send(Results::NerdStatsTicketStats {
-                                    res: ticket_stats_status,
-                                    resp,
-                                })
-                                .await;
+                            let _ = sender.send(Results::NerdStatsTicketStats { res, resp }).await;
                         });
                     }
 
@@ -718,6 +707,13 @@ impl Core {
                 tracing::warn!(%error, "exit node discovery failed - retrying");
                 self.spawn_exit_node_discovery_runner(results_sender, Duration::from_secs(30));
             }
+            Results::TicketParams { res } => match res {
+                Ok(watcher) => self.ticket_params = Some(watcher),
+                Err(err) => {
+                    tracing::warn!(%err, "ticket parameter watch failed - retrying");
+                    self.spawn_ticket_params_runner(results_sender, Duration::from_secs(30));
+                }
+            },
             Results::HoprConstruction(edgli_state) => {
                 if let Phase::Starting { issue, .. } = &self.phase {
                     // Progress within an attempt isn't recovery; only a started node clears the issue.
@@ -1337,40 +1333,8 @@ impl Core {
                 }
             }
 
-            Results::NerdStatsTicketStats {
-                res: ticket_stats_status,
-                resp,
-            } => {
-                let telemetry = nerd_stats_telemetry();
-                let strategies = self
-                    .strategy_state
-                    .as_ref()
-                    .map(|h| command::strategy_stats(telemetry.as_deref().unwrap_or_default(), h.state()));
-                let stats = match &self.phase {
-                    Phase::Connecting(conn) => {
-                        let bridge = self.probe_session_for(conn);
-                        let conn = command::conn_stats(conn, self.node_address, telemetry.as_deref(), bridge);
-                        ipc::NerdStats::Connecting {
-                            tickets: ticket_stats_status,
-                            strategies,
-                            conn,
-                        }
-                    }
-                    Phase::Connected(conn) => {
-                        let bridge = self.probe_session_for(conn);
-                        let conn = command::conn_stats(conn, self.node_address, telemetry.as_deref(), bridge);
-                        ipc::NerdStats::Connected {
-                            tickets: ticket_stats_status,
-                            strategies,
-                            conn,
-                        }
-                    }
-                    _ => ipc::NerdStats::NoInfo {
-                        tickets: ticket_stats_status,
-                        strategies,
-                    },
-                };
-                let _ = resp.send(Response::NerdStats(Box::new(stats)));
+            Results::NerdStatsTicketStats { res, resp } => {
+                let _ = resp.send(Response::NerdStats(Box::new(self.nerd_stats(res))));
             }
         };
         return true;
@@ -1821,6 +1785,20 @@ impl Core {
                     .await
             });
         }
+    }
+
+    fn spawn_ticket_params_runner(&self, results_sender: &mpsc::Sender<Results>, delay: Duration) {
+        let Some(hopr) = self.hopr.clone() else { return };
+        let cancel = self.cancel_on_shutdown.clone();
+        let results_sender = results_sender.clone();
+        tokio::spawn(async move {
+            cancel
+                .run_until_cancelled(async move {
+                    time::sleep(delay).await;
+                    runner::watch_ticket_params(hopr, results_sender).await;
+                })
+                .await
+        });
     }
 
     fn spawn_ideal_balance_recommendation_runner(&self, results_sender: &mpsc::Sender<Results>, delay: Duration) {
@@ -2423,6 +2401,35 @@ impl Core {
     }
 
     /// Snapshot of everything `Command::Status` reports.
+    fn nerd_stats(&self, tickets: ipc::TicketStatsStatus) -> ipc::NerdStats {
+        let telemetry = nerd_stats_telemetry();
+        let strategies = self
+            .strategy_state
+            .as_ref()
+            .map(|h| command::strategy_stats(telemetry.as_deref().unwrap_or_default(), h.state()));
+        match &self.phase {
+            Phase::Connecting(conn) => {
+                let bridge = self.probe_session_for(conn);
+                let conn = command::conn_stats(conn, self.node_address, telemetry.as_deref(), bridge);
+                ipc::NerdStats::Connecting {
+                    tickets,
+                    strategies,
+                    conn,
+                }
+            }
+            Phase::Connected(conn) => {
+                let bridge = self.probe_session_for(conn);
+                let conn = command::conn_stats(conn, self.node_address, telemetry.as_deref(), bridge);
+                ipc::NerdStats::Connected {
+                    tickets,
+                    strategies,
+                    conn,
+                }
+            }
+            _ => ipc::NerdStats::NoInfo { tickets, strategies },
+        }
+    }
+
     fn build_status(&self) -> ipc::Status {
         let runmode = match self.phase.clone() {
             Phase::Initial { issue } => RunMode::Init { issue },
@@ -2806,6 +2813,7 @@ impl Core {
         self.incentive_operations = None;
         self.channel_settle = balance::ChannelSettle::new(Instant::now());
         self.spawn_exit_node_discovery_runner(results_sender, Duration::ZERO);
+        self.spawn_ticket_params_runner(results_sender, Duration::ZERO);
         self.spawn_ideal_balance_recommendation_runner(results_sender, Duration::ZERO);
         self.spawn_capacity_allocations_runner(results_sender, Duration::ZERO);
         self.spawn_balances_runner(results_sender, Duration::ZERO);
@@ -2980,6 +2988,13 @@ fn connection_view(
 }
 
 /// Best-effort telemetry for nerd stats; one scrape feeds both the strategy counters and the SURB gauges.
+fn ticket_stats_status(ts: edgli::blokli::TicketStats) -> ipc::TicketStatsStatus {
+    ipc::TicketStatsStatus::Available(ipc::TicketStats {
+        ticket_price: wire::wxhopr(ts.ticket_price),
+        winning_probability: ts.winning_probability.into(),
+    })
+}
+
 fn nerd_stats_telemetry() -> Option<String> {
     match hopr::telemetry() {
         Ok(t) => Some(t),
@@ -3372,6 +3387,33 @@ mod tests {
         ) -> edgli::errors::Result<()> {
             Err(unused())
         }
+    }
+
+    #[tokio::test]
+    async fn nerd_stats_waits_for_ticket_params_without_a_connector() {
+        let TestCore { mut core, results, .. } = fresh_core().await;
+
+        let (resp, response) = tokio::sync::oneshot::channel();
+        core.on_event(
+            WorkerToCore::WorkerCommand {
+                cmd: WorkerCommand::NerdStats,
+                resp,
+            },
+            &results,
+        )
+        .await;
+        core.cancel_on_shutdown.cancel();
+
+        let Response::NerdStats(stats) = response.await.unwrap() else {
+            panic!("expected nerd stats");
+        };
+        assert!(matches!(
+            *stats,
+            ipc::NerdStats::NoInfo {
+                tickets: ipc::TicketStatsStatus::Waiting,
+                ..
+            }
+        ));
     }
 
     #[tokio::test]

@@ -6,7 +6,7 @@ use edgli::{
     hopr_lib::{
         HopRouting, HoprSessionClientConfig,
         api::{
-            chain::{AccountSelector, ChainKeyOperations, ChainPathResolver, ChainReadAccountOperations, ChainValues},
+            chain::{AccountSelector, ChainKeyOperations, ChainPathResolver, ChainReadAccountOperations},
             graph::NetworkGraphView,
             node::HasChainApi,
             types::{
@@ -474,24 +474,6 @@ impl Hopr {
         })
     }
 
-    /// Read off the node's own connector, so the pre-node one need not outlive startup.
-    #[tracing::instrument(skip(self), level = "debug", ret, err)]
-    pub async fn ticket_stats(&self) -> Result<edgli::blokli::TicketStats, HoprError> {
-        let chain_api = self.edgli.chain_api();
-        let ticket_price = chain_api
-            .minimum_ticket_price()
-            .await
-            .map_err(|e| HoprError::HoprLib(HoprLibError::GeneralError(e.to_string())))?;
-        let winning_probability = chain_api
-            .minimum_incoming_ticket_win_prob()
-            .await
-            .map_err(|e| HoprError::HoprLib(HoprLibError::GeneralError(e.to_string())))?;
-        Ok(edgli::blokli::TicketStats {
-            ticket_price,
-            winning_probability,
-        })
-    }
-
     /// wxHOPR on the node wallet, which belongs in the Safe.
     #[tracing::instrument(skip(self), level = "debug", ret, err)]
     pub async fn node_wxhopr(&self) -> Result<HoprBalance, HoprError> {
@@ -512,6 +494,15 @@ impl Hopr {
         self.edgli
             .watch_exit_nodes(initial)
             .map_err(|e| HoprError::ExitNodeWatch(e.to_string()))
+    }
+
+    /// Live ticket price and winning probability off this node's chain connector.
+    #[tracing::instrument(skip_all, level = "debug", err)]
+    pub async fn watch_ticket_params(&self) -> Result<edgli::TicketParamsWatcher, HoprError> {
+        self.edgli
+            .watch_ticket_params()
+            .await
+            .map_err(HoprError::TicketParamsWatch)
     }
 
     #[tracing::instrument(skip(self), level = "debug")]
