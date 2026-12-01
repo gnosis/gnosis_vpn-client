@@ -288,23 +288,17 @@ impl Error {
             Error::Ping(_) => ConnectIssueKind::TunnelUnverified,
             Error::Payment(Deposit::Refused) => ConnectIssueKind::InsufficientFunds,
             Error::Payment(_) => ConnectIssueKind::PaymentFailed,
-            Error::Runtime(_) => ConnectIssueKind::Internal {
-                reason: InternalFailure::Runtime,
-            },
-            Error::SurbConfig(_) => ConnectIssueKind::Internal {
-                reason: InternalFailure::SurbConfig,
-            },
-            Error::Routing(_) => ConnectIssueKind::Internal {
-                reason: InternalFailure::Routing,
-            },
-            Error::WireGuard(_) => ConnectIssueKind::Internal {
-                reason: InternalFailure::WireGuard,
-            },
-            Error::RemoteData(_) => ConnectIssueKind::Internal {
-                reason: InternalFailure::RemoteData,
-            },
+            Error::Runtime(_) => internal(InternalFailure::Runtime),
+            Error::SurbConfig(_) => internal(InternalFailure::SurbConfig),
+            Error::Routing(_) => internal(InternalFailure::Routing),
+            Error::WireGuard(_) => internal(InternalFailure::WireGuard),
+            Error::RemoteData(_) => internal(InternalFailure::RemoteData),
         }
     }
+}
+
+fn internal(reason: InternalFailure) -> ConnectIssueKind {
+    ConnectIssueKind::Internal { reason }
 }
 
 impl Setback {

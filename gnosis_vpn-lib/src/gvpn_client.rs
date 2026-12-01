@@ -328,6 +328,7 @@ pub(crate) mod tests {
 
         assert!(err.is_local_connect(), "{err:?}");
         assert!(err.is_listener_gone(), "{err:?}");
+        assert_eq!(err.failure(), RegistrationFailure::LocalListenerUnreachable);
     }
 
     /// A listener that accepts but never answers is a request failure, not a local connect one.
@@ -352,12 +353,6 @@ pub(crate) mod tests {
         assert!(matches!(err, Error::Timeout(_)), "{err:?}");
         assert_eq!(err.failure(), RegistrationFailure::Timeout);
         let _ = held.join();
-    }
-
-    #[tokio::test]
-    async fn a_refused_local_connect_reads_as_an_unreachable_listener() {
-        let err = closed_listener_error().await;
-        assert_eq!(err.failure(), RegistrationFailure::LocalListenerUnreachable);
     }
 
     /// The freed port can be taken again by a parallel test, so retry until the connect is refused.
