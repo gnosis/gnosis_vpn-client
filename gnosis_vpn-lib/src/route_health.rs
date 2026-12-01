@@ -151,16 +151,6 @@ impl RouteHealth {
         matches!(self.state, RouteHealthState::Unrecoverable { .. })
     }
 
-    /// A config-level refusal; only a config change lifts it, so probing it is pointless.
-    pub(crate) fn is_not_allowed(&self) -> bool {
-        matches!(
-            self.state,
-            RouteHealthState::Unrecoverable {
-                reason: UnrecoverableReason::NotAllowed
-            }
-        )
-    }
-
     /// The exit's own version latch; an upgrade lifts it, so it stays worth re-checking.
     pub(crate) fn is_incompatible_api(&self) -> bool {
         matches!(
@@ -169,6 +159,11 @@ impl RouteHealth {
                 reason: UnrecoverableReason::IncompatibleApiVersion { .. }
             }
         )
+    }
+
+    /// One rule for every probe kind: a walked path, or an exit latch only a probe can lift.
+    pub(crate) fn can_probe(&self) -> bool {
+        self.is_routable() || self.is_incompatible_api()
     }
 
     /// Record what the walk found. Returns true iff the route just became routable.
@@ -464,19 +459,20 @@ mod tests {
     }
 
     #[test]
-    fn only_the_config_latch_blocks_a_probe() {
-        let routable = RouteHealth::new(&destination(1), false, false);
-        assert!(!routable.is_not_allowed());
-        assert!(!routable.is_incompatible_api());
+    fn a_probe_needs_a_walked_path_or_an_api_latch_to_lift() {
+        let mut rh = RouteHealth::new(&destination(1), false, false);
+        assert!(!rh.can_probe(), "not walked yet");
+        rh.apply_walk(walk_with_paths(SystemTime::now()));
+        assert!(rh.can_probe());
+        rh.apply_walk(no_path(0, 2));
+        assert!(!rh.can_probe(), "no open channel leaves no path");
 
         let insecure = RouteHealth::new(&destination(0), false, false);
-        assert!(insecure.is_not_allowed());
-        assert!(!insecure.is_incompatible_api());
+        assert!(!insecure.can_probe());
 
         let mut incompatible = RouteHealth::new(&destination(1), false, false);
         incompatible.apply_api_versions(&[ApiVersion::new(99)]);
-        assert!(!incompatible.is_not_allowed(), "an upgrade can still lift this one");
-        assert!(incompatible.is_incompatible_api());
+        assert!(incompatible.can_probe(), "an upgrade can still lift this one");
     }
 
     #[test]
