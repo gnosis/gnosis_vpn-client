@@ -1792,7 +1792,7 @@ impl Core {
             return false;
         };
         handle.abort();
-        // Awaiting ensures the old attempt released the ticket store before a new one opens it.
+        // Transport tasks may outlive this await; a still-open store fails the new start into the regular failure path.
         let outcome = handle.await;
         outcome.is_err_and(|err| err.is_cancelled())
     }
