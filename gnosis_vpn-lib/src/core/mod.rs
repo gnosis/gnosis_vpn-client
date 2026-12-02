@@ -958,6 +958,10 @@ impl Core {
                 }
                 (Err(connection::up::Error::GvpnClient(err)), Phase::Connecting(conn)) if err.is_listener_gone() => {
                     tracing::warn!(error = ?err, %conn, "probe session listener gone during registration - replacing the probe and restarting the attempt");
+                    self.note_connect_issue(
+                        ipc::ConnectIssueKind::RegistrationFailed { reason: err.failure() },
+                        connection::up::root_cause(&err),
+                    );
                     // Replaced even if a disconnect still unregisters over it: that session is dead for everyone.
                     let requested = self
                         .probe
@@ -3481,6 +3485,13 @@ mod tests {
         assert!(keep_worker);
         assert!(matches!(core.phase, Phase::HoprRunning));
         assert!(core.resume.is_some(), "key kept");
+        let issue = core.connect_issue.as_ref().expect("connect issue noted");
+        assert_eq!(
+            issue.kind,
+            ipc::ConnectIssueKind::RegistrationFailed {
+                reason: ipc::RegistrationFailure::LocalListenerUnreachable
+            }
+        );
     }
 
     #[tokio::test]
