@@ -588,8 +588,8 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn temporary_key_is_namespaced() {
-        assert_eq!(temporary_dns_key("utun8"), "State:/Network/Service/com.gnosisvpn.utun8/DNS");
+    fn temporary_key_matches_the_tunnel_service_key() {
+        assert_eq!(temporary_dns_key("utun8"), "State:/Network/Service/utun8/DNS");
     }
 }
 
