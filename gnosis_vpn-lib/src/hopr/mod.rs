@@ -21,7 +21,6 @@ pub use pix_config::{CURVY_ZK_DIR_ENV, PixConfig};
 pub use pix_pool::PixPool;
 pub use strategy_config::StrategyConfig;
 
-pub const ENV_VAR_CONFIG: &str = "GNOSISVPN_HOPR_CONFIG_PATH";
 pub const ENV_VAR_BLOKLI_URL: &str = "GNOSISVPN_HOPR_BLOKLI_URL";
 
 pub fn telemetry() -> Result<String, HoprError> {
