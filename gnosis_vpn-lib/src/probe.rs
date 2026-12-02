@@ -224,6 +224,10 @@ impl Probe {
     }
 
     /// The session once every check has passed on it; what a connection may register over.
+    pub(crate) fn last_error(&self) -> Option<&str> {
+        self.last_error.as_deref()
+    }
+
     pub(crate) fn ready_session(&self) -> Option<&SessionClientMetadata> {
         match self.state {
             ProbeState::Ready => self.session.as_ref(),
@@ -589,7 +593,7 @@ impl Checker {
             }
             Err(err) => {
                 tracing::warn!(?check, ?err, "probe check failed");
-                let error = crate::connection::up::root_cause(&err);
+                let error = root_cause(&err);
                 (
                     Event::Failed {
                         check,

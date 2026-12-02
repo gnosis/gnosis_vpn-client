@@ -1238,11 +1238,7 @@ impl Core {
                 let key = probe.key();
                 let was_ready = probe.ready_session().is_some();
                 let reopening = matches!(event, probe::Event::Reopening { .. });
-                let failure = match &event {
-                    probe::Event::OpenFailed { error } => Some(error.clone()),
-                    probe::Event::Failed { check, error } => Some(format!("{check:?} check failed: {error}")),
-                    _ => None,
-                };
+                let failed = matches!(event, probe::Event::OpenFailed { .. } | probe::Event::Failed { .. });
                 if let probe::Event::Version { versions, .. } = &event
                     && let Some(rh) = self.route_healths.get_mut(&key)
                 {
@@ -1250,6 +1246,7 @@ impl Core {
                 }
                 probe.apply(event);
                 let is_ready = probe.ready_session().is_some();
+                let failure = probe.last_error().filter(|_| failed).map(str::to_owned);
                 let target_waits = self.target_key() == Some(key) && self.checking_exit();
                 if let Some(error) = failure
                     && target_waits

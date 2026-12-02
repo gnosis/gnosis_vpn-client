@@ -300,7 +300,6 @@ impl Error {
     pub fn message(&self) -> String {
         match self {
             Error::Ping(text) | Error::Runtime(text) | Error::Routing(text) => text.clone(),
-            Error::Payment(_) => self.to_string(),
             other => root_cause(other),
         }
     }
@@ -331,8 +330,10 @@ impl Setback {
 
     pub fn message(&self) -> String {
         match self {
-            Setback::RegisterWg { error, .. } => error.clone(),
-            Setback::OpenPing(error) | Setback::Ping(error) | Setback::RelayerSidecar(error) => error.clone(),
+            Setback::RegisterWg { error, .. }
+            | Setback::OpenPing(error)
+            | Setback::Ping(error)
+            | Setback::RelayerSidecar(error) => error.clone(),
         }
     }
 }
