@@ -153,7 +153,8 @@ pub async fn versions(client: &Client, socket_addr: SocketAddr, timeout: Duratio
         .map_err(connect_errors)?
         .error_for_status()?
         .json::<PublishedVersions>()
-        .await?;
+        .await
+        .map_err(body_errors)?;
 
     // Labels this client cannot parse are versions it does not speak, so they must not fail the check.
     let api = resp.versions.iter().filter_map(|label| label.parse().ok()).collect();
@@ -207,7 +208,8 @@ pub async fn health(client: &Client, socket_addr: SocketAddr, timeout: Duration)
         .map_err(connect_errors)?
         .error_for_status()?
         .json::<Health>()
-        .await?;
+        .await
+        .map_err(body_errors)?;
 
     Ok(resp)
 }
@@ -238,7 +240,8 @@ pub async fn register(client: &Client, input: &Input) -> Result<Registration, Er
         .map_err(connect_errors)?
         .error_for_status()?
         .json::<Registration>()
-        .await?;
+        .await
+        .map_err(body_errors)?;
 
     Ok(resp)
 }
@@ -281,6 +284,15 @@ fn connect_errors(err: reqwest::Error) -> Error {
         Error::Timeout(err)
     } else if err.is_request() {
         Error::ConnectionReset(err)
+    } else {
+        err.into()
+    }
+}
+
+/// The timeout spans the body read too, so an exit stalling after the headers is still a timeout.
+fn body_errors(err: reqwest::Error) -> Error {
+    if err.is_timeout() {
+        Error::Timeout(err)
     } else {
         err.into()
     }
@@ -353,6 +365,29 @@ pub(crate) mod tests {
         assert!(matches!(err, Error::Timeout(_)), "{err:?}");
         assert_eq!(err.failure(), RegistrationFailure::Timeout);
         assert_eq!(crate::connection::up::root_cause(&err), "operation timed out");
+        let _ = held.join();
+    }
+
+    /// An exit that sends headers and then stalls the body still times out.
+    #[tokio::test]
+    async fn a_stalled_body_is_a_timeout() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("local addr");
+        let held = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut request = [0u8; 4096];
+            let _ = std::io::Read::read(&mut stream, &mut request);
+            let headers = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{";
+            let _ = std::io::Write::write_all(&mut stream, headers.as_bytes());
+            std::thread::sleep(Duration::from_secs(1));
+        });
+        let input = Input::new("pub".to_string(), addr, Duration::from_millis(300));
+
+        let err = register(&Client::new(), &input)
+            .await
+            .expect_err("stalled body times out");
+
+        assert_eq!(err.failure(), RegistrationFailure::Timeout, "{err:?}");
         let _ = held.join();
     }
 
