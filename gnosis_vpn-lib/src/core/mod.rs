@@ -911,17 +911,14 @@ impl Core {
                 match self.phase.clone() {
                     Phase::Connecting(mut conn) => match evt {
                         connection::up::Event::Progress(e) => {
-                            if self.connect_issue.is_some_and(|issue| e.resolves(issue.kind)) {
+                            if self.connect_issue.as_ref().is_some_and(|issue| e.resolves(issue.kind)) {
                                 self.connect_issue = None;
                             }
                             conn.connect_progress(*e);
                             self.phase = Phase::Connecting(conn);
                         }
                         connection::up::Event::Setback(e) => {
-                            self.note_connect_issue(e.issue());
-                            if let Some(rh) = self.route_healths.get_mut(&conn.destination.key()) {
-                                rh.with_error(e.to_string());
-                            }
+                            self.note_connect_issue(e.issue(), e.message());
                         }
                     },
                     phase => {
@@ -974,6 +971,10 @@ impl Core {
                 }
                 (Err(connection::up::Error::GvpnClient(err)), Phase::Connecting(conn)) if err.is_listener_gone() => {
                     tracing::warn!(error = ?err, %conn, "probe session listener gone during registration - replacing the probe and restarting the attempt");
+                    self.note_connect_issue(
+                        ipc::ConnectIssueKind::RegistrationFailed { reason: err.failure() },
+                        connection::up::root_cause(&err),
+                    );
                     // Replaced even if a disconnect still unregisters over it: that session is dead for everyone.
                     let requested = self
                         .probe
@@ -993,12 +994,9 @@ impl Core {
                             format!("wg pump exited: {}", exit.reason),
                             pump_exit_issue(&conn.phase.1),
                         ),
-                        None => (err.to_string(), err.issue()),
+                        None => (err.message(), err.issue()),
                     };
-                    self.note_connect_issue(issue);
-                    if let Some(rh) = self.route_healths.get_mut(&conn.destination.key()) {
-                        rh.with_error(error);
-                    }
+                    self.note_connect_issue(issue, error);
                     // By identity: a dropped target must still restart the worker, not stick in Connecting.
                     let failed_the_target = self.target.as_deref() == Some(conn.destination.connect_id.as_str());
                     if !failed_the_target {
@@ -1265,9 +1263,12 @@ impl Core {
                 }
                 probe.apply(event);
                 let is_ready = probe.ready_session().is_some();
+                let failure = probe.last_error().filter(|_| failed).map(str::to_owned);
                 let target_waits = self.target_key() == Some(key) && self.checking_exit();
-                if failed && target_waits {
-                    self.note_connect_issue(ipc::ConnectIssueKind::ExitUnreachable);
+                if let Some(error) = failure
+                    && target_waits
+                {
+                    self.note_connect_issue(ipc::ConnectIssueKind::ExitUnreachable, error);
                 }
                 if !was_ready && is_ready {
                     if target_waits {
@@ -2569,7 +2570,7 @@ impl Core {
             self.target.as_deref(),
             checking_exit_since,
             reconnect_at,
-            self.connect_issue,
+            self.connect_issue.clone(),
             pix,
         );
         let disconnecting = self
@@ -2691,8 +2692,8 @@ impl Core {
         }
     }
 
-    fn note_connect_issue(&mut self, kind: ipc::ConnectIssueKind) {
-        self.connect_issue = Some(next_connect_issue(self.connect_issue, kind));
+    fn note_connect_issue(&mut self, kind: ipc::ConnectIssueKind, message: String) {
+        self.connect_issue = Some(next_connect_issue(self.connect_issue.take(), kind, message));
     }
 
     /// The ping session becomes the main one, so it is the session that pays the exit.
@@ -2984,14 +2985,23 @@ fn pump_exit_issue(phase: &connection::up::Phase) -> ipc::ConnectIssueKind {
     }
 }
 
-/// A different kind starts a new count: the earlier issue was got past.
-fn next_connect_issue(current: Option<ipc::ConnectIssue>, kind: ipc::ConnectIssueKind) -> ipc::ConnectIssue {
-    match current {
-        Some(issue) if issue.kind == kind => ipc::ConnectIssue {
-            kind,
-            attempts: issue.attempts + 1,
-        },
-        _ => ipc::ConnectIssue { kind, attempts: 1 },
+/// Another kind starts over, as the earlier step was got past; another reason keeps counting.
+fn next_connect_issue(
+    current: Option<ipc::ConnectIssue>,
+    kind: ipc::ConnectIssueKind,
+    message: String,
+) -> ipc::ConnectIssue {
+    let same_kind = current
+        .as_ref()
+        .is_some_and(|issue| std::mem::discriminant(&issue.kind) == std::mem::discriminant(&kind));
+    let attempts = match current {
+        Some(issue) if same_kind => issue.attempts + 1,
+        _ => 1,
+    };
+    ipc::ConnectIssue {
+        kind,
+        attempts,
+        message,
     }
 }
 
@@ -3703,6 +3713,13 @@ mod tests {
         assert!(keep_worker);
         assert!(matches!(core.phase, Phase::HoprRunning));
         assert!(core.resume.is_some(), "key kept");
+        let issue = core.connect_issue.as_ref().expect("connect issue noted");
+        assert_eq!(
+            issue.kind,
+            ipc::ConnectIssueKind::RegistrationFailed {
+                reason: ipc::RegistrationFailure::LocalListenerUnreachable
+            }
+        );
     }
 
     #[tokio::test]
@@ -3734,8 +3751,11 @@ mod tests {
 
         assert!(keep_worker);
         assert!(matches!(core.phase, Phase::Connecting(_)), "retrying in place");
-        let error = core.route_healths.get(&key).and_then(|rh| rh.last_error());
-        assert_eq!(error, Some("wg pump exited: SessionClosed"));
+        let issue = core.connect_issue.as_ref().expect("connect issue noted");
+        assert_eq!(issue.message, "wg pump exited: SessionClosed");
+        // Graph walks clear route health errors, so the connect error must live only on the issue.
+        let route_error = core.route_healths.get(&key).and_then(|rh| rh.last_error());
+        assert_eq!(route_error, None);
         core.cancel_on_shutdown.cancel();
     }
 
@@ -4123,6 +4143,7 @@ mod tests {
         let issue = ipc::ConnectIssue {
             kind: ipc::ConnectIssueKind::ExitUnreachable,
             attempts: 3,
+            message: "no path".to_string(),
         };
         let connection = connection_view(
             &Phase::HoprRunning,
@@ -4130,7 +4151,7 @@ mod tests {
             Some("exit"),
             Some(since),
             3,
-            Some(issue),
+            Some(issue.clone()),
             None,
         );
         assert_eq!(
@@ -4217,10 +4238,29 @@ mod tests {
     #[test]
     fn a_repeated_issue_counts_up_and_another_starts_over() {
         let route = ipc::ConnectIssueKind::PaymentRouteUnavailable;
-        let first = next_connect_issue(None, route);
-        let again = next_connect_issue(Some(first), route);
-        let other = next_connect_issue(Some(again), ipc::ConnectIssueKind::ExitUnreachable);
+        let first = next_connect_issue(None, route, "first".to_string());
+        let again = next_connect_issue(Some(first.clone()), route, "again".to_string());
+        let other = next_connect_issue(
+            Some(again.clone()),
+            ipc::ConnectIssueKind::ExitUnreachable,
+            "other".to_string(),
+        );
         assert_eq!((first.attempts, again.attempts, other.attempts), (1, 2, 1));
+        assert_eq!(again.message, "again", "the latest failure wins");
+    }
+
+    #[test]
+    fn another_registration_reason_keeps_counting() {
+        let timeout = ipc::ConnectIssueKind::RegistrationFailed {
+            reason: ipc::RegistrationFailure::Timeout,
+        };
+        let reset = ipc::ConnectIssueKind::RegistrationFailed {
+            reason: ipc::RegistrationFailure::ConnectionReset,
+        };
+        let first = next_connect_issue(None, timeout, "timed out".to_string());
+        let again = next_connect_issue(Some(first), reset, "reset".to_string());
+        assert_eq!(again.attempts, 2);
+        assert_eq!(again.kind, reset, "the latest reason wins");
     }
 
     #[test]
@@ -4229,10 +4269,11 @@ mod tests {
         let issue = ipc::ConnectIssue {
             kind: ipc::ConnectIssueKind::PaymentRouteUnavailable,
             attempts: 2,
+            message: "no relayer route".to_string(),
         };
-        let connection = connection_view(&phase, None, None, None, 3, Some(issue), None);
+        let connection = connection_view(&phase, None, None, None, 3, Some(issue.clone()), None);
         assert!(
-            matches!(connection, ipc::Connection::Connecting { step: ipc::ConnectStep::Securing, issue: Some(i), .. } if i == issue),
+            matches!(connection, ipc::Connection::Connecting { step: ipc::ConnectStep::Securing, issue: Some(ref i), .. } if *i == issue),
             "{connection:?}"
         );
     }

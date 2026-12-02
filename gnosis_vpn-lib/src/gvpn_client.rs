@@ -8,7 +8,7 @@ use std::fmt::{self, Display};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
-use gnosis_vpn_ipc::{ApiVersion, ExitVersions, Health};
+use gnosis_vpn_ipc::{ApiVersion, ExitVersions, Health, RegistrationFailure};
 
 use crate::remote_data;
 
@@ -44,19 +44,30 @@ pub struct Input {
 pub enum Error {
     #[error("Error parsing url: {0}")]
     Url(#[from] url::ParseError),
-    #[error("Error making http request: {0:?}")]
+    #[error("Error making http request")]
     Request(#[from] reqwest::Error),
-    #[error("Error connecting on specified port: {0:?}")]
-    SocketConnect(reqwest::Error),
-    #[error("Connection reset by peer: {0:?}")]
-    ConnectionReset(reqwest::Error),
-    #[error("Request timed out: {0:?}")]
-    Timeout(reqwest::Error),
+    #[error("Error connecting on specified port")]
+    SocketConnect(#[source] reqwest::Error),
+    #[error("Connection reset by peer")]
+    ConnectionReset(#[source] reqwest::Error),
+    #[error("Request timed out")]
+    Timeout(#[source] reqwest::Error),
     #[error("Registration not found")]
     RegistrationNotFound,
 }
 
 impl Error {
+    pub fn failure(&self) -> RegistrationFailure {
+        match self {
+            Error::Url(_) => RegistrationFailure::InvalidUrl,
+            Error::Request(_) => RegistrationFailure::Request,
+            Error::SocketConnect(_) => RegistrationFailure::LocalListenerUnreachable,
+            Error::ConnectionReset(_) => RegistrationFailure::ConnectionReset,
+            Error::Timeout(_) => RegistrationFailure::Timeout,
+            Error::RegistrationNotFound => RegistrationFailure::NotFound,
+        }
+    }
+
     /// The request never reached the exit: the host could not connect to its own session listener.
     pub fn is_local_connect(&self) -> bool {
         matches!(self, Error::SocketConnect(_))
@@ -142,7 +153,8 @@ pub async fn versions(client: &Client, socket_addr: SocketAddr, timeout: Duratio
         .map_err(connect_errors)?
         .error_for_status()?
         .json::<PublishedVersions>()
-        .await?;
+        .await
+        .map_err(body_errors)?;
 
     // Labels this client cannot parse are versions it does not speak, so they must not fail the check.
     let api = resp.versions.iter().filter_map(|label| label.parse().ok()).collect();
@@ -196,7 +208,8 @@ pub async fn health(client: &Client, socket_addr: SocketAddr, timeout: Duration)
         .map_err(connect_errors)?
         .error_for_status()?
         .json::<Health>()
-        .await?;
+        .await
+        .map_err(body_errors)?;
 
     Ok(resp)
 }
@@ -227,7 +240,8 @@ pub async fn register(client: &Client, input: &Input) -> Result<Registration, Er
         .map_err(connect_errors)?
         .error_for_status()?
         .json::<Registration>()
-        .await?;
+        .await
+        .map_err(body_errors)?;
 
     Ok(resp)
 }
@@ -269,6 +283,18 @@ fn connect_errors(err: reqwest::Error) -> Error {
         // Before `is_request`, which also covers timeouts and would call them resets.
         Error::Timeout(err)
     } else if err.is_request() {
+        Error::ConnectionReset(err)
+    } else {
+        err.into()
+    }
+}
+
+/// Body-read failures keep their timeout/reset meaning even after the headers arrived.
+fn body_errors(err: reqwest::Error) -> Error {
+    let reset = io_error_of(&err).is_some_and(|e| e.kind() == std::io::ErrorKind::ConnectionReset);
+    if err.is_timeout() {
+        Error::Timeout(err)
+    } else if reset {
         Error::ConnectionReset(err)
     } else {
         err.into()
@@ -317,6 +343,7 @@ pub(crate) mod tests {
 
         assert!(err.is_local_connect(), "{err:?}");
         assert!(err.is_listener_gone(), "{err:?}");
+        assert_eq!(err.failure(), RegistrationFailure::LocalListenerUnreachable);
     }
 
     /// A listener that accepts but never answers is a request failure, not a local connect one.
@@ -339,7 +366,54 @@ pub(crate) mod tests {
         assert!(!err.is_local_connect(), "{err:?}");
         assert!(!err.is_listener_gone(), "{err:?}");
         assert!(matches!(err, Error::Timeout(_)), "{err:?}");
+        assert_eq!(err.failure(), RegistrationFailure::Timeout);
+        assert_eq!(crate::connection::up::root_cause(&err), "operation timed out");
         let _ = held.join();
+    }
+
+    /// An exit that sends headers and then stalls the body still times out.
+    #[tokio::test]
+    async fn a_stalled_body_is_a_timeout() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("local addr");
+        let held = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut request = [0u8; 4096];
+            let _ = std::io::Read::read(&mut stream, &mut request);
+            let headers = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{";
+            let _ = std::io::Write::write_all(&mut stream, headers.as_bytes());
+            std::thread::sleep(Duration::from_secs(1));
+        });
+        let input = Input::new("pub".to_string(), addr, Duration::from_millis(300));
+
+        let err = register(&Client::new(), &input)
+            .await
+            .expect_err("stalled body times out");
+
+        assert_eq!(err.failure(), RegistrationFailure::Timeout, "{err:?}");
+        let _ = held.join();
+    }
+
+    /// An exit that resets the connection mid-body is a reset, not a generic request error.
+    #[tokio::test]
+    async fn a_reset_body_is_a_connection_reset() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local addr");
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept");
+            let mut request = [0u8; 4096];
+            let _ = tokio::io::AsyncReadExt::read(&mut stream, &mut request).await;
+            let headers = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{";
+            let _ = tokio::io::AsyncWriteExt::write_all(&mut stream, headers.as_bytes()).await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            stream.set_zero_linger().expect("zero linger");
+        });
+        let input = Input::new("pub".to_string(), addr, Duration::from_secs(5));
+
+        let err = register(&Client::new(), &input).await.expect_err("reset body fails");
+
+        assert_eq!(err.failure(), RegistrationFailure::ConnectionReset, "{err:?}");
+        let _ = server.await;
     }
 
     /// The freed port can be taken again by a parallel test, so retry until the connect is refused.
