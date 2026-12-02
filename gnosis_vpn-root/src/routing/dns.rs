@@ -147,7 +147,7 @@ fn resolvconf_del_args(interface: &str) -> [&str; 2] {
 #[cfg(any(target_os = "macos", test))]
 fn scutil_set_script(interface: &str, servers: &[&str]) -> String {
     format!(
-        "open\nd.init\nd.add ServerAddresses * {}\nset State:/Network/Service/{}/DNS\nquit\n",
+        "open\nd.init\nd.add ServerAddresses * {}\nd.add SupplementalMatchDomains * \"\"\nd.add SupplementalMatchOrders * # 1\nset State:/Network/Service/{}/DNS\nquit\n",
         servers.join(" "),
         interface
     )
@@ -540,7 +540,7 @@ mod tests {
     fn scutil_scripts_target_the_interface_service_key() {
         assert_eq!(
             scutil_set_script("utun8", &["1.1.1.1", "8.8.8.8"]),
-            "open\nd.init\nd.add ServerAddresses * 1.1.1.1 8.8.8.8\nset State:/Network/Service/utun8/DNS\nquit\n"
+            "open\nd.init\nd.add ServerAddresses * 1.1.1.1 8.8.8.8\nd.add SupplementalMatchDomains * \"\"\nd.add SupplementalMatchOrders * # 1\nset State:/Network/Service/utun8/DNS\nquit\n"
         );
         assert_eq!(
             scutil_remove_script("utun8"),
