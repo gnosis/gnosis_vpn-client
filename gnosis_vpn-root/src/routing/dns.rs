@@ -154,7 +154,7 @@ fn scutil_remove_script(interface: &str) -> String {
     format!("open\nremove State:/Network/Service/{interface}/DNS\nquit\n")
 }
 
-/// scutil script printing the resolver stored by [`scutil_set_script`].
+/// scutil script inspecting a legacy persistent resolver.
 #[cfg(any(target_os = "macos", test))]
 fn scutil_show_script(interface: &str) -> String {
     format!("open\nshow State:/Network/Service/{interface}/DNS\nquit\n")
@@ -376,7 +376,7 @@ pub(super) struct TemporaryDnsGuard {
 #[cfg(target_os = "macos")]
 impl Drop for TemporaryDnsGuard {
     fn drop(&mut self) {
-        self.stop.take();
+        drop(self.stop.take());
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
@@ -588,7 +588,6 @@ mod tests {
     fn temporary_key_is_namespaced() {
         assert_eq!(temporary_dns_key("utun8"), "State:/Network/Service/com.gnosisvpn.utun8/DNS");
     }
-
 }
 
 #[cfg(all(test, target_os = "linux"))]
