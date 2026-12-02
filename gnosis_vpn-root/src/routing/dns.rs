@@ -385,7 +385,10 @@ impl Drop for TemporaryDnsGuard {
 
 #[cfg(target_os = "macos")]
 fn temporary_dns_key(interface: &str) -> String {
-    format!("State:/Network/Service/com.gnosisvpn.{interface}/DNS")
+    // Keep the service-key shape used by the existing macOS resolver setup.
+    // The temporary-value session owns this key, and AddTemporaryValue refuses
+    // to overwrite an existing entry (including one belonging to another client).
+    format!("State:/Network/Service/{interface}/DNS")
 }
 
 #[cfg(target_os = "macos")]
