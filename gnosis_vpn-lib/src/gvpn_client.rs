@@ -289,10 +289,13 @@ fn connect_errors(err: reqwest::Error) -> Error {
     }
 }
 
-/// The timeout spans the body read too, so an exit stalling after the headers is still a timeout.
+/// Body-read failures keep their timeout/reset meaning even after the headers arrived.
 fn body_errors(err: reqwest::Error) -> Error {
+    let reset = io_error_of(&err).is_some_and(|e| e.kind() == std::io::ErrorKind::ConnectionReset);
     if err.is_timeout() {
         Error::Timeout(err)
+    } else if reset {
+        Error::ConnectionReset(err)
     } else {
         err.into()
     }
@@ -389,6 +392,28 @@ pub(crate) mod tests {
 
         assert_eq!(err.failure(), RegistrationFailure::Timeout, "{err:?}");
         let _ = held.join();
+    }
+
+    /// An exit that resets the connection mid-body is a reset, not a generic request error.
+    #[tokio::test]
+    async fn a_reset_body_is_a_connection_reset() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local addr");
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept");
+            let mut request = [0u8; 4096];
+            let _ = tokio::io::AsyncReadExt::read(&mut stream, &mut request).await;
+            let headers = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{";
+            let _ = tokio::io::AsyncWriteExt::write_all(&mut stream, headers.as_bytes()).await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            stream.set_zero_linger().expect("zero linger");
+        });
+        let input = Input::new("pub".to_string(), addr, Duration::from_secs(5));
+
+        let err = register(&Client::new(), &input).await.expect_err("reset body fails");
+
+        assert_eq!(err.failure(), RegistrationFailure::ConnectionReset, "{err:?}");
+        let _ = server.await;
     }
 
     /// The freed port can be taken again by a parallel test, so retry until the connect is refused.
