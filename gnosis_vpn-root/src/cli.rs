@@ -50,10 +50,6 @@ pub struct Cli {
     #[arg(long, env = worker::ENV_VAR_WORKER_BINARY, default_value = worker::DEFAULT_WORKER_BINARY)]
     pub worker_binary: PathBuf,
 
-    /// Hopr edge client configuration path
-    #[arg(long, env = hopr::ENV_VAR_CONFIG, default_value = None) ]
-    pub hopr_config_path: Option<PathBuf>,
-
     /// Hopr Blokli URL used for on chain queries
     #[arg(long, env = hopr::ENV_VAR_BLOKLI_URL)]
     pub hopr_blokli_url: Url,
@@ -74,22 +70,12 @@ pub fn parse() -> Cli {
 impl Cli {
     /// The worker's view of these arguments, its owner's dirs and the Blokli pin while the killswitch blocks DNS.
     pub fn spawn_params(&self, pinned_blokli_ip: Option<Ipv4Addr>, user_dirs: UserDirs) -> SpawnParams {
-        let config_mode = match self.hopr_config_path.clone() {
-            Some(path) => worker_params::ConfigFileMode::Manual(path),
-            None => worker_params::ConfigFileMode::Generated,
-        };
         let allow = worker_params::AllowFlags {
             insecure: self.allow_insecure,
             experimental: self.allow_experimental,
         };
 
-        SpawnParams::new(
-            config_mode,
-            allow,
-            self.hopr_blokli_url.clone(),
-            pinned_blokli_ip,
-            user_dirs,
-        )
+        SpawnParams::new(allow, self.hopr_blokli_url.clone(), pinned_blokli_ip, user_dirs)
     }
 }
 
@@ -113,7 +99,7 @@ mod tests {
     #[test]
     fn parses_cli_with_minimum_arguments() -> anyhow::Result<()> {
         let args = Cli::try_parse_from(base_args())?;
-        assert!(args.hopr_config_path.is_none());
+        assert_eq!(args.hopr_blokli_url.as_str(), "https://blokli.example.com/");
 
         Ok(())
     }

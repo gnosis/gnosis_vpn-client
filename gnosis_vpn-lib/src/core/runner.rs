@@ -42,6 +42,10 @@ pub(crate) enum Results {
     QuerySafe {
         res: Result<Option<SafeModule>, Error>,
     },
+    /// The chain's answer for the identity's Safe while the node starts with the cached one.
+    CachedSafeChecked {
+        chain_safe: Option<SafeModule>,
+    },
     DeploySafe {
         res: Result<SafeModule, Error>,
     },
@@ -250,6 +254,25 @@ pub(crate) async fn query_safe(
 ) {
     let res = run_query_safe(incentive_operations).await;
     let _ = results_sender.send(Results::QuerySafe { res }).await;
+}
+
+/// Retries until Blokli answers; the core cancels it once the node start finishes.
+pub(crate) async fn check_cached_safe(
+    incentive_operations: Arc<dyn IncentiveOperations>,
+    results_sender: mpsc::Sender<Results>,
+) {
+    let res = (|| {
+        let ops = incentive_operations.clone();
+        async move { ops.retrieve_safe().await.map(|b| b.map(SafeModule::from)) }
+    })
+    .retry(remote_data::backoff_expo_short_delay().without_max_times())
+    .notify(|err, delay| {
+        tracing::warn!(?err, ?delay, "cached safe check failed, retrying...");
+    })
+    .await;
+    if let Ok(chain_safe) = res {
+        let _ = results_sender.send(Results::CachedSafeChecked { chain_safe }).await;
+    }
 }
 
 pub(crate) async fn safe_deployment(
@@ -775,6 +798,10 @@ impl Display for Results {
                 write!(f, "WgStatsSample: tx={} rx={}", sample.tx_bytes, sample.rx_bytes)
             }
             Results::SurbRampTick => write!(f, "SurbRampTick"),
+            Results::CachedSafeChecked { chain_safe } => match chain_safe {
+                Some(_) => write!(f, "CachedSafeChecked: Safe found"),
+                None => write!(f, "CachedSafeChecked: No safe found"),
+            },
             Results::QuerySafe { res } => match res {
                 Ok(Some(_)) => write!(f, "QuerySafe: Safe found"),
                 Ok(None) => write!(f, "QuerySafe: No safe found"),

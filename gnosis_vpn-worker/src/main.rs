@@ -650,7 +650,6 @@ mod tests {
         PendingStartup {
             config: config::parse("version = 7").expect("minimal config"),
             spawn_params: worker_params::SpawnParams::new(
-                worker_params::ConfigFileMode::Generated,
                 worker_params::AllowFlags::default(),
                 "https://blokli.invalid".parse().expect("valid url"),
                 None,
@@ -689,7 +688,6 @@ mod tests {
         let mut startup = pending(None);
         startup.target_dest_id = Some("exit-1".to_string());
         startup.spawn_params = worker_params::SpawnParams::new(
-            worker_params::ConfigFileMode::Generated,
             worker_params::AllowFlags::default(),
             "https://blokli.invalid".parse().expect("valid url"),
             Some(std::net::Ipv4Addr::new(203, 0, 113, 7)),
