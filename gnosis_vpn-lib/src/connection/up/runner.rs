@@ -28,7 +28,7 @@ use crate::killswitch::TunnelAccess;
 use crate::wireguard::{self, WireGuard};
 use crate::{ping, remote_data, wg_tunnel};
 
-use super::{COUNTER_STALL_RECONNECT, Error, Event, Progress, Resume, Setback};
+use super::{COUNTER_STALL_RECONNECT, Error, Event, Progress, Resume, Setback, root_cause};
 
 /// State carried over from a previous connection attempt.
 pub(crate) struct PreviousConnection {
@@ -292,7 +292,10 @@ async fn register(
     .notify(|err: &gvpn_client::Error, dur: Duration| {
         tracing::warn!(error = ?err, "register wg pubkey failed - will retry after {:?}", dur);
         let tx = results_sender.clone();
-        let payload = setback(Setback::RegisterWg(err.to_string()));
+        let payload = setback(Setback::RegisterWg {
+            reason: err.failure(),
+            error: root_cause(err),
+        });
         tokio::spawn(async move {
             let _ = tx.send(payload).await;
         });
@@ -354,7 +357,7 @@ async fn open_spliced_wg_session(
     .notify(|err: &HoprError, dur: Duration| {
         tracing::warn!(error = ?err, "error opening spliced wg session - will retry after {:?}", dur);
         let tx = results_sender.clone();
-        let payload = setback(Setback::OpenPing(err.to_string()));
+        let payload = setback(Setback::OpenPing(root_cause(err)));
         tokio::spawn(async move {
             let _ = tx.send(payload).await;
         });
@@ -376,7 +379,7 @@ async fn open_relayer_sidecar(
         .notify(|err: &HoprError, dur: Duration| {
             tracing::warn!(error = ?err, "error opening relayer side-car - will retry after {:?}", dur);
             let tx = results_sender.clone();
-            let payload = setback(Setback::RelayerSidecar(err.to_string()));
+            let payload = setback(Setback::RelayerSidecar(root_cause(err)));
             tokio::spawn(async move {
                 let _ = tx.send(payload).await;
             });
@@ -654,7 +657,7 @@ async fn request_ping(
     .notify(|err: &Error, dur: Duration| {
         tracing::warn!(error = ?err, "ping request failed - will retry after {:?}", dur);
         let tx = results_sender.clone();
-        let payload = setback(Setback::Ping(err.to_string()));
+        let payload = setback(Setback::Ping(err.message()));
         tokio::spawn(async move {
             let _ = tx.send(payload).await;
         });
@@ -714,7 +717,7 @@ async fn await_exit_serving(
             return Err(error);
         }
         tracing::warn!(%error, failures, "ping through the tunnel failed - will retry");
-        let _ = results_sender.send(setback(Setback::Ping(error.to_string()))).await;
+        let _ = results_sender.send(setback(Setback::Ping(error.message()))).await;
         time::sleep(Duration::from_secs(u64::from(failures))).await;
     }
 }

@@ -3708,8 +3708,8 @@ dependencies = [
 
 [[package]]
 name = "edgli"
-version = "5.3.1"
-source = "git+https://github.com/hoprnet/edge-client.git?branch=main#c24beaddc85a5d8f946c9e9a94f2d437091702ec"
+version = "5.4.0"
+source = "git+https://github.com/hoprnet/edge-client.git?branch=main#32528c1ee5dce149965612e093ff023145a79c91"
 dependencies = [
  "anyhow",
  "async-signal",
@@ -9668,9 +9668,9 @@ dependencies = [
 
 [[package]]
 name = "snow"
-version = "0.9.6"
+version = "0.9.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "850948bee068e713b8ab860fe1adc4d109676ab4c3b621fd8147f06b261f2f85"
+checksum = "5009f31bf053078fec5741f014e5ab0dfc17fb474a105a7bc3ff3a41b1481444"
 dependencies = [
  "aes-gcm",
  "blake2",

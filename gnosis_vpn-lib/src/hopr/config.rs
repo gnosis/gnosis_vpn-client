@@ -34,18 +34,6 @@ impl From<serde_saphyr::ser::Error> for Error {
     }
 }
 
-pub async fn from_path(path: PathBuf) -> Result<HoprLibConfig, Error> {
-    let content = fs::read_to_string(path).await.map_err(|e| {
-        if e.kind() == std::io::ErrorKind::NotFound {
-            Error::NoFile
-        } else {
-            Error::IO(e)
-        }
-    })?;
-
-    serde_saphyr::from_str::<HoprLibConfig>(&content).map_err(Into::into)
-}
-
 pub async fn store_safe(network_cache_dir: &Path, safe_module: &SafeModule) -> Result<(), Error> {
     let content = serde_saphyr::to_string(&safe_module)?;
     let mut file = fs::OpenOptions::new()

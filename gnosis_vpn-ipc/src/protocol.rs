@@ -13,7 +13,7 @@ use crate::values::{
 };
 
 /// Bumped on every incompatible wire change; the service refuses requests of any other version.
-pub const PROTOCOL_VERSION: u32 = 6;
+pub const PROTOCOL_VERSION: u32 = 7;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Envelope {
@@ -253,11 +253,13 @@ pub enum PaymentProgress {
     Sent,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConnectIssue {
     pub kind: ConnectIssueKind,
     /// In a row, across the in-place retries of this connect.
     pub attempts: u32,
+    /// The latest failure's error, for humans; `kind` is what to act on.
+    pub message: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -266,13 +268,41 @@ pub enum ConnectIssueKind {
     ExitUnreachable,
     /// The exit does not open the route to the payment relayer.
     PaymentRouteUnavailable,
-    RegistrationFailed,
+    RegistrationFailed {
+        reason: RegistrationFailure,
+    },
     PaymentFailed,
     /// The deposit was refused, which the strategy does when funds cannot cover it.
     InsufficientFunds,
     /// Pings through the tunnel fail while no payment explains it.
     TunnelUnverified,
-    Other,
+    /// A fault on this host, not on the network or the exit.
+    Internal {
+        reason: InternalFailure,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum RegistrationFailure {
+    Timeout,
+    ConnectionReset,
+    /// The request never left this host: its own session listener refused it.
+    LocalListenerUnreachable,
+    /// The exit does not know the registration.
+    NotFound,
+    Request,
+    InvalidUrl,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum InternalFailure {
+    Runtime,
+    SurbConfig,
+    Routing,
+    WireGuard,
+    RemoteData,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -928,7 +958,7 @@ pub struct BalanceRecommendation {
 pub struct FundingStatus {
     pub traffic: FundingLevel,
     pub gas: FundingLevel,
-    /// wxHOPR still needed to reach the ideal recommendation, or to bring the Safe's refills back to Good.
+    /// wxHOPR still needed for 30 GiB of data at the PIX price, at least back to Good; `None` while `traffic` is Good.
     pub wxhopr_deficit: Option<Balance<WxHopr>>,
     /// xDai still needed to reach the ideal recommendation.
     pub xdai_deficit: Option<Balance<XDai>>,

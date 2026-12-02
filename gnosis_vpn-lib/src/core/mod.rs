@@ -102,6 +102,7 @@ pub struct Core {
     cancel_node_wxhopr: CancellationToken,
     cancel_on_shutdown: CancellationToken,
     cancel_presafe_queries: CancellationToken,
+    cancel_cached_safe_check: CancellationToken,
     cancel_balances: CancellationToken,
     // Tracks the connection's NepTUN pump task so teardown can wait for it to
     // stop (dropping its TUN fd) before asking root to tear down routing;
@@ -126,7 +127,11 @@ pub struct Core {
     // runtime data
     phase: Phase,
     incentive_operations: Option<Arc<dyn IncentiveOperations>>,
+    /// Dropping it stops the watch task.
+    ticket_params: Option<edgli::TicketParamsWatcher>,
     hopr: Option<Arc<Hopr>>,
+    /// Aborted when the chain disagrees with the Safe the node is starting with.
+    hopr_runner: Option<tokio::task::JoinHandle<()>>,
     minimum_balance_recommendation: Option<balance::BalanceRecommendation>,
     // Safe deployment waits on the recommendation, so its failure blocks startup too.
     minimum_balance_recommendation_issue: Option<ipc::StartupIssue>,
@@ -212,6 +217,7 @@ enum Phase {
     },
     /// construct edge client
     Starting {
+        safe_module: SafeModule,
         edgli_init_state: Option<EdgliInitState>,
         issue: Option<ipc::StartupIssue>,
     },
@@ -285,6 +291,7 @@ impl Core {
             cancel_node_wxhopr: cancel_on_shutdown.child_token(),
             cancel_on_shutdown: cancel_on_shutdown.clone(),
             cancel_presafe_queries: cancel_on_shutdown.child_token(),
+            cancel_cached_safe_check: cancel_on_shutdown.child_token(),
             cancel_balances: cancel_on_shutdown.child_token(),
             wg_pump_tasks: TaskTracker::new(),
             cancel_routability: cancel_on_shutdown.child_token(),
@@ -300,7 +307,9 @@ impl Core {
             // runtime data
             phase: Phase::Initial { issue: None },
             hopr: None,
+            hopr_runner: None,
             incentive_operations: None,
+            ticket_params: None,
             minimum_balance_recommendation: None,
             minimum_balance_recommendation_issue: None,
             ideal_balance_recommendation: None,
@@ -489,29 +498,11 @@ impl Core {
                 match cmd {
                     WorkerCommand::NerdStats => {
                         tracing::debug!("incoming nerd stats request");
-                        let Some(ops) = self.incentive_operations.clone() else {
-                            let _ = resp.send(Response::NerdStats(Box::new(ipc::NerdStats::NoInfo {
-                                tickets: ipc::TicketStatsStatus::Waiting,
-                                strategies: None,
-                            })));
-                            return true;
+                        let tickets = match &self.ticket_params {
+                            Some(watcher) => ticket_stats_status(watcher.current()),
+                            None => ipc::TicketStatsStatus::Waiting,
                         };
-                        let sender = results_sender.clone();
-                        tokio::spawn(async move {
-                            let ticket_stats_status = match ops.ticket_stats().await {
-                                Ok(ts) => ipc::TicketStatsStatus::Available(ipc::TicketStats {
-                                    ticket_price: wire::wxhopr(ts.ticket_price),
-                                    winning_probability: ts.winning_probability.into(),
-                                }),
-                                Err(e) => ipc::TicketStatsStatus::Error { message: e.to_string() },
-                            };
-                            let _ = sender
-                                .send(Results::NerdStatsTicketStats {
-                                    res: ticket_stats_status,
-                                    resp,
-                                })
-                                .await;
-                        });
+                        let _ = resp.send(Response::NerdStats(Box::new(self.nerd_stats(tickets))));
                     }
 
                     WorkerCommand::Status => {
@@ -708,10 +699,18 @@ impl Core {
                 tracing::warn!(%error, "exit node discovery failed - retrying");
                 self.spawn_exit_node_discovery_runner(results_sender, Duration::from_secs(30));
             }
+            Results::TicketParams { res } => match res {
+                Ok(watcher) => self.ticket_params = Some(watcher),
+                Err(err) => {
+                    tracing::warn!(%err, "ticket parameter watch failed - retrying");
+                    self.spawn_ticket_params_runner(results_sender, Duration::from_secs(30));
+                }
+            },
             Results::HoprConstruction(edgli_state) => {
-                if let Phase::Starting { issue, .. } = &self.phase {
+                if let Phase::Starting { safe_module, issue, .. } = &self.phase {
                     // Progress within an attempt isn't recovery; only a started node clears the issue.
                     self.phase = Phase::Starting {
+                        safe_module: safe_module.clone(),
                         edgli_init_state: Some(edgli_state),
                         issue: issue.clone(),
                     };
@@ -800,6 +799,9 @@ impl Core {
 
             Results::NodeBalance { res } => self.on_results_node_balance(res, results_sender).await,
             Results::QuerySafe { res } => self.on_results_query_safe(res, results_sender).await,
+            Results::CachedSafeChecked { chain_safe } => {
+                self.on_results_cached_safe_checked(chain_safe, results_sender).await
+            }
             Results::DeploySafe { res } => self.on_results_deploy_safe(res, results_sender).await,
 
             Results::PersistSafe { res, safe_module } => match res {
@@ -812,25 +814,28 @@ impl Core {
                 }
             },
 
-            Results::Hopr { res } => match res {
-                Ok(hopr) => {
-                    tracing::info!("hopr runner started successfully");
-                    self.phase = Phase::HoprSyncing;
-                    self.hopr = Some(Arc::new(hopr));
-                    self.spawn_node_wxhopr_withdraw_runner(results_sender, Duration::ZERO);
-                    self.try_start_reactor(results_sender).await;
-                    self.spawn_strategy_sample_runner(results_sender, Duration::ZERO);
-                    self.spawn_wait_for_running(results_sender, Duration::from_secs(1));
-                }
-                Err(err) => {
-                    // A cached safe from another network otherwise fails hopr construction forever.
-                    tracing::error!(?err, "hopr runner failed to start - re-checking safe on chain");
-                    if let Err(err) = hopr_config::set_aside_safe(&self.worker_params.network_cache_dir()).await {
-                        tracing::warn!(?err, "failed to set aside cached safe module");
+            Results::Hopr { res } => {
+                self.hopr_runner = None;
+                self.cancel_cached_safe_check.cancel();
+                self.cancel_cached_safe_check = self.cancel_on_shutdown.child_token();
+                match res {
+                    Ok(hopr) => {
+                        tracing::info!("hopr runner started successfully");
+                        self.phase = Phase::HoprSyncing;
+                        self.hopr = Some(Arc::new(hopr));
+                        self.spawn_node_wxhopr_withdraw_runner(results_sender, Duration::ZERO);
+                        self.try_start_reactor(results_sender).await;
+                        self.spawn_strategy_sample_runner(results_sender, Duration::ZERO);
+                        self.spawn_wait_for_running(results_sender, Duration::from_secs(1));
                     }
-                    self.check_safe_on_chain(results_sender);
+                    Err(err) => {
+                        // Safety net when the cached safe check never got an answer.
+                        tracing::error!(?err, "hopr runner failed to start - re-checking safe on chain");
+                        self.set_aside_cached_safe().await;
+                        self.check_safe_on_chain(results_sender);
+                    }
                 }
-            },
+            }
 
             // The runner retries indefinitely so res is always Ok; log just in case.
             Results::NodeWxhoprWithdraw { res } => {
@@ -906,17 +911,14 @@ impl Core {
                 match self.phase.clone() {
                     Phase::Connecting(mut conn) => match evt {
                         connection::up::Event::Progress(e) => {
-                            if self.connect_issue.is_some_and(|issue| e.resolves(issue.kind)) {
+                            if self.connect_issue.as_ref().is_some_and(|issue| e.resolves(issue.kind)) {
                                 self.connect_issue = None;
                             }
                             conn.connect_progress(*e);
                             self.phase = Phase::Connecting(conn);
                         }
                         connection::up::Event::Setback(e) => {
-                            self.note_connect_issue(e.issue());
-                            if let Some(rh) = self.route_healths.get_mut(&conn.destination.key()) {
-                                rh.with_error(e.to_string());
-                            }
+                            self.note_connect_issue(e.issue(), e.message());
                         }
                     },
                     phase => {
@@ -969,6 +971,10 @@ impl Core {
                 }
                 (Err(connection::up::Error::GvpnClient(err)), Phase::Connecting(conn)) if err.is_listener_gone() => {
                     tracing::warn!(error = ?err, %conn, "probe session listener gone during registration - replacing the probe and restarting the attempt");
+                    self.note_connect_issue(
+                        ipc::ConnectIssueKind::RegistrationFailed { reason: err.failure() },
+                        connection::up::root_cause(&err),
+                    );
                     // Replaced even if a disconnect still unregisters over it: that session is dead for everyone.
                     let requested = self
                         .probe
@@ -988,12 +994,9 @@ impl Core {
                             format!("wg pump exited: {}", exit.reason),
                             pump_exit_issue(&conn.phase.1),
                         ),
-                        None => (err.to_string(), err.issue()),
+                        None => (err.message(), err.issue()),
                     };
-                    self.note_connect_issue(issue);
-                    if let Some(rh) = self.route_healths.get_mut(&conn.destination.key()) {
-                        rh.with_error(error);
-                    }
+                    self.note_connect_issue(issue, error);
                     // By identity: a dropped target must still restart the worker, not stick in Connecting.
                     let failed_the_target = self.target.as_deref() == Some(conn.destination.connect_id.as_str());
                     if !failed_the_target {
@@ -1260,9 +1263,12 @@ impl Core {
                 }
                 probe.apply(event);
                 let is_ready = probe.ready_session().is_some();
+                let failure = probe.last_error().filter(|_| failed).map(str::to_owned);
                 let target_waits = self.target_key() == Some(key) && self.checking_exit();
-                if failed && target_waits {
-                    self.note_connect_issue(ipc::ConnectIssueKind::ExitUnreachable);
+                if let Some(error) = failure
+                    && target_waits
+                {
+                    self.note_connect_issue(ipc::ConnectIssueKind::ExitUnreachable, error);
                 }
                 if !was_ready && is_ready {
                     if target_waits {
@@ -1332,42 +1338,6 @@ impl Core {
                     // Nobody wants it; ProbeSession's Drop closes it.
                     None => drop(session),
                 }
-            }
-
-            Results::NerdStatsTicketStats {
-                res: ticket_stats_status,
-                resp,
-            } => {
-                let telemetry = nerd_stats_telemetry();
-                let strategies = self
-                    .strategy_state
-                    .as_ref()
-                    .map(|h| command::strategy_stats(telemetry.as_deref().unwrap_or_default(), h.state()));
-                let stats = match &self.phase {
-                    Phase::Connecting(conn) => {
-                        let bridge = self.probe_session_for(conn);
-                        let conn = command::conn_stats(conn, self.node_address, telemetry.as_deref(), bridge);
-                        ipc::NerdStats::Connecting {
-                            tickets: ticket_stats_status,
-                            strategies,
-                            conn,
-                        }
-                    }
-                    Phase::Connected(conn) => {
-                        let bridge = self.probe_session_for(conn);
-                        let conn = command::conn_stats(conn, self.node_address, telemetry.as_deref(), bridge);
-                        ipc::NerdStats::Connected {
-                            tickets: ticket_stats_status,
-                            strategies,
-                            conn,
-                        }
-                    }
-                    _ => ipc::NerdStats::NoInfo {
-                        tickets: ticket_stats_status,
-                        strategies,
-                    },
-                };
-                let _ = resp.send(Response::NerdStats(Box::new(stats)));
             }
         };
         return true;
@@ -1678,8 +1648,9 @@ impl Core {
         match res {
             Ok(safe_module) => {
                 tracing::debug!(?safe_module, "found existing safe module - starting hopr runner");
-                // start edge client with existing safe module
+                // The cache may belong to another network or identity, so the chain gets asked meanwhile.
                 self.start_hopr_runner(safe_module, results_sender, Duration::ZERO);
+                self.spawn_cached_safe_check_runner(results_sender);
             }
             Err(err) => {
                 if matches!(err, hopr_config::Error::NoFile) {
@@ -1701,6 +1672,11 @@ impl Core {
             query_safe: Querying::Init,
             deploy_safe_issue: None,
         };
+        // Released once the node ran; its creation result comes back here via the persisted-safe check.
+        if self.incentive_operations.is_none() {
+            self.spawn_initial_runner(results_sender, Duration::ZERO);
+            return;
+        }
         self.spawn_query_safe_runner(results_sender, Duration::ZERO);
         self.spawn_node_balance_runner(results_sender, Duration::ZERO);
     }
@@ -1771,7 +1747,7 @@ impl Core {
         let hopr_config_options = self.config.connection.hopr_config();
         let probe_local_addresses = self.config.connection.probe_local_addresses;
         let results_sender = results_sender.clone();
-        tokio::spawn(async move {
+        self.hopr_runner = Some(tokio::spawn(async move {
             cancel
                 .run_until_cancelled(async move {
                     time::sleep(delay).await;
@@ -1785,16 +1761,88 @@ impl Core {
                     )
                     .await;
                 })
-                .await
-        });
+                .await;
+        }));
     }
 
     fn start_hopr_runner(&mut self, safe_module: SafeModule, results_sender: &mpsc::Sender<Results>, delay: Duration) {
         self.phase = Phase::Starting {
+            safe_module: safe_module.clone(),
             edgli_init_state: None,
             issue: None,
         };
         self.spawn_hopr_runner(safe_module, results_sender, delay);
+    }
+
+    fn spawn_cached_safe_check_runner(&self, results_sender: &mpsc::Sender<Results>) {
+        let cancel = self.cancel_cached_safe_check.clone();
+        let results_sender = results_sender.clone();
+        if let Some(incentive_operations) = self.incentive_operations.clone() {
+            tokio::spawn(async move {
+                cancel
+                    .run_until_cancelled(runner::check_cached_safe(incentive_operations, results_sender))
+                    .await
+            });
+        }
+    }
+
+    /// Returns false when the runner already finished: its result is queued and decides instead.
+    async fn abort_hopr_runner(&mut self) -> bool {
+        let Some(handle) = self.hopr_runner.take() else {
+            return false;
+        };
+        handle.abort();
+        // Transport tasks may outlive this await; a still-open store fails the new start into the regular failure path.
+        let outcome = handle.await;
+        outcome.is_err_and(|err| err.is_cancelled())
+    }
+
+    async fn set_aside_cached_safe(&self) {
+        if let Err(err) = hopr_config::set_aside_safe(&self.worker_params.network_cache_dir()).await {
+            tracing::warn!(?err, "failed to set aside cached safe module");
+        }
+    }
+
+    async fn on_results_cached_safe_checked(
+        &mut self,
+        chain_safe: Option<SafeModule>,
+        results_sender: &mpsc::Sender<Results>,
+    ) {
+        let Phase::Starting {
+            safe_module: cached_safe,
+            ..
+        } = &self.phase
+        else {
+            tracing::warn!(?chain_safe, phase = ?self.phase, "ignoring cached safe check in unexpected phase");
+            return;
+        };
+        let cache_confirmed = chain_safe.as_ref().is_some_and(|chain| chain.matches(cached_safe));
+        if cache_confirmed {
+            tracing::info!("cached safe module confirmed on chain");
+            return;
+        }
+        if !self.abort_hopr_runner().await {
+            tracing::warn!(
+                ?chain_safe,
+                "cached safe differs from chain but the hopr runner already finished"
+            );
+            return;
+        }
+        self.set_aside_cached_safe().await;
+        match chain_safe {
+            Some(chain_safe) => {
+                tracing::warn!(
+                    ?chain_safe,
+                    "cached safe module differs from chain - restarting hopr runner"
+                );
+                self.start_hopr_runner(chain_safe.clone(), results_sender, Duration::ZERO);
+                self.spawn_store_safe(chain_safe, results_sender, Duration::ZERO);
+            }
+            None => {
+                tracing::warn!("no safe module on chain for cached one - checking safe on chain");
+                self.check_safe_on_chain(results_sender);
+            }
+        }
     }
 
     fn spawn_minimum_balance_recommendation_runner(&self, results_sender: &mpsc::Sender<Results>, delay: Duration) {
@@ -1813,6 +1861,20 @@ impl Core {
                     .await
             });
         }
+    }
+
+    fn spawn_ticket_params_runner(&self, results_sender: &mpsc::Sender<Results>, delay: Duration) {
+        let Some(hopr) = self.hopr.clone() else { return };
+        let cancel = self.cancel_on_shutdown.clone();
+        let results_sender = results_sender.clone();
+        tokio::spawn(async move {
+            cancel
+                .run_until_cancelled(async move {
+                    time::sleep(delay).await;
+                    runner::watch_ticket_params(hopr, results_sender).await;
+                })
+                .await
+        });
     }
 
     fn spawn_ideal_balance_recommendation_runner(&self, results_sender: &mpsc::Sender<Results>, delay: Duration) {
@@ -1926,15 +1988,16 @@ impl Core {
     }
 
     fn spawn_node_wxhopr_withdraw_runner(&self, results_sender: &mpsc::Sender<Results>, delay: Duration) {
-        if let (Some(ops), Some(hopr)) = (self.incentive_operations.clone(), self.hopr.clone()) {
-            let safe_address = hopr.info().safe_address;
+        if let Some(hopr) = self.hopr.clone() {
+            let worker_params = self.worker_params.clone();
+            let blokli_config = self.config.blokli.clone();
             let cancel = self.cancel_node_wxhopr.clone();
             let results_sender = results_sender.clone();
             tokio::spawn(async move {
                 cancel
                     .run_until_cancelled(async move {
                         time::sleep(delay).await;
-                        runner::node_wxhopr_withdraw(ops, safe_address, results_sender).await;
+                        runner::node_wxhopr_withdraw(worker_params, blokli_config, hopr, results_sender).await;
                     })
                     .await
             });
@@ -2415,6 +2478,35 @@ impl Core {
         });
     }
 
+    fn nerd_stats(&self, tickets: ipc::TicketStatsStatus) -> ipc::NerdStats {
+        let telemetry = nerd_stats_telemetry();
+        let strategies = self
+            .strategy_state
+            .as_ref()
+            .map(|h| command::strategy_stats(telemetry.as_deref().unwrap_or_default(), h.state()));
+        match &self.phase {
+            Phase::Connecting(conn) => {
+                let bridge = self.probe_session_for(conn);
+                let conn = command::conn_stats(conn, self.node_address, telemetry.as_deref(), bridge);
+                ipc::NerdStats::Connecting {
+                    tickets,
+                    strategies,
+                    conn,
+                }
+            }
+            Phase::Connected(conn) => {
+                let bridge = self.probe_session_for(conn);
+                let conn = command::conn_stats(conn, self.node_address, telemetry.as_deref(), bridge);
+                ipc::NerdStats::Connected {
+                    tickets,
+                    strategies,
+                    conn,
+                }
+            }
+            _ => ipc::NerdStats::NoInfo { tickets, strategies },
+        }
+    }
+
     /// Snapshot of everything `Command::Status` reports.
     fn build_status(&self) -> ipc::Status {
         let runmode = match self.phase.clone() {
@@ -2440,6 +2532,7 @@ impl Core {
             Phase::Starting {
                 edgli_init_state,
                 issue,
+                ..
             } => command::warmup(edgli_init_state, None, issue),
             Phase::HoprSyncing => command::warmup(None, self.hopr.as_ref().map(|h| h.status()), None),
             Phase::HoprRunning | Phase::Connecting(_) | Phase::Connected(_) => {
@@ -2477,7 +2570,7 @@ impl Core {
             self.target.as_deref(),
             checking_exit_since,
             reconnect_at,
-            self.connect_issue,
+            self.connect_issue.clone(),
             pix,
         );
         let disconnecting = self
@@ -2599,8 +2692,8 @@ impl Core {
         }
     }
 
-    fn note_connect_issue(&mut self, kind: ipc::ConnectIssueKind) {
-        self.connect_issue = Some(next_connect_issue(self.connect_issue, kind));
+    fn note_connect_issue(&mut self, kind: ipc::ConnectIssueKind, message: String) {
+        self.connect_issue = Some(next_connect_issue(self.connect_issue.take(), kind, message));
     }
 
     /// The ping session becomes the main one, so it is the session that pays the exit.
@@ -2795,8 +2888,11 @@ impl Core {
 
     fn on_hopr_running(&mut self, results_sender: &mpsc::Sender<Results>) {
         self.phase = Phase::HoprRunning;
+        // Its chain graph duplicates the node's; in-flight runners hold their own clone.
+        self.incentive_operations = None;
         self.channel_settle = balance::ChannelSettle::new(Instant::now());
         self.spawn_exit_node_discovery_runner(results_sender, Duration::ZERO);
+        self.spawn_ticket_params_runner(results_sender, Duration::ZERO);
         self.spawn_ideal_balance_recommendation_runner(results_sender, Duration::ZERO);
         self.spawn_capacity_allocations_runner(results_sender, Duration::ZERO);
         self.spawn_balances_runner(results_sender, Duration::ZERO);
@@ -2889,14 +2985,23 @@ fn pump_exit_issue(phase: &connection::up::Phase) -> ipc::ConnectIssueKind {
     }
 }
 
-/// A different kind starts a new count: the earlier issue was got past.
-fn next_connect_issue(current: Option<ipc::ConnectIssue>, kind: ipc::ConnectIssueKind) -> ipc::ConnectIssue {
-    match current {
-        Some(issue) if issue.kind == kind => ipc::ConnectIssue {
-            kind,
-            attempts: issue.attempts + 1,
-        },
-        _ => ipc::ConnectIssue { kind, attempts: 1 },
+/// Another kind starts over, as the earlier step was got past; another reason keeps counting.
+fn next_connect_issue(
+    current: Option<ipc::ConnectIssue>,
+    kind: ipc::ConnectIssueKind,
+    message: String,
+) -> ipc::ConnectIssue {
+    let same_kind = current
+        .as_ref()
+        .is_some_and(|issue| std::mem::discriminant(&issue.kind) == std::mem::discriminant(&kind));
+    let attempts = match current {
+        Some(issue) if same_kind => issue.attempts + 1,
+        _ => 1,
+    };
+    ipc::ConnectIssue {
+        kind,
+        attempts,
+        message,
     }
 }
 
@@ -2968,6 +3073,13 @@ fn connection_view(
         },
         _ => ipc::Connection::Disconnected,
     }
+}
+
+fn ticket_stats_status(ts: edgli::blokli::TicketStats) -> ipc::TicketStatsStatus {
+    ipc::TicketStatsStatus::Available(ipc::TicketStats {
+        ticket_price: wire::wxhopr(ts.ticket_price),
+        winning_probability: ts.winning_probability.into(),
+    })
 }
 
 /// Best-effort telemetry for nerd stats; one scrape feeds both the strategy counters and the SURB gauges.
@@ -3215,7 +3327,6 @@ mod tests {
         tokio::fs::write(&path, toml).await.expect("write config");
         let config = crate::config::read(&path).await.expect("valid config");
         let spawn = crate::worker_params::SpawnParams::new(
-            crate::worker_params::ConfigFileMode::Manual(path),
             crate::worker_params::AllowFlags::default(),
             "https://blokli.invalid".parse().expect("valid url"),
             None,
@@ -3289,10 +3400,151 @@ mod tests {
             .await
             .expect("store cached safe");
         test.core.phase = Phase::Starting {
+            safe_module: cached_safe(),
             edgli_init_state: None,
             issue: None,
         };
+        test.core.hopr_runner = Some(tokio::spawn(std::future::pending()));
         test
+    }
+
+    fn chain_safe() -> SafeModule {
+        SafeModule {
+            safe_address: "0x1111111111111111111111111111111111111111".to_string(),
+            module_address: "0x2222222222222222222222222222222222222222".to_string(),
+        }
+    }
+
+    fn starting_safe(phase: &Phase) -> Option<SafeModule> {
+        match phase {
+            Phase::Starting { safe_module, .. } => Some(safe_module.clone()),
+            _ => None,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cached_safe_confirmed_on_chain_keeps_the_start_going() {
+        let TestCore {
+            mut core,
+            results,
+            _state_home,
+            ..
+        } = core_starting_with_cached_safe().await;
+        let mut confirmed = cached_safe();
+        confirmed.module_address = confirmed.module_address.to_lowercase();
+
+        core.on_results(
+            Results::CachedSafeChecked {
+                chain_safe: Some(confirmed),
+            },
+            &results,
+        )
+        .await;
+        core.cancel_on_shutdown.cancel();
+
+        let runner = core.hopr_runner.as_ref().expect("runner kept");
+        assert!(!runner.is_finished());
+        assert!(hopr_config::safe_file(&core.worker_params.network_cache_dir()).exists());
+    }
+
+    #[tokio::test]
+    async fn a_different_safe_on_chain_restarts_the_node_with_it() {
+        let TestCore {
+            mut core,
+            results,
+            _state_home,
+            ..
+        } = core_starting_with_cached_safe().await;
+        let old_runner = core.hopr_runner.as_ref().expect("runner").abort_handle();
+
+        core.on_results(
+            Results::CachedSafeChecked {
+                chain_safe: Some(chain_safe()),
+            },
+            &results,
+        )
+        .await;
+        core.cancel_on_shutdown.cancel();
+
+        assert!(old_runner.is_finished());
+        assert!(core.hopr_runner.is_some());
+        let restarted_with = starting_safe(&core.phase).expect("still starting");
+        assert!(restarted_with.matches(&chain_safe()));
+        let cache_dir = core.worker_params.network_cache_dir();
+        assert!(cache_dir.join("hopr.safe.stale").exists());
+    }
+
+    #[tokio::test]
+    async fn no_safe_on_chain_sets_the_cached_safe_aside_and_checks_the_chain() {
+        let TestCore {
+            mut core,
+            results,
+            _state_home,
+            ..
+        } = core_starting_with_cached_safe().await;
+        let cache_dir = core.worker_params.network_cache_dir();
+
+        core.on_results(Results::CachedSafeChecked { chain_safe: None }, &results)
+            .await;
+        core.cancel_on_shutdown.cancel();
+
+        assert!(matches!(core.phase, Phase::CheckingSafe { .. }));
+        assert!(core.hopr_runner.is_none());
+        assert!(!hopr_config::safe_file(&cache_dir).exists());
+        assert!(cache_dir.join("hopr.safe.stale").exists());
+    }
+
+    #[tokio::test]
+    async fn a_finished_runner_leaves_the_decision_to_its_queued_result() {
+        let TestCore {
+            mut core,
+            results,
+            _state_home,
+            ..
+        } = core_starting_with_cached_safe().await;
+        let finished = tokio::spawn(async {});
+        while !finished.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        core.hopr_runner = Some(finished);
+
+        core.on_results(
+            Results::CachedSafeChecked {
+                chain_safe: Some(chain_safe()),
+            },
+            &results,
+        )
+        .await;
+        core.cancel_on_shutdown.cancel();
+
+        let still_cached = starting_safe(&core.phase).expect("still starting");
+        assert!(still_cached.matches(&cached_safe()));
+        assert!(hopr_config::safe_file(&core.worker_params.network_cache_dir()).exists());
+    }
+
+    #[tokio::test]
+    async fn a_finished_start_stops_the_cached_safe_check() {
+        let TestCore {
+            mut core,
+            results,
+            _state_home,
+            ..
+        } = core_starting_with_cached_safe().await;
+        let check = core.cancel_cached_safe_check.clone();
+
+        core.on_results(
+            Results::Hopr {
+                res: Err(runner::Error::Chain(edgli::errors::EdgliError::OsError(
+                    "safe does not exist".to_string(),
+                ))),
+            },
+            &results,
+        )
+        .await;
+        core.cancel_on_shutdown.cancel();
+
+        assert!(check.is_cancelled());
+        assert!(core.hopr_runner.is_none());
     }
 
     #[tokio::test]
@@ -3319,6 +3571,33 @@ mod tests {
         assert!(matches!(core.phase, Phase::CheckingSafe { .. }));
         assert!(!hopr_config::safe_file(&cache_dir).exists());
         assert!(cache_dir.join("hopr.safe.stale").exists());
+    }
+
+    #[tokio::test]
+    async fn nerd_stats_waits_until_ticket_params_are_watched() {
+        let TestCore { mut core, results, .. } = fresh_core().await;
+
+        let (resp, response) = tokio::sync::oneshot::channel();
+        core.on_event(
+            WorkerToCore::WorkerCommand {
+                cmd: WorkerCommand::NerdStats,
+                resp,
+            },
+            &results,
+        )
+        .await;
+        core.cancel_on_shutdown.cancel();
+
+        let Response::NerdStats(stats) = response.await.unwrap() else {
+            panic!("expected nerd stats");
+        };
+        assert!(matches!(
+            *stats,
+            ipc::NerdStats::NoInfo {
+                tickets: ipc::TicketStatsStatus::Waiting,
+                ..
+            }
+        ));
     }
 
     #[tokio::test]
@@ -3433,6 +3712,13 @@ mod tests {
         assert!(keep_worker);
         assert!(matches!(core.phase, Phase::HoprRunning));
         assert!(core.resume.is_some(), "key kept");
+        let issue = core.connect_issue.as_ref().expect("connect issue noted");
+        assert_eq!(
+            issue.kind,
+            ipc::ConnectIssueKind::RegistrationFailed {
+                reason: ipc::RegistrationFailure::LocalListenerUnreachable
+            }
+        );
     }
 
     #[tokio::test]
@@ -3464,8 +3750,11 @@ mod tests {
 
         assert!(keep_worker);
         assert!(matches!(core.phase, Phase::Connecting(_)), "retrying in place");
-        let error = core.route_healths.get(&key).and_then(|rh| rh.last_error());
-        assert_eq!(error, Some("wg pump exited: SessionClosed"));
+        let issue = core.connect_issue.as_ref().expect("connect issue noted");
+        assert_eq!(issue.message, "wg pump exited: SessionClosed");
+        // Graph walks clear route health errors, so the connect error must live only on the issue.
+        let route_error = core.route_healths.get(&key).and_then(|rh| rh.last_error());
+        assert_eq!(route_error, None);
         core.cancel_on_shutdown.cancel();
     }
 
@@ -3853,6 +4142,7 @@ mod tests {
         let issue = ipc::ConnectIssue {
             kind: ipc::ConnectIssueKind::ExitUnreachable,
             attempts: 3,
+            message: "no path".to_string(),
         };
         let connection = connection_view(
             &Phase::HoprRunning,
@@ -3860,7 +4150,7 @@ mod tests {
             Some("exit"),
             Some(since),
             3,
-            Some(issue),
+            Some(issue.clone()),
             None,
         );
         assert_eq!(
@@ -3947,10 +4237,29 @@ mod tests {
     #[test]
     fn a_repeated_issue_counts_up_and_another_starts_over() {
         let route = ipc::ConnectIssueKind::PaymentRouteUnavailable;
-        let first = next_connect_issue(None, route);
-        let again = next_connect_issue(Some(first), route);
-        let other = next_connect_issue(Some(again), ipc::ConnectIssueKind::ExitUnreachable);
+        let first = next_connect_issue(None, route, "first".to_string());
+        let again = next_connect_issue(Some(first.clone()), route, "again".to_string());
+        let other = next_connect_issue(
+            Some(again.clone()),
+            ipc::ConnectIssueKind::ExitUnreachable,
+            "other".to_string(),
+        );
         assert_eq!((first.attempts, again.attempts, other.attempts), (1, 2, 1));
+        assert_eq!(again.message, "again", "the latest failure wins");
+    }
+
+    #[test]
+    fn another_registration_reason_keeps_counting() {
+        let timeout = ipc::ConnectIssueKind::RegistrationFailed {
+            reason: ipc::RegistrationFailure::Timeout,
+        };
+        let reset = ipc::ConnectIssueKind::RegistrationFailed {
+            reason: ipc::RegistrationFailure::ConnectionReset,
+        };
+        let first = next_connect_issue(None, timeout, "timed out".to_string());
+        let again = next_connect_issue(Some(first), reset, "reset".to_string());
+        assert_eq!(again.attempts, 2);
+        assert_eq!(again.kind, reset, "the latest reason wins");
     }
 
     #[test]
@@ -3959,10 +4268,11 @@ mod tests {
         let issue = ipc::ConnectIssue {
             kind: ipc::ConnectIssueKind::PaymentRouteUnavailable,
             attempts: 2,
+            message: "no relayer route".to_string(),
         };
-        let connection = connection_view(&phase, None, None, None, 3, Some(issue), None);
+        let connection = connection_view(&phase, None, None, None, 3, Some(issue.clone()), None);
         assert!(
-            matches!(connection, ipc::Connection::Connecting { step: ipc::ConnectStep::Securing, issue: Some(i), .. } if i == issue),
+            matches!(connection, ipc::Connection::Connecting { step: ipc::ConnectStep::Securing, issue: Some(ref i), .. } if *i == issue),
             "{connection:?}"
         );
     }

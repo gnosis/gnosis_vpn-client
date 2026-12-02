@@ -15,6 +15,7 @@ use crate::connection::destination::{Destination, ExitKey};
 use crate::connection::options::{
     HealthCheckIntervals, Options, SessionPixOptions, SessionSurbOptions, SurbParams, surb_config_for,
 };
+use crate::connection::up::root_cause;
 use crate::core::runner::Results;
 use crate::gvpn_client;
 use crate::hopr::types::SessionClientMetadata;
@@ -223,6 +224,10 @@ impl Probe {
     }
 
     /// The session once every check has passed on it; what a connection may register over.
+    pub(crate) fn last_error(&self) -> Option<&str> {
+        self.last_error.as_deref()
+    }
+
     pub(crate) fn ready_session(&self) -> Option<&SessionClientMetadata> {
         match self.state {
             ProbeState::Ready => self.session.as_ref(),
@@ -476,12 +481,12 @@ async fn quick_checks(bound_host: std::net::SocketAddr) -> Result<QuickProbeOutc
     let client = reqwest::Client::new();
     let versions = gvpn_client::versions(&client, bound_host, QUICKPROBE_HTTP_TIMEOUT)
         .await
-        .map_err(|err| format!("versions check failed: {err}"))?;
+        .map_err(|err| format!("versions check failed: {}", root_cause(&err)))?;
     // The second request, because the first one still carries the session's warm-up cost.
     let started = Instant::now();
     let health = gvpn_client::health(&client, bound_host, QUICKPROBE_HTTP_TIMEOUT)
         .await
-        .map_err(|err| format!("health check failed: {err}"))?;
+        .map_err(|err| format!("health check failed: {}", root_cause(&err)))?;
     let status_rtt = started.elapsed();
     Ok(QuickProbeOutcome {
         api_version: select_api_version(&versions.api),
@@ -588,7 +593,7 @@ impl Checker {
             }
             Err(err) => {
                 tracing::warn!(?check, ?err, "probe check failed");
-                let error = err.to_string();
+                let error = root_cause(&err);
                 (
                     Event::Failed {
                         check,
@@ -1017,5 +1022,6 @@ mod tests {
         let error = quick_checks(addr).await.expect_err("a failing exit fails the check");
 
         assert!(error.starts_with("versions check failed"), "unexpected error: {error}");
+        assert!(error.contains("500"), "cause missing: {error}");
     }
 }

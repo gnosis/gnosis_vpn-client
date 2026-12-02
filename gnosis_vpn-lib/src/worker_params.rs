@@ -42,7 +42,6 @@ pub enum Error {
 /// What root knows at spawn; the worker learns the network from Blokli itself.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SpawnParams {
-    config_mode: ConfigFileMode,
     allow_insecure: bool,
     allow_experimental: bool,
     blokli_url: Url,
@@ -53,7 +52,6 @@ pub struct SpawnParams {
 
 #[derive(Clone, Debug)]
 pub struct WorkerParams {
-    config_mode: ConfigFileMode,
     allow_insecure: bool,
     allow_experimental: bool,
     blokli_url: Url,
@@ -94,12 +92,6 @@ impl NetworkLookupError {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub enum ConfigFileMode {
-    Manual(PathBuf),
-    Generated,
-}
-
 /// Opt-in behaviors that are otherwise off by default (testing/support use only).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct AllowFlags {
@@ -108,15 +100,8 @@ pub struct AllowFlags {
 }
 
 impl SpawnParams {
-    pub fn new(
-        config_mode: ConfigFileMode,
-        allow: AllowFlags,
-        blokli_url: Url,
-        pinned_blokli_ip: Option<Ipv4Addr>,
-        user_dirs: UserDirs,
-    ) -> Self {
+    pub fn new(allow: AllowFlags, blokli_url: Url, pinned_blokli_ip: Option<Ipv4Addr>, user_dirs: UserDirs) -> Self {
         Self {
-            config_mode,
             allow_insecure: allow.insecure,
             allow_experimental: allow.experimental,
             blokli_url,
@@ -181,7 +166,6 @@ impl WorkerParams {
             return Err(InvalidNetworkName(network));
         }
         let SpawnParams {
-            config_mode,
             allow_insecure,
             allow_experimental,
             blokli_url,
@@ -189,7 +173,6 @@ impl WorkerParams {
             user_dirs,
         } = spawn;
         Ok(Self {
-            config_mode,
             allow_insecure,
             allow_experimental,
             blokli_url,
@@ -280,10 +263,7 @@ impl WorkerParams {
         safe_module: &SafeModule,
         options: crate::connection::options::HoprConfigOptions,
     ) -> Result<HoprLibConfig, Error> {
-        match self.config_mode.clone() {
-            ConfigFileMode::Manual(path) => config::from_path(path).await.map_err(Error::from),
-            ConfigFileMode::Generated => config::generate(safe_module, options).await.map_err(Error::from),
-        }
+        config::generate(safe_module, options).await.map_err(Error::from)
     }
 
     /// Create an [`IncentiveOperations`] handle for pre-Safe on-chain interactions.
@@ -416,13 +396,7 @@ mod tests {
     const BLOKLI_IP: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 7);
 
     fn spawn(blokli_url: Url, user_dirs: UserDirs) -> SpawnParams {
-        SpawnParams::new(
-            ConfigFileMode::Generated,
-            AllowFlags::default(),
-            blokli_url,
-            Some(BLOKLI_IP),
-            user_dirs,
-        )
+        SpawnParams::new(AllowFlags::default(), blokli_url, Some(BLOKLI_IP), user_dirs)
     }
 
     fn params(blokli_url: Url) -> WorkerParams {

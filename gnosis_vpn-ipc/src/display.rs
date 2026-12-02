@@ -332,16 +332,58 @@ impl Display for ConnectPhase {
 
 impl Display for ConnectIssue {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        let text = match self.kind {
-            ConnectIssueKind::ExitUnreachable => "exit unreachable",
-            ConnectIssueKind::PaymentRouteUnavailable => "payment route unavailable",
-            ConnectIssueKind::RegistrationFailed => "registration failed",
-            ConnectIssueKind::PaymentFailed => "payment failed",
-            ConnectIssueKind::InsufficientFunds => "insufficient funds",
-            ConnectIssueKind::TunnelUnverified => "tunnel unverified",
-            ConnectIssueKind::Other => "failed",
+        write!(f, "{} ({}x): ", self.kind, self.attempts)?;
+        let reason = match self.kind {
+            ConnectIssueKind::RegistrationFailed { reason } => reason.to_string(),
+            ConnectIssueKind::Internal { reason } => reason.to_string(),
+            _ => return f.write_str(&self.message),
         };
-        write!(f, "{text} ({}x)", self.attempts)
+        // Some causes only restate the reason, e.g. "Registration not found".
+        if self.message.eq_ignore_ascii_case(&reason) {
+            return f.write_str(&reason);
+        }
+        write!(f, "{reason}, {}", self.message)
+    }
+}
+
+impl Display for ConnectIssueKind {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            ConnectIssueKind::ExitUnreachable => write!(f, "exit unreachable"),
+            ConnectIssueKind::PaymentRouteUnavailable => write!(f, "payment route unavailable"),
+            ConnectIssueKind::RegistrationFailed { .. } => write!(f, "registration failed"),
+            ConnectIssueKind::PaymentFailed => write!(f, "payment failed"),
+            ConnectIssueKind::InsufficientFunds => write!(f, "insufficient funds"),
+            ConnectIssueKind::TunnelUnverified => write!(f, "tunnel unverified"),
+            ConnectIssueKind::Internal { .. } => write!(f, "internal failure"),
+        }
+    }
+}
+
+impl Display for RegistrationFailure {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        let text = match self {
+            RegistrationFailure::Timeout => "timeout",
+            RegistrationFailure::ConnectionReset => "connection reset",
+            RegistrationFailure::LocalListenerUnreachable => "local session listener unreachable",
+            RegistrationFailure::NotFound => "registration not found",
+            RegistrationFailure::Request => "request error",
+            RegistrationFailure::InvalidUrl => "invalid url",
+        };
+        f.write_str(text)
+    }
+}
+
+impl Display for InternalFailure {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        let text = match self {
+            InternalFailure::Runtime => "runtime",
+            InternalFailure::SurbConfig => "SURB config",
+            InternalFailure::Routing => "routing",
+            InternalFailure::WireGuard => "WireGuard",
+            InternalFailure::RemoteData => "remote data",
+        };
+        f.write_str(text)
     }
 }
 
