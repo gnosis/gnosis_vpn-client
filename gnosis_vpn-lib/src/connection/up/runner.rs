@@ -344,7 +344,10 @@ async fn open_spliced_wg_session(
                 return Ok(session);
             }
             Err(err) => {
-                tracing::info!(%pseudonym, error = %err, "exit refused paid session pseudonym - opening a fresh session")
+                tracing::info!(%pseudonym, error = %err, "exit refused paid session pseudonym - opening a fresh session");
+                let _ = results_sender
+                    .send(progress(Progress::PaidSessionRefused(pseudonym)))
+                    .await;
             }
         }
     }
