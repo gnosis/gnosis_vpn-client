@@ -70,7 +70,6 @@ pub enum WorkerToRoot {
 #[derive(Debug)]
 pub(crate) enum RunnerToRoot {
     KillswitchLockdown {
-        peer_ips: Vec<Ipv4Addr>,
         tunnel: TunnelAccess,
         resp: oneshot::Sender<Result<(), String>>,
     },
@@ -81,7 +80,6 @@ pub(crate) enum RunnerToRoot {
         interface_address: String,
         mtu: u32,
         dns: Option<String>,
-        peer_ips: Vec<Ipv4Addr>,
         resp: oneshot::Sender<Result<String, String>>,
     },
     Ping {

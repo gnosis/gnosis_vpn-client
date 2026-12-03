@@ -19,7 +19,7 @@ pub enum Error {
     NoIpv4,
     #[error("IO error: {0}")]
     IO(#[from] io::Error),
-    #[error("resolving the blokli host timed out")]
+    #[error("resolving the host timed out")]
     ResolveTimeout,
     #[error("Blokli query failed: {message}")]
     Blokli { kind: FailureKind, message: String },
@@ -64,14 +64,25 @@ pub fn backoff_expo_short_delay() -> ExponentialBuilder {
         .with_jitter()
 }
 
-/// The one IPv4 address the whole session pins Blokli to (client, killswitch exemption, WAN probe).
-pub async fn resolve_blokli_ip(url: &url::Url) -> Result<Ipv4Addr, Error> {
-    resolve_blokli_ips(url).await?.first().copied().ok_or(Error::NoIpv4)
+/// Every address, so a round-robin answer does not read as Blokli moving.
+pub async fn resolve_blokli_ips(url: &url::Url, timeout: Duration) -> Result<Vec<Ipv4Addr>, Error> {
+    let host = url.host_str().ok_or(Error::NoHost)?;
+    let port = url.port_or_known_default().ok_or(Error::UnknownPort)?;
+    resolve_ipv4(host, port, timeout).await
 }
 
-/// Every address, so a round-robin answer does not read as Blokli moving.
-pub async fn resolve_blokli_ips(url: &url::Url) -> Result<Vec<Ipv4Addr>, Error> {
-    resolve_ips(url).await
+/// The host's IPv4 addresses from the system resolver; bounded, since a resolver behind the armed killswitch never answers.
+pub async fn resolve_ipv4(host: &str, port: u16, timeout: Duration) -> Result<Vec<Ipv4Addr>, Error> {
+    let addrs = tokio::time::timeout(timeout, net::lookup_host((host, port)))
+        .await
+        .map_err(|_| Error::ResolveTimeout)??;
+    let ipv4_addrs = addrs
+        .filter_map(|addr| match addr.ip() {
+            IpAddr::V4(ipv4) => Some(ipv4),
+            IpAddr::V6(_) => None,
+        })
+        .collect();
+    Ok(ipv4_addrs)
 }
 
 /// Blokli's `chainInfo.network`, through the already pinned address.
@@ -83,21 +94,6 @@ pub async fn query_blokli_network(url: &url::Url, ip: Ipv4Addr, request_timeout:
         kind: e.failure_kind(),
         message: format!("{e:#}"),
     })
-}
-
-/// Resolves the IPv4 addresses for the host and port specified in the provided URL.
-async fn resolve_ips(url: &url::Url) -> Result<Vec<Ipv4Addr>, Error> {
-    let host = url.host_str().ok_or(Error::NoHost)?;
-    let port = url.port_or_known_default().ok_or(Error::UnknownPort)?;
-    let addr_str = format!("{}:{}", host, port);
-    let mut ips = Vec::new();
-    for addr in net::lookup_host(addr_str).await? {
-        match addr.ip() {
-            std::net::IpAddr::V4(ipv4) => ips.push(ipv4),
-            std::net::IpAddr::V6(_) => continue,
-        }
-    }
-    Ok(ips)
 }
 
 #[cfg(test)]

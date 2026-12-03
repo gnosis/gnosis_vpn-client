@@ -315,7 +315,6 @@ impl Display for ConnectPhase {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         let text = match self {
             ConnectPhase::Init => "Init",
-            ConnectPhase::GatherPeerIps => "Retrieving peer IPs",
             ConnectPhase::KillswitchLockdown => "Activating killswitch",
             ConnectPhase::GeneratingWg => "Generating WireGuard keypairs",
             ConnectPhase::RegisterWg => "Registering WireGuard public key",

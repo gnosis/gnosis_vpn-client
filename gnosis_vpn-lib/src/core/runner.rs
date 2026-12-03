@@ -7,11 +7,12 @@ use edgli::hopr_lib::HopRouting;
 use edgli::hopr_lib::api::node::HoprState;
 use edgli::hopr_lib::api::types::primitive::prelude::{Address, HoprBalance};
 use edgli::{BlockchainConnectorConfig, EdgliInitState};
+use futures_util::StreamExt;
 use thiserror::Error;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time;
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt::{self, Display};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -19,6 +20,7 @@ use std::time::Duration;
 
 use crate::compat::SafeModule;
 use crate::connection::destination::{Destination, ExitKey};
+use crate::hopr::api::resolve_peer_host;
 use crate::hopr::blokli_config::BlokliConfig;
 use crate::hopr::types::SessionClientMetadata;
 use crate::hopr::{Hopr, HoprError, PixPool, config as hopr_config};
@@ -32,6 +34,14 @@ use super::startup_issue;
 
 /// Announced peers only feed killswitch exemptions, which tolerate a slow refresh.
 const ANNOUNCED_PEERS_INTERVAL: Duration = Duration::from_secs(90);
+/// Announced hostnames looked up at the same time.
+const PEER_HOST_RESOLVE_CONCURRENCY: usize = 16;
+
+/// One pass over the announced peers; `resolved` holds only the hostnames whose lookup succeeded.
+pub(crate) struct AnnouncedPeers {
+    pub peers: HashMap<Address, peer::Peer>,
+    pub resolved: HashMap<String, Vec<std::net::Ipv4Addr>>,
+}
 
 /// Results indicate events that arise from concurrent runners.
 /// These runners are usually spawned and want to report data or progress back to the core application loop.
@@ -91,7 +101,7 @@ pub(crate) enum Results {
         res: Result<(), Error>,
     },
     AnnouncedPeers {
-        res: Result<HashMap<Address, peer::Peer>, Error>,
+        res: Result<AnnouncedPeers, Error>,
     },
     /// One graph walk over every configured destination.
     Routability {
@@ -345,12 +355,27 @@ pub(crate) async fn wait_for_running(hopr: Arc<Hopr>, results_sender: mpsc::Send
 pub(crate) async fn announced_peers_loop(hopr: Arc<Hopr>, results_sender: mpsc::Sender<Results>) {
     tracing::debug!("starting announced peers runner");
     loop {
-        let res = hopr.announced_peers().await.map_err(Error::from);
+        let res = announced_peers(&hopr).await;
         if results_sender.send(Results::AnnouncedPeers { res }).await.is_err() {
             return; // Core is gone
         }
         time::sleep(ANNOUNCED_PEERS_INTERVAL).await;
     }
+}
+
+async fn announced_peers(hopr: &Hopr) -> Result<AnnouncedPeers, Error> {
+    let peers = hopr.announced_peers().await?;
+    let hosts: BTreeSet<String> = peers.values().flat_map(|peer| peer.hosts.iter().cloned()).collect();
+    let resolved = futures_util::stream::iter(hosts)
+        .map(|host| async move {
+            let ipv4_addrs = resolve_peer_host(&host).await;
+            ipv4_addrs.map(|ipv4_addrs| (host, ipv4_addrs))
+        })
+        .buffer_unordered(PEER_HOST_RESOLVE_CONCURRENCY)
+        .filter_map(std::future::ready)
+        .collect()
+        .await;
+    Ok(AnnouncedPeers { peers, resolved })
 }
 
 /// Walks the graph once for every target; a failed walk is reported as such, not as not routable.
@@ -738,7 +763,7 @@ impl Display for Results {
                 Err(err) => write!(f, "NodeWxhoprWithdraw: Error({})", err),
             },
             Results::AnnouncedPeers { res } => match res {
-                Ok(peers) => write!(f, "AnnouncedPeers: {}", peers.len()),
+                Ok(announced) => write!(f, "AnnouncedPeers: {}", announced.peers.len()),
                 Err(err) => write!(f, "AnnouncedPeers: Error({})", err),
             },
             Results::Routability { map } => {

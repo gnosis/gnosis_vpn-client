@@ -218,7 +218,6 @@ pub struct Disconnecting {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ConnectPhase {
     Init,
-    GatherPeerIps,
     KillswitchLockdown,
     GeneratingWg,
     RegisterWg,

@@ -76,13 +76,6 @@ enum NetworkLookupError {
     NetworkName(#[from] InvalidNetworkName),
 }
 
-/// Bounded, since a resolver behind a blocking firewall never answers.
-async fn resolve_blokli_ips(url: &Url, timeout: Duration) -> Result<Vec<Ipv4Addr>, remote_data::Error> {
-    tokio::time::timeout(timeout, remote_data::resolve_blokli_ips(url))
-        .await
-        .map_err(|_| remote_data::Error::ResolveTimeout)?
-}
-
 impl NetworkLookupError {
     fn startup_issue_kind(&self) -> StartupIssueKind {
         match self {
@@ -150,7 +143,7 @@ impl SpawnParams {
         let blokli_ip = match self.pinned_blokli_ip {
             Some(pinned) => pinned,
             None => {
-                let ips = resolve_blokli_ips(&self.blokli_url, resolve_timeout).await?;
+                let ips = remote_data::resolve_blokli_ips(&self.blokli_url, resolve_timeout).await?;
                 ips.first().copied().ok_or(remote_data::Error::NoIpv4)?
             }
         };
@@ -303,7 +296,7 @@ impl WorkerParams {
 
     /// Only meaningful while DNS is open; a failed lookup keeps the current address.
     pub async fn blokli_moved(&self, resolve_timeout: Duration) -> bool {
-        match resolve_blokli_ips(&self.blokli_url, resolve_timeout).await {
+        match remote_data::resolve_blokli_ips(&self.blokli_url, resolve_timeout).await {
             Ok(ips) if ips.is_empty() || ips.contains(&self.blokli_ip) => false,
             Ok(ips) => {
                 tracing::info!(old = %self.blokli_ip, new = ?ips, "blokli address changed");
