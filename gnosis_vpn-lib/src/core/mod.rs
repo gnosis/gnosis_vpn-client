@@ -1,6 +1,7 @@
 use backon::{BackoffBuilder, ExponentialBackoff, ExponentialBuilder};
 use edgli::EdgliInitState;
 use edgli::blokli::IncentiveOperations;
+use edgli::cowswap;
 use edgli::hopr_lib::api::types::internal::protocol::HoprPseudonym;
 use edgli::hopr_lib::api::types::primitive::prelude::ToHex;
 use edgli::hopr_lib::builder::Keypair;
@@ -32,7 +33,7 @@ use crate::network_probing::{self, Activity, NetworkProbing, Plan};
 use crate::probe::{self, Probe};
 use crate::route_health::{self, RouteHealth};
 use crate::worker_params::{self, WorkerParams};
-use crate::{balance, cowswap, log_output, wire, wireguard};
+use crate::{balance, log_output, wire, wireguard};
 
 mod channel_maintenance;
 mod pix_hold_failures;
@@ -1533,7 +1534,7 @@ impl Core {
         }
     }
 
-    fn on_results_refuel(&mut self, safe: Address, res: Result<cowswap::Outcome, cowswap::Error>) {
+    fn on_results_refuel(&mut self, safe: Address, res: Result<cowswap::Outcome, runner::Error>) {
         // Its verdict is about another Safe, e.g. a signature the replaced one rejects for good.
         if self.refuel_safe != Some(safe) {
             tracing::warn!(%safe, ?res, "ignoring refuel result for a replaced safe");
@@ -1547,7 +1548,7 @@ impl Core {
                 cowswap::State::Idle
             }
             Ok(cowswap::Outcome::AlreadyRefueled) => cowswap::State::Idle,
-            Err(err) if err.is_permanent() => {
+            Err(runner::Error::Refuel(err)) if err.is_permanent() => {
                 tracing::error!(%err, "refuel failed permanently - auto-refuel disabled until restart");
                 cowswap::State::Disabled
             }
@@ -1587,7 +1588,6 @@ impl Core {
         let worker_params = self.worker_params.clone();
         let blokli_timeout = self.config.blokli.request_timeout;
         let cfg = self.config.refuel.clone();
-        let node_address = self.node_address;
         let results_sender = results_sender.clone();
         tokio::spawn(async move {
             cancel
@@ -1596,7 +1596,6 @@ impl Core {
                     blokli_timeout,
                     cfg,
                     safe_address,
-                    node_address,
                     results_sender,
                 ))
                 .await
@@ -3678,12 +3677,33 @@ mod tests {
         core.refuel_safe = Some(safe_address(&chain_safe()));
         core.refuel = cowswap::State::InFlight;
 
-        core.on_results_refuel(safe_address(&cached_safe()), Err(cowswap::Error::UnsupportedChain(1)));
+        core.on_results_refuel(
+            safe_address(&cached_safe()),
+            Err(cowswap::Error::UnsupportedChain(1).into()),
+        );
         assert!(matches!(core.refuel, cowswap::State::Idle));
 
         core.refuel = cowswap::State::InFlight;
-        core.on_results_refuel(safe_address(&chain_safe()), Err(cowswap::Error::UnsupportedChain(1)));
+        core.on_results_refuel(
+            safe_address(&chain_safe()),
+            Err(cowswap::Error::UnsupportedChain(1).into()),
+        );
         assert!(matches!(core.refuel, cowswap::State::Disabled));
+    }
+
+    // The attempt never reached edgli, so nothing says the next one would fail too.
+    #[tokio::test]
+    async fn a_refuel_that_could_not_read_its_key_is_retried_after_the_cooldown() {
+        let TestCore {
+            mut core, _state_home, ..
+        } = fresh_core().await;
+        core.refuel_safe = Some(safe_address(&chain_safe()));
+        core.refuel = cowswap::State::InFlight;
+
+        let unreadable = worker_params::Error::PassFileMissing { dir: "identity".into() };
+        core.on_results_refuel(safe_address(&chain_safe()), Err(unreadable.into()));
+
+        assert!(matches!(core.refuel, cowswap::State::CoolingDown(_)));
     }
 
     #[tokio::test]

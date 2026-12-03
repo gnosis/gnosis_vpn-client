@@ -415,7 +415,7 @@ mod tests {
             AllowFlags::default(),
             blokli_url,
             Some(BLOKLI_IP),
-            crate::cowswap::DEFAULT_API_URL.parse().unwrap(),
+            crate::hopr::DEFAULT_COW_API_URL.parse().unwrap(),
             user_dirs,
         )
     }

@@ -6,7 +6,7 @@ use std::path::PathBuf;
 
 use gnosis_vpn_lib::dirs::UserDirs;
 use gnosis_vpn_lib::worker_params::{self, SpawnParams};
-use gnosis_vpn_lib::{config, cowswap, hopr, logging};
+use gnosis_vpn_lib::{config, hopr, logging};
 
 use crate::{ENV_VAR_PID_FILE, worker};
 
@@ -55,7 +55,7 @@ pub struct Cli {
     pub hopr_blokli_url: Url,
 
     /// CoW Protocol orderbook URL used by the gasless xDAI refuel
-    #[arg(long, env = cowswap::ENV_VAR_API_URL, default_value = cowswap::DEFAULT_API_URL)]
+    #[arg(long, env = hopr::ENV_VAR_COW_API_URL, default_value = hopr::DEFAULT_COW_API_URL)]
     pub cow_api_url: Url,
 
     /// Allow insecure non-private connections (only for testing purposes)
@@ -110,7 +110,7 @@ mod tests {
     fn parses_cli_with_minimum_arguments() -> anyhow::Result<()> {
         let args = Cli::try_parse_from(base_args())?;
         assert_eq!(args.hopr_blokli_url.as_str(), "https://blokli.example.com/");
-        assert_eq!(args.cow_api_url.as_str(), cowswap::DEFAULT_API_URL);
+        assert_eq!(args.cow_api_url.as_str(), hopr::DEFAULT_COW_API_URL);
 
         Ok(())
     }

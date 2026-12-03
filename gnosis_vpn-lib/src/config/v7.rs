@@ -28,9 +28,9 @@ use crate::connection::destination::{
     configured_overrides,
 };
 use crate::connection::options;
-use crate::cowswap::RefuelConfig;
 use crate::hopr::blokli_config::BlokliConfig as HoprBlokliConfig;
 use crate::hopr::pix_config::PixConfig;
+use crate::hopr::refuel_config::RefuelConfig;
 use crate::hopr::strategy_config::StrategyConfig;
 use crate::network_probing::ProbingPolicy;
 use crate::ping;
@@ -1246,9 +1246,9 @@ mod tests {
         ChannelAllowlistConfig, Config, Connection, DefaultTargets, DestinationSource, Strategy, WireGuardConfig,
         convert_destinations, wrong_keys,
     };
-    use crate::cowswap::RefuelConfig;
     use crate::hopr::blokli_config::BlokliConfig as HoprBlokliConfig;
     use crate::hopr::pix_config::PixConfig;
+    use crate::hopr::refuel_config::RefuelConfig;
     use crate::hopr::strategy_config::StrategyConfig;
     use edgli::hopr_lib::HopRouting;
     use edgli::hopr_lib::api::types::primitive::prelude::Address;

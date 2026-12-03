@@ -653,7 +653,7 @@ mod tests {
                 worker_params::AllowFlags::default(),
                 "https://blokli.invalid".parse().expect("valid url"),
                 None,
-                gnosis_vpn_lib::cowswap::DEFAULT_API_URL.parse().expect("valid url"),
+                gnosis_vpn_lib::hopr::DEFAULT_COW_API_URL.parse().expect("valid url"),
                 gnosis_vpn_lib::dirs::user_dirs(std::path::Path::new("/tmp")),
             ),
             target_dest_id: None,
@@ -692,7 +692,7 @@ mod tests {
             worker_params::AllowFlags::default(),
             "https://blokli.invalid".parse().expect("valid url"),
             Some(std::net::Ipv4Addr::new(203, 0, 113, 7)),
-            gnosis_vpn_lib::cowswap::DEFAULT_API_URL.parse().expect("valid url"),
+            gnosis_vpn_lib::hopr::DEFAULT_COW_API_URL.parse().expect("valid url"),
             gnosis_vpn_lib::dirs::user_dirs(std::path::Path::new("/tmp")),
         );
         state.pending_startup = Some(startup);

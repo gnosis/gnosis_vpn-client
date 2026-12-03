@@ -11,9 +11,9 @@ use crate::connection::{
     destination::{DefaultTargets, Destinations},
     options::Options as ConnectionOptions,
 };
-use crate::cowswap::RefuelConfig;
 use crate::hopr::blokli_config::BlokliConfig;
 use crate::hopr::pix_config::PixConfig;
+use crate::hopr::refuel_config::RefuelConfig;
 use crate::hopr::strategy_config::StrategyConfig;
 use crate::network_probing::ProbingPolicy;
 use crate::wireguard::Config as WireGuardConfig;
