@@ -2680,6 +2680,7 @@ impl Core {
             activity,
             selectable,
             any_ready,
+            probed: self.probe.as_ref().map(Probe::key),
         }
     }
 
