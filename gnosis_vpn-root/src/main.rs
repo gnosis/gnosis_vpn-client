@@ -1809,6 +1809,8 @@ impl DaemonState {
             WorkerCommand::Disconnect => {
                 tracing::debug!("clearing target destination from disconnect command");
                 self.target_dest_id = None;
+                // The killswitch must not open while the exit's routes and DNS are still in place.
+                self.teardown_any_routing().await;
                 self.disable_killswitch().await;
                 // A probe outlives the connection and keeps holding the countdown.
                 if !self.probing {

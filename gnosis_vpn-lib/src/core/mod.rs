@@ -908,7 +908,8 @@ impl Core {
                     self.note_peers_unavailable("no announced peers".to_string());
                 }
                 Ok(peers) => {
-                    tracing::info!(num_announced = %peers.len(), "fetched announced peers");
+                    let num_hosts = peers.values().filter(|peer| !peer.hosts.is_empty()).count();
+                    tracing::info!(num_announced = %peers.len(), num_hosts, "fetched announced peers");
                     let no_answers_yet = HashMap::new();
                     remember_peer_hosts(&mut self.peer_hosts, &peers, no_answers_yet);
                     let is_first_snapshot = self.announced_peers.is_none();
@@ -935,12 +936,15 @@ impl Core {
 
             Results::PeerHostsResolved { lookup, resolved } => {
                 let is_pending = self.pending_peer_hosts_lookup == Some(lookup);
+                if is_pending {
+                    self.pending_peer_hosts_lookup = None;
+                }
                 // A lockdown since the lookup started clears it: answers may have come through the exit's tunnel DNS.
                 if !is_pending || self.killswitch_armed {
                     tracing::debug!(lookup, num_resolved = %resolved.len(), "dropping superseded peer host answers");
+                    self.act_on_target(results_sender);
                     return true;
                 }
-                self.pending_peer_hosts_lookup = None;
                 if let Some(peers) = &self.announced_peers {
                     tracing::info!(lookup, num_resolved = %resolved.len(), "resolved announced peer hosts");
                     remember_peer_hosts(&mut self.peer_hosts, peers, resolved);
@@ -4573,6 +4577,22 @@ mod tests {
 
         assert!(core.peer_hosts.is_empty());
         assert!(from_core.try_recv().is_err());
+    }
+
+    // A lookup started between a lockdown request and its answer settles armed; a reconnect must not wait on it forever.
+    #[tokio::test]
+    async fn a_pending_lookup_answered_while_armed_still_releases_the_connect() {
+        let TestCore { mut core, results, .. } = fresh_core().await;
+        core.announced_peers = Some(HashMap::from([peer(1, &[], &[RELAY])]));
+        core.pending_peer_hosts_lookup = Some(1);
+        core.killswitch_armed = true;
+
+        let resolved = answers(&[(RELAY, &["79.184.15.90"])]);
+        core.on_results(Results::PeerHostsResolved { lookup: 1, resolved }, &results)
+            .await;
+
+        assert_eq!(core.pending_peer_hosts_lookup, None);
+        assert!(core.peer_hosts.is_empty());
     }
 
     #[tokio::test]
