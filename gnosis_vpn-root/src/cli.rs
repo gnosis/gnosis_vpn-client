@@ -54,6 +54,10 @@ pub struct Cli {
     #[arg(long, env = hopr::ENV_VAR_BLOKLI_URL)]
     pub hopr_blokli_url: Url,
 
+    /// CoW Protocol orderbook URL used by the gasless xDAI refuel
+    #[arg(long, env = hopr::ENV_VAR_COW_API_URL, default_value = hopr::DEFAULT_COW_API_URL)]
+    pub cow_api_url: Url,
+
     /// Allow insecure non-private connections (only for testing purposes)
     #[arg(long)]
     pub allow_insecure: bool,
@@ -75,7 +79,13 @@ impl Cli {
             experimental: self.allow_experimental,
         };
 
-        SpawnParams::new(allow, self.hopr_blokli_url.clone(), pinned_blokli_ip, user_dirs)
+        SpawnParams::new(
+            allow,
+            self.hopr_blokli_url.clone(),
+            pinned_blokli_ip,
+            self.cow_api_url.clone(),
+            user_dirs,
+        )
     }
 }
 
@@ -100,6 +110,7 @@ mod tests {
     fn parses_cli_with_minimum_arguments() -> anyhow::Result<()> {
         let args = Cli::try_parse_from(base_args())?;
         assert_eq!(args.hopr_blokli_url.as_str(), "https://blokli.example.com/");
+        assert_eq!(args.cow_api_url.as_str(), hopr::DEFAULT_COW_API_URL);
 
         Ok(())
     }

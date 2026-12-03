@@ -3,6 +3,7 @@
 
 use backon::{ExponentialBuilder, Retryable};
 use edgli::blokli::{IncentiveOperations, make_incentive_operations};
+use edgli::cowswap;
 use edgli::hopr_lib::HopRouting;
 use edgli::hopr_lib::api::node::HoprState;
 use edgli::hopr_lib::api::types::primitive::prelude::{Address, HoprBalance};
@@ -21,7 +22,7 @@ use crate::compat::SafeModule;
 use crate::connection::destination::{Destination, ExitKey};
 use crate::hopr::blokli_config::BlokliConfig;
 use crate::hopr::types::SessionClientMetadata;
-use crate::hopr::{Hopr, HoprError, PixPool, config as hopr_config};
+use crate::hopr::{Hopr, HoprError, PixPool, RefuelConfig, config as hopr_config};
 use crate::probe;
 use crate::route_health::RouteWalk;
 use crate::worker_params::{self, WorkerParams};
@@ -89,6 +90,11 @@ pub(crate) enum Results {
     },
     NodeWxhoprWithdraw {
         res: Result<(), Error>,
+    },
+    Refuel {
+        /// The Safe the attempt sold from, so a result outliving it is told apart.
+        safe: Address,
+        res: Result<cowswap::Outcome, Error>,
     },
     AnnouncedPeers {
         res: Result<HashMap<Address, peer::Peer>, Error>,
@@ -158,6 +164,8 @@ pub(crate) enum Error {
     Hopr(#[from] HoprError),
     #[error("IncentiveOperations creation error: {0}")]
     IncentiveOperationsCreation(#[source] edgli::errors::EdgliError),
+    #[error(transparent)]
+    Refuel(#[from] cowswap::Error),
 }
 
 impl Error {
@@ -327,6 +335,22 @@ pub(crate) async fn node_wxhopr_withdraw(
 ) {
     let res = run_node_wxhopr_withdraw(&worker_params, blokli_config, hopr).await;
     let _ = results_sender.send(Results::NodeWxhoprWithdraw { res }).await;
+}
+
+pub(crate) async fn refuel(
+    worker_params: WorkerParams,
+    blokli_timeout: Duration,
+    cfg: RefuelConfig,
+    safe_address: Address,
+    results_sender: mpsc::Sender<Results>,
+) {
+    let res = run_refuel(&worker_params, blokli_timeout, &cfg, safe_address).await;
+    let _ = results_sender
+        .send(Results::Refuel {
+            safe: safe_address,
+            res,
+        })
+        .await;
 }
 
 /// The watcher seeds itself with a chain read, so it is built off the core loop.
@@ -536,6 +560,19 @@ async fn run_node_wxhopr_withdraw(
     .await
 }
 
+/// One attempt, from the identity on disk: the node may not run yet, so there is no connector to ask.
+async fn run_refuel(
+    worker_params: &WorkerParams,
+    blokli_timeout: Duration,
+    cfg: &RefuelConfig,
+    safe_address: Address,
+) -> Result<cowswap::Outcome, Error> {
+    let chain_key = worker_params.calc_keys().await?.chain_key;
+    let endpoint = worker_params.blokli_endpoint(blokli_timeout);
+    let attempt = cfg.attempt(worker_params.cow_api_url());
+    Ok(cowswap::refuel(&endpoint, &chain_key, safe_address, &attempt).await?)
+}
+
 async fn run_query_safe(incentive_operations: Arc<dyn IncentiveOperations>) -> Result<Option<SafeModule>, Error> {
     tracing::debug!("starting query safe runner");
     (|| {
@@ -736,6 +773,10 @@ impl Display for Results {
             Results::NodeWxhoprWithdraw { res } => match res {
                 Ok(()) => write!(f, "NodeWxhoprWithdraw: Success"),
                 Err(err) => write!(f, "NodeWxhoprWithdraw: Error({})", err),
+            },
+            Results::Refuel { res, .. } => match res {
+                Ok(outcome) => write!(f, "Refuel: {}", outcome),
+                Err(err) => write!(f, "Refuel: Error({})", err),
             },
             Results::AnnouncedPeers { res } => match res {
                 Ok(peers) => write!(f, "AnnouncedPeers: {}", peers.len()),

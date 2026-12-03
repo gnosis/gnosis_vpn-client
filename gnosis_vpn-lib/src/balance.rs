@@ -523,6 +523,22 @@ impl Display for Balances {
     }
 }
 
+/// Node xDAI below which gas is Empty; a refuel attempt that finds it at or above skips.
+pub fn gas_empty_below() -> Balance<XDai> {
+    Balance::<XDai>::from(XDAI_EMPTY_BELOW_WEI)
+}
+
+/// Gas health of the node EOA alone; the refuel trigger needs it before the ideal/capacity inputs exist.
+pub fn gas_level(node_xdai: Balance<XDai>) -> FundingLevel {
+    if node_xdai < gas_empty_below() {
+        FundingLevel::Empty
+    } else if node_xdai < Balance::<XDai>::from(XDAI_LOW_BELOW_WEI) {
+        FundingLevel::Low
+    } else {
+        FundingLevel::Good
+    }
+}
+
 /// The channel sizes are unknown, so the unusable funds can't be counted.
 #[derive(Debug, thiserror::Error)]
 #[error("unknown channel size")]
@@ -567,15 +583,8 @@ pub fn to_funding_status(
     let safe_after_missing = safe_wxhopr - pix_reserved - ideal.wxhopr;
     let refill_shortfall = Some(ideal.topup_headroom - safe_after_missing).filter(|d| !d.is_zero());
 
-    let xdai_empty_below = Balance::<XDai>::from(XDAI_EMPTY_BELOW_WEI);
     let xdai_low_below = Balance::<XDai>::from(XDAI_LOW_BELOW_WEI);
-    let gas = if node_xdai < xdai_empty_below {
-        FundingLevel::Empty
-    } else if node_xdai < xdai_low_below {
-        FundingLevel::Low
-    } else {
-        FundingLevel::Good
-    };
+    let gas = gas_level(node_xdai);
 
     // No target without a PIX price (`pix-test`), so just past Low; `-` saturates.
     let data_target = capacity_allocations.exit_traffic.price_per_byte * DATA_TARGET_BYTES;
