@@ -935,13 +935,18 @@ fn settle_peer_hosts(
 /// The host's IPv4 addresses that may carry a WAN bypass route (see [`is_bypass_routable`]).
 async fn lookup_ipv4(host: &str) -> std::io::Result<Vec<Ipv4Addr>> {
     let addrs = tokio::net::lookup_host((host, 0)).await?;
-    Ok(addrs
-        .filter_map(|addr| match addr.ip() {
+    Ok(bypass_ipv4_addrs(addrs.map(|addr| addr.ip())))
+}
+
+/// Drops IPv6 answers, as bypass routes and killswitch exceptions are IPv4 only.
+fn bypass_ipv4_addrs(addrs: impl Iterator<Item = IpAddr>) -> Vec<Ipv4Addr> {
+    addrs
+        .filter_map(|addr| match addr {
             IpAddr::V4(ipv4) => Some(ipv4),
             IpAddr::V6(_) => None,
         })
         .filter(|ipv4| is_bypass_routable(*ipv4))
-        .collect())
+        .collect()
 }
 
 /// Every kept address becomes a WAN host route, e.g. an announced `127.0.0.1` would break loopback.
@@ -1066,6 +1071,45 @@ mod tests {
             settle_peer_hosts(&known, lookups),
             resolved(&[("node.example.com", &["9.9.9.9"])])
         );
+    }
+
+    #[test]
+    fn a_peer_announcing_only_ipv6_names_and_addresses_has_no_addresses() {
+        let addrs = vec![
+            multiaddr("/dns6/v6.example.com/tcp/9091"),
+            multiaddr("/ip6/2a01:4f8::1/udp/9091/quic-v1"),
+        ];
+        // Even a known IPv4 for the name must not leak in through a `/dns6/` announcement.
+        let resolved = resolved(&[("v6.example.com", &["1.2.3.4"])]);
+        assert!(extract_dns_hosts(&addrs).is_empty());
+        assert!(peer_ipv4_addrs(&addrs, &resolved).is_empty());
+    }
+
+    #[test]
+    fn a_dual_stack_peer_keeps_its_ipv4_side_only() {
+        let addrs = vec![
+            multiaddr("/dns6/node.example.com/tcp/9091"),
+            multiaddr("/dns4/node.example.com/tcp/9091"),
+            multiaddr("/ip6/2a01:4f8::1/tcp/9091"),
+        ];
+        let resolved = resolved(&[("node.example.com", &["1.2.3.4"])]);
+        assert_eq!(peer_ipv4_addrs(&addrs, &resolved), vec![ipv4("1.2.3.4")]);
+    }
+
+    #[test]
+    fn a_dual_stack_answer_keeps_its_routable_ipv4_addresses_only() {
+        let answer = ["2a01:4f8::1", "1.2.3.4", "::1", "10.0.0.1", "::ffff:5.6.7.8"]
+            .into_iter()
+            .map(|ip| ip.parse::<IpAddr>().expect("valid ip"));
+        assert_eq!(bypass_ipv4_addrs(answer), vec![ipv4("1.2.3.4")]);
+    }
+
+    #[test]
+    fn an_ipv6_only_answer_yields_no_addresses() {
+        let answer = ["2a01:4f8::1", "2606:4700:4700::1111"]
+            .into_iter()
+            .map(|ip| ip.parse::<IpAddr>().expect("valid ip"));
+        assert!(bypass_ipv4_addrs(answer).is_empty());
     }
 
     #[tokio::test]
