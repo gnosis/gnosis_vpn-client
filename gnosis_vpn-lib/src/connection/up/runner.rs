@@ -189,7 +189,7 @@ impl Runner {
         let interface = request_setup_tunnel(&registration, &self.wg_config, peer_ips.clone(), &results_sender).await?;
         let (engine, tun_reader, tun_writer) = prepare_pump(&wg, &registration, allowed_ips).await?;
         let pump_exited = CancellationToken::new();
-        self.spawn_pump_task(
+        let handshake_done = self.spawn_pump_task(
             engine,
             net_tx,
             net_rx,
@@ -205,7 +205,7 @@ impl Runner {
         };
         request_killswitch_lockdown(peer_ips.clone(), gateway_only, &results_sender).await?;
 
-        // 9. ping until the exit serves: under strict prepay the first answer confirms the payment; a closed session ends it
+        // 9. after the first WireGuard handshake, ping until the exit serves: under strict prepay the first answer confirms the payment; a closed session ends it
         let _ = results_sender.send(progress(Progress::Ping)).await;
         let main_session_id = session
             .active_clients
@@ -217,6 +217,7 @@ impl Runner {
                 &self.hopr,
                 &main_session_id,
                 &self.options.ping_options,
+                &handshake_done,
                 &results_sender,
             ))
             .await
@@ -503,6 +504,7 @@ impl Runner {
     /// to tear down routing. A pump that exits on its own (WG session expiry, an
     /// endpoint closing, or a pump error) reports through the results channel so
     /// core reconnects immediately instead of waiting for a ping failure.
+    /// Returns a token cancelled at the first completed WireGuard handshake.
     fn spawn_pump_task<NS, NR>(
         &self,
         engine: wg_tunnel::WgTunnel,
@@ -511,7 +513,8 @@ impl Runner {
         tun: (wg_tunnel::TunWriter, wg_tunnel::TunReader),
         results_sender: &mpsc::Sender<Results>,
         pump_exited: CancellationToken,
-    ) where
+    ) -> CancellationToken
+    where
         NS: wg_tunnel::NetworkSender + 'static,
         NR: wg_tunnel::NetworkReceiver + 'static,
     {
@@ -519,6 +522,8 @@ impl Runner {
         let cancel = self.cancel.clone();
         let generation = self.generation;
         let results_sender = results_sender.clone();
+        let handshake_done = CancellationToken::new();
+        let pump_handshake_done = handshake_done.clone();
 
         // Forwards stats samples so `wg_tunnel` stays unaware of core's Results enum.
         // Cancellable: core awaits this tracker from its own Results handler, so a blocked send would never drain.
@@ -550,6 +555,7 @@ impl Runner {
                     tun_writer,
                     tun_reader,
                     sample_tx,
+                    pump_handshake_done,
                 ))
                 .await;
             // Owned out here: cancellation drops `run`, and this awaited close goes through the guard, so its later drop is a no-op.
@@ -575,6 +581,7 @@ impl Runner {
                 }
             }
         });
+        handshake_done
     }
 }
 
@@ -668,14 +675,15 @@ async fn request_ping(
 /// Failed pings a dead path gets, as before the payment wait existed.
 const PING_FAILURES_BEFORE_GIVING_UP: u32 = 5;
 
-/// Paces the pings of a payment wait whose failures return before the ping timeout.
-const PAYMENT_WAIT_PING_INTERVAL: Duration = Duration::from_secs(1);
+/// Paces the payment checks while the exit holds the handshake or the pings.
+const PAYMENT_WAIT_INTERVAL: Duration = Duration::from_secs(1);
 
-/// Pings until the exit serves the session; failures only count while the exit is not just awaiting its deposit.
+/// Waits for the first WireGuard handshake, then pings until the exit serves the session; failures only count while the exit is not just awaiting its deposit.
 async fn await_exit_serving(
     hopr: &Hopr,
     session_id: &str,
     options: &ping::Options,
+    handshake_done: &CancellationToken,
     results_sender: &mpsc::Sender<Results>,
 ) -> Result<Duration, Error> {
     let chunks = hopr.pix_chunks();
@@ -683,6 +691,28 @@ async fn await_exit_serving(
     let mut failures = 0;
     let mut reported_wait = false;
     let mut held = false;
+
+    // Echoes sent before the handshake leave on a session the exit can't decrypt; a dead path ends via the pump's expiry.
+    loop {
+        // Checking only after a round keeps a handshake the exit didn't hold from counting as a payment wait.
+        tokio::select! {
+            _ = handshake_done.cancelled() => break,
+            _ = time::sleep(PAYMENT_WAIT_INTERVAL) => {}
+        }
+        if let (Some(unpaid), _) = chunks.payment_outcome(session_id) {
+            return Err(Error::Payment(unpaid));
+        }
+        let awaiting_payment = chunks.awaiting_payment(session_id);
+        let exit_talking = keep_alives.talking(chunks.surbs_consumed(session_id), Instant::now());
+        let payment_hold = awaiting_payment && exit_talking;
+        if payment_hold && !held {
+            held = true;
+            reported_wait = true;
+            tracing::info!(%session_id, "exit holds the handshake until it confirms the payment");
+            let _ = results_sender.send(progress(Progress::AwaitingPayment)).await;
+        }
+    }
+
     loop {
         let error = match request_ping(options, 0, results_sender).await {
             Ok(rtt) => {
@@ -707,7 +737,7 @@ async fn await_exit_serving(
                 let _ = results_sender.send(progress(Progress::AwaitingPayment)).await;
                 reported_wait = true;
             }
-            time::sleep(PAYMENT_WAIT_PING_INTERVAL).await;
+            time::sleep(PAYMENT_WAIT_INTERVAL).await;
             continue;
         }
         // The setback below re-raises the issue, so a resumed wait must report itself again.

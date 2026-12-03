@@ -704,7 +704,7 @@ fn answer_pending(pending: &mut HashMap<u64, oneshot::Sender<Reply>>, error: Ser
 }
 
 async fn spawn_ping(options: ping::Options) -> Result<Duration, String> {
-    // delay ping by one sec to increase success rate
+    // Waits out the burst of held handshake replies, so the echo leaves on the last session.
     time::sleep(Duration::from_secs(1)).await;
     ping::ping(&options).await.map_err(|e| {
         tracing::debug!(error = ?e, "ping error");
