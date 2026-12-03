@@ -11,7 +11,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=gnosisvpn
 PKG_VERSION:=1.2.0
-PKG_RELEASE:=6
+PKG_RELEASE:=7
 PKG_LICENSE:=LGPL-3.0-only
 PKG_LICENSE_FILES:=LICENSE
 PKG_MAINTAINER:=LegitClub <hello@legitclub.com>
@@ -33,11 +33,13 @@ define Package/gnosisvpn
   CATEGORY:=Network
   SUBMENU:=VPN
   TITLE:=Gnosis VPN (HOPR mixnet) client
-  URL:=https://vpn.gnosis.io
+  URL:=https://vpn.gnosis.eth.limo
   # zram-swap is a hard requirement on 512 MB boards: the worker peaks around
   # 190 MB anon RSS and is OOM-killed within seconds without swap. The payload
   # already takes 48 MB of tmpfs, so there is no headroom to borrow.
-  DEPENDS:=+kmod-tun +nftables +ip-full +ca-bundle +shadow-su +xz +zram-swap
+  # curl is the egress probe: without it `up` cannot prove the exit and
+  # refuses to steer, so the package would install and never route.
+  DEPENDS:=+kmod-tun +nftables +ip-full +ca-bundle +curl +shadow-su +xz +zram-swap
 endef
 
 define Package/gnosisvpn/description
@@ -111,12 +113,22 @@ if [ -n "$$owner" ] && [ "$$owner" != gnosisvpn ]; then
 	logger -t gnosisvpn "the service will fail until that uid is free"
 else
 grep -q '^gnosisvpn:' /etc/group || echo 'gnosisvpn:x:65533:' >> /etc/group
-grep -q '^gnosisvpn:' /etc/passwd || echo 'gnosisvpn:x:65533:65533:gnosisvpn:/var/lib/gnosisvpn:/bin/sh' >> /etc/passwd
+# The identity (hopr.id, hopr.pass) is the funded node and is unrecoverable
+# if lost, so its home has to be on the overlay: /var is a symlink to /tmp
+# on OpenWrt, i.e. RAM, so a home there loses the identity on every reboot.
+grep -q '^gnosisvpn:' /etc/passwd || echo 'gnosisvpn:x:65533:65533:gnosisvpn:/etc/gnosisvpn/state:/bin/sh' >> /etc/passwd
 grep -q '^gnosisvpn:' /etc/shadow || echo 'gnosisvpn:!:19000:0:99999:7:::' >> /etc/shadow
 fi
-mkdir -p /var/lib/gnosisvpn /run/gnosisvpn /var/log/gnosisvpn /run/gnosis-ns
-chmod 700 /run/gnosis-ns
-chown -R 65533:65533 /var/lib/gnosisvpn /run/gnosisvpn /var/log/gnosisvpn
+mkdir -p /etc/gnosisvpn/state /run/gnosisvpn /var/log/gnosisvpn /run/gnosis-ns
+chmod 700 /run/gnosis-ns /etc/gnosisvpn/state
+chown -R 65533:65533 /etc/gnosisvpn/state /run/gnosisvpn /var/log/gnosisvpn
+# Migrate an identity created by a pre-1.2.0-r7 install, where the home lived
+# in /var (RAM). Do not clobber a newer identity if both exist.
+if [ -d /var/lib/gnosisvpn/.local ] && [ ! -d /etc/gnosisvpn/state/.local ]; then
+	cp -a /var/lib/gnosisvpn/.local /etc/gnosisvpn/state/.local
+	chown -R 65533:65533 /etc/gnosisvpn/state/.local
+	logger -t gnosisvpn "moved the node identity to /etc/gnosisvpn/state"
+fi
 # Enable once, on first install: an upgrade must not re-enable a service the
 # admin turned off on purpose.
 if [ ! -f /etc/gnosisvpn/.installed ]; then

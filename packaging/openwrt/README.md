@@ -63,3 +63,10 @@ Cudy TR3000 v1, OpenWrt 25.12.6, client 1.2.0: `Ready (Node is running) -
 traffic: Good, gas: Good`, LAN egress `80.241.197.94`, router egress unchanged
 at the ISP address, `tailscale status` up throughout, 1-3 Mbit/s through the
 mixnet.
+## Where this lives
+
+Canonical copy and the signed `apk` feed: [ivcained/gnosis-openwrt](https://github.com/ivcained/gnosis-openwrt).
+Listed with the rest of the ecosystem in [awesome-gnosis-vpn](https://github.com/ivcained/awesome-gnosis-vpn).
+
+This packaging is maintained outside the official project. Router issues belong
+in that repository, not in `gnosis_vpn-client`.

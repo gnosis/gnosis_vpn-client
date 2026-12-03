@@ -118,6 +118,10 @@ restart_daemon() {
 		sleep 2; i=$((i+1))
 	done
 	log "restart left the daemon not ready, bouncing the service"
+	# The restart above consumed the marker in stop_service, so set it again:
+	# without this the fallback stop runs `down` and kills the watchdog that
+	# is running this recovery.
+	: > "$STATED/internal-restart"
 	/etc/init.d/gnosisvpn stop >/dev/null 2>&1
 	sleep 3
 	/etc/init.d/gnosisvpn start >/dev/null 2>&1
@@ -206,6 +210,11 @@ lan_steered() {
 
 gnosis_exit() {
 	x=$(cat "$EXITF" 2>/dev/null)
+	[ -n "$x" ] && { echo "$x"; return; }
+	# "auto": the 1.2.0 CLI has no auto-connect, so take an id the client
+	# already reports. Ids look like gvpn-ger-1-j9os; if the list is empty or
+	# unparsable, fall back to the exit this package was tested against.
+	x=$("$CTL" destinations 2>/dev/null | grep -oE "gvpn-[a-z]+-[0-9]+-[a-z0-9]+" | head -1)
 	[ -n "$x" ] || x=gvpn-ger-1-j9os
 	echo "$x"
 }

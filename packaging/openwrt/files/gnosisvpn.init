@@ -34,8 +34,11 @@ expand() {
 }
 
 prepare() {
-	mkdir -p "$RUNDIR/bin" "$RUNDIR/curvy-zk" /run/gnosisvpn /var/lib/gnosisvpn /var/log/gnosisvpn
-	chown 65533:65533 /run/gnosisvpn /var/lib/gnosisvpn /var/log/gnosisvpn 2>/dev/null
+	mkdir -p "$RUNDIR/bin" "$RUNDIR/curvy-zk" /run/gnosisvpn /var/log/gnosisvpn /etc/gnosisvpn/state
+	# The node identity lives here. It must not sit in /var: OpenWrt symlinks
+	# /var to /tmp, so a funded identity would be wiped by the next reboot.
+	chmod 700 /etc/gnosisvpn/state
+	chown 65533:65533 /run/gnosisvpn /var/log/gnosisvpn /etc/gnosisvpn/state 2>/dev/null
 	# Scratch files the client leaves behind when it is killed: each run drops
 	# 1.5-3 MB into TMPDIR, and a full tmpfs makes the client fail with
 	# "I/O error: No space left on device" while it is still warming up.
@@ -93,7 +96,7 @@ start_service() {
 
 	procd_open_instance root
 	procd_set_param command "$NSRUN"
-	procd_set_param env GNOSIS_BLOKLI_URL="$blokli" RUST_LOG="$loglevel"
+	procd_set_param env GNOSIS_BLOKLI_URL="$blokli" RUST_LOG="$loglevel" HOME=/etc/gnosisvpn/state
 	procd_set_param respawn 3600 5 0
 	procd_set_param stdout 1
 	procd_set_param stderr 1

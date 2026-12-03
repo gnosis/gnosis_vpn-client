@@ -19,7 +19,9 @@ exec /sbin/ip netns exec "$NS" env \
 	GNOSISVPN_CONFIG_PATH="$CONF" \
 	GNOSISVPN_WORKER_BINARY="$B/gnosis_vpn-worker" \
 	GNOSISVPN_SOCKET_PATH="$SOCK" \
-	GNOSISVPN_FORCE_STATIC_ROUTING=true \
+	# No FORCE_STATIC_ROUTING switch exists in 1.2.0: root installs the 0.0.0.0/1
+	# routes and the killswitch unconditionally, which is exactly why this runs
+	# inside its own namespace.
 	TMPDIR="$TMPD" \
 	TMP="$TMPD" \
 	TEMP="$TMPD" \

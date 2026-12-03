@@ -86,10 +86,12 @@ while :; do
 			"$NS" lan off
 			log "LAN restored on the direct path while recovering"
 			if recover; then
-				"$NS" lan on
-				hard=0
-				log "LAN back on the mixnet"
-				continue
+				if "$NS" lan on; then
+					hard=0
+					log "LAN back on the mixnet"
+					continue
+				fi
+				log "re-steering failed, LAN left on the direct path"
 			fi
 			log "recovery failed, LAN left on the direct path"
 			"$CTL" disconnect >/dev/null 2>&1
