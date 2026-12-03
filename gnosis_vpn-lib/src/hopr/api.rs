@@ -58,14 +58,36 @@ const PEER_HOST_RESOLVE_TIMEOUT: Duration = Duration::from_secs(3);
 /// Peers whose announced hostnames are looked up at the same time.
 const PEER_RESOLVE_CONCURRENCY: usize = 16;
 
-/// The addresses announced hostnames resolved to.
-type HostAddrs = HashMap<String, Vec<Ipv4Addr>>;
+/// What a hostname resolved to, and when the resolver said so.
+#[derive(Clone, Debug)]
+struct Resolved {
+    at: tokio::time::Instant,
+    addrs: BTreeSet<Ipv4Addr>,
+}
+
+impl Resolved {
+    fn now(addrs: Vec<Ipv4Addr>) -> Self {
+        Self {
+            at: tokio::time::Instant::now(),
+            addrs: addrs.into_iter().collect(),
+        }
+    }
+
+    /// Every peer announcing a host asks for it, and a round-robin name tells each only part of its addresses.
+    fn merge(&mut self, other: &Resolved) {
+        self.at = self.at.max(other.at);
+        self.addrs.extend(&other.addrs);
+    }
+}
+
+/// What announced hostnames resolved to.
+type HostAddrs = HashMap<String, Resolved>;
 
 /// What one account announced, with each of its hostnames looked up (none when the lookup failed).
 struct Announced {
     chain_addr: Address,
     literal: Vec<Ipv4Addr>,
-    lookups: Vec<(String, Option<Vec<Ipv4Addr>>)>,
+    lookups: Vec<(String, Option<Resolved>)>,
 }
 
 /// The packet payload size hopr-strategy converts a data capacity with.
@@ -83,7 +105,7 @@ pub struct Hopr {
     pix_chunks: PixChunks,
     pix_chunk_bytes: u64,
     relayer: RelayerSidecar,
-    /// What the announced hostnames stood for in the last pass, for a pass whose lookups fail.
+    /// What the announced hostnames last resolved to, for a pass whose lookups fail or were answered earlier.
     /// Only touched to settle a finished pass, so no lookup ever waits on it.
     peer_hosts: std::sync::Mutex<HostAddrs>,
 }
@@ -597,7 +619,8 @@ impl Hopr {
         let announced = look_up_announced(accounts, &lookup_peer_host).await;
         let peers = {
             // Settled against the latest pass, not one read before the lookups: the refresh loop and a
-            // connect run this concurrently, and the one whose lookups failed must not undo the other.
+            // connect run this concurrently, and the one whose lookups failed or were answered earlier
+            // must not undo the other.
             let mut known = self
                 .peer_hosts
                 .lock()
@@ -893,7 +916,7 @@ where
         .map(|(chain_addr, multiaddrs)| async move {
             let mut lookups = Vec::new();
             for host in extract_dns_hosts(&multiaddrs) {
-                let fresh = lookup(host.clone()).await;
+                let fresh = lookup(host.clone()).await.map(Resolved::now);
                 lookups.push((host, fresh));
             }
             Announced {
@@ -909,24 +932,35 @@ where
 
 /// Every announced peer with a bypass address, and what each announced hostname stands for after this pass.
 ///
-/// A fresh answer replaces what was `known` of a host. A failed lookup keeps it, as DNS may be out of
-/// reach while the killswitch is armed and dropping the addresses would cut a peer still in use.
-/// A host nobody announces any more is forgotten.
+/// The answers this pass got for a host add up and replace what was `known` of it, unless `known` is the
+/// more recent: passes overlap, and one that asked earlier may settle later. A failed lookup keeps what
+/// was known, as DNS may be out of reach while the killswitch is armed and dropping the addresses would
+/// cut a peer still in use. A host nobody announces any more is forgotten.
 fn settle_announced(announced: Vec<Announced>, known: &HostAddrs) -> (HashMap<Address, Peer>, HostAddrs) {
     let lookups = || announced.iter().flat_map(|peer| peer.lookups.iter());
-    let mut hosts: HostAddrs = lookups()
-        .filter_map(|(host, fresh)| Some((host.clone(), fresh.clone()?)))
-        .collect();
+    let mut hosts = HostAddrs::new();
+    for (host, fresh) in lookups() {
+        let Some(fresh) = fresh else { continue };
+        hosts
+            .entry(host.clone())
+            .and_modify(|answer| answer.merge(fresh))
+            .or_insert_with(|| fresh.clone());
+    }
     for (host, _) in lookups() {
-        if let Some(last) = known.get(host) {
-            hosts.entry(host.clone()).or_insert_with(|| last.clone());
+        let Some(last) = known.get(host) else { continue };
+        if hosts.get(host).is_none_or(|answer| answer.at < last.at) {
+            hosts.insert(host.clone(), last.clone());
         }
     }
 
     let peers = announced
         .into_iter()
         .filter_map(|peer| {
-            let resolved = peer.lookups.iter().filter_map(|(host, _)| hosts.get(host)).flatten();
+            let resolved = peer
+                .lookups
+                .iter()
+                .filter_map(|(host, _)| hosts.get(host))
+                .flat_map(|answer| &answer.addrs);
             let ipv4_addrs: Vec<Ipv4Addr> = peer
                 .literal
                 .iter()
@@ -1040,16 +1074,34 @@ mod tests {
         s.parse().expect("valid ipv4")
     }
 
-    fn hosts(entries: &[(&str, &[&str])]) -> HostAddrs {
+    /// What each host resolves to, without when the resolver said so.
+    type Answers = HashMap<String, Vec<Ipv4Addr>>;
+
+    fn answers(entries: &[(&str, &[&str])]) -> Answers {
         entries
             .iter()
             .map(|(host, ips)| (host.to_string(), ips.iter().map(|ip| ipv4(ip)).collect()))
             .collect()
     }
 
+    /// `entries` as resolved just now.
+    fn hosts(entries: &[(&str, &[&str])]) -> HostAddrs {
+        answers(entries)
+            .into_iter()
+            .map(|(host, addrs)| (host, Resolved::now(addrs)))
+            .collect()
+    }
+
+    fn addrs_of(hosts: &HostAddrs) -> Answers {
+        hosts
+            .iter()
+            .map(|(host, answer)| (host.clone(), answer.addrs.iter().copied().collect()))
+            .collect()
+    }
+
     /// A resolver answering from `entries` and failing for any other host.
     fn resolver(entries: &[(&str, &[&str])]) -> impl Fn(String) -> std::future::Ready<Option<Vec<Ipv4Addr>>> {
-        let answers = hosts(entries);
+        let answers = answers(entries);
         move |host| std::future::ready(answers.get(&host).cloned())
     }
 
@@ -1125,7 +1177,10 @@ mod tests {
 
         let (peers, known) = settle_announced(failed, &known);
         assert_eq!(peer_addrs(&peers, 1), Some(vec![ipv4("79.184.15.90")]));
-        assert_eq!(known, hosts(&[("test.ddns.hopr.online", &["79.184.15.90"])]));
+        assert_eq!(
+            addrs_of(&known),
+            answers(&[("test.ddns.hopr.online", &["79.184.15.90"])])
+        );
     }
 
     #[tokio::test]
@@ -1141,7 +1196,50 @@ mod tests {
 
         assert_eq!(peer_addrs(&peers, 1), Some(vec![ipv4("79.184.15.90")]));
         assert_eq!(peer_addrs(&peers, 2), Some(vec![ipv4("79.184.15.90")]));
-        assert_eq!(known, hosts(&[("test.ddns.hopr.online", &["79.184.15.90"])]));
+        assert_eq!(
+            addrs_of(&known),
+            answers(&[("test.ddns.hopr.online", &["79.184.15.90"])])
+        );
+    }
+
+    // A round-robin name answers each lookup with part of its addresses, and each peer asks for itself.
+    #[tokio::test]
+    async fn peers_announcing_the_same_host_get_every_address_either_of_them_was_told() {
+        let calls = std::cell::Cell::new(0);
+        let rotates = |_host: String| {
+            calls.set(calls.get() + 1);
+            let answer = if calls.get() == 1 { "79.184.15.90" } else { "1.2.3.4" };
+            std::future::ready(Some(vec![ipv4(answer)]))
+        };
+        let known = hosts(&[("test.ddns.hopr.online", &["5.6.7.8"])]);
+
+        let (peers, known) = pass(&[(1, RELAY), (2, RELAY)], &known, &rotates).await;
+
+        let both = vec![ipv4("1.2.3.4"), ipv4("79.184.15.90")];
+        assert_eq!(peer_addrs(&peers, 1), Some(both.clone()));
+        assert_eq!(peer_addrs(&peers, 2), Some(both));
+        // Both answers are of this pass, so together they still replace what was known before it.
+        assert_eq!(
+            addrs_of(&known),
+            answers(&[("test.ddns.hopr.online", &["1.2.3.4", "79.184.15.90"])])
+        );
+    }
+
+    // The refresh loop and a connect overlap: one asks first, the other asks later and settles first.
+    #[tokio::test(start_paused = true)]
+    async fn a_pass_that_asked_earlier_and_settles_later_keeps_the_more_recent_answer() {
+        let before_the_move = resolver(&[("test.ddns.hopr.online", &["79.184.15.90"])]);
+        let earlier = look_up_announced(accounts(&[(1, RELAY)]), &before_the_move).await;
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let after_the_move = resolver(&[("test.ddns.hopr.online", &["1.2.3.4"])]);
+        let later = look_up_announced(accounts(&[(1, RELAY)]), &after_the_move).await;
+
+        let (peers, known) = settle_announced(later, &HostAddrs::new());
+        assert_eq!(peer_addrs(&peers, 1), Some(vec![ipv4("1.2.3.4")]));
+
+        let (peers, known) = settle_announced(earlier, &known);
+        assert_eq!(peer_addrs(&peers, 1), Some(vec![ipv4("1.2.3.4")]));
+        assert_eq!(addrs_of(&known), answers(&[("test.ddns.hopr.online", &["1.2.3.4"])]));
     }
 
     #[tokio::test]
@@ -1152,7 +1250,7 @@ mod tests {
         let (peers, known) = pass(&[(1, RELAY)], &known, &moved).await;
 
         assert_eq!(peer_addrs(&peers, 1), Some(vec![ipv4("1.2.3.4")]));
-        assert_eq!(known, hosts(&[("test.ddns.hopr.online", &["1.2.3.4"])]));
+        assert_eq!(addrs_of(&known), answers(&[("test.ddns.hopr.online", &["1.2.3.4"])]));
     }
 
     #[tokio::test]
