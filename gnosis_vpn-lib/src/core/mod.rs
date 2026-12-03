@@ -153,9 +153,8 @@ pub struct Core {
     pix_funding: Option<tokio::task::JoinHandle<()>>,
     channel_maintenance: channel_maintenance::Supervisor,
     route_healths: HashMap<ExitKey, RouteHealth>,
-    /// The last announced-peers snapshot, so an exit discovered between fetches gets its country at once.
-    /// None until the first fetch: arming the killswitch without it would cut every peer.
-    announced_ipv4: Option<HashMap<Address, Vec<net::Ipv4Addr>>>,
+    /// Last non-empty announced peers, kept for geo between fetches; None holds connects, as arming without it cuts every peer.
+    announced_peers: Option<HashMap<Address, Peer>>,
     /// What each announced hostname last resolved to.
     peer_hosts: HashMap<String, Vec<net::Ipv4Addr>>,
     /// The one long-lived probe session; connections register over it.
@@ -330,7 +329,7 @@ impl Core {
             ongoing_disconnections: Vec::new(),
             pending_unregisters: Vec::new(),
             route_healths,
-            announced_ipv4: None,
+            announced_peers: None,
             peer_hosts: HashMap::new(),
             probe: None,
             probe_generation: 0,
@@ -348,21 +347,44 @@ impl Core {
 
     /// Every destination's country from the announced addresses of its exit.
     fn refresh_geo(&mut self) {
-        if let Some(announced_ipv4) = &self.announced_ipv4 {
-            self.config.destinations.refresh_geo(announced_ipv4, &self.geoip);
-        }
+        let Some(peers) = &self.announced_peers else { return };
+        let announced_ipv4 = peer_ipv4_addrs(peers, &self.peer_hosts);
+        self.config.destinations.refresh_geo(&announced_ipv4, &self.geoip);
     }
 
     /// Every announced peer address, the allowlist of the killswitch and the bypass routes.
     fn peer_ips(&self) -> Vec<net::Ipv4Addr> {
-        let peer_ips: BTreeSet<net::Ipv4Addr> = self
-            .announced_ipv4
-            .iter()
-            .flat_map(|announced| announced.values())
+        let Some(peers) = &self.announced_peers else {
+            return Vec::new();
+        };
+        let peer_ips: BTreeSet<net::Ipv4Addr> = peer_ipv4_addrs(peers, &self.peer_hosts)
+            .into_values()
             .flatten()
-            .copied()
             .collect();
         peer_ips.into_iter().collect()
+    }
+
+    async fn send_peer_ips(&self) {
+        let peer_ips = self.peer_ips();
+        let _ = self
+            .outgoing_sender
+            .send(CoreToWorker::RequestToRoot(RequestToRoot::UpdatePeerIps { peer_ips }))
+            .await;
+    }
+
+    /// Only while unarmed: the system resolver then goes over the WAN, never through the exit's tunnel DNS.
+    fn spawn_peer_hosts_resolve(&self, peers: &HashMap<Address, Peer>, results_sender: &mpsc::Sender<Results>) {
+        let hosts: BTreeSet<String> = peers.values().flat_map(|peer| peer.hosts.iter().cloned()).collect();
+        if self.killswitch_armed || hosts.is_empty() {
+            return;
+        }
+        let cancel = self.cancel_on_shutdown.clone();
+        let results_sender = results_sender.clone();
+        tokio::spawn(async move {
+            cancel
+                .run_until_cancelled(runner::resolve_peer_hosts(hosts, results_sender))
+                .await
+        });
     }
 
     fn next_request_id(&mut self) -> u64 {
@@ -869,23 +891,37 @@ impl Core {
             }
 
             Results::AnnouncedPeers { res } => match res {
-                Ok(runner::AnnouncedPeers { peers, resolved }) => {
-                    tracing::info!(num_announced = %peers.len(), num_resolved = %resolved.len(), "fetched announced peers");
-                    remember_peer_hosts(&mut self.peer_hosts, &peers, resolved);
-                    let is_first_fetch = self.announced_ipv4.is_none();
-                    self.announced_ipv4 = Some(peer_ipv4_addrs(&peers, &self.peer_hosts));
+                // Never a real network: keeping the last snapshot beats arming with no peers.
+                Ok(peers) if peers.is_empty() => {
+                    tracing::warn!("fetched no announced peers - keeping the last snapshot")
+                }
+                Ok(peers) => {
+                    tracing::info!(num_announced = %peers.len(), "fetched announced peers");
+                    let no_answers_yet = HashMap::new();
+                    remember_peer_hosts(&mut self.peer_hosts, &peers, no_answers_yet);
+                    self.spawn_peer_hosts_resolve(&peers, results_sender);
+                    let is_first_snapshot = self.announced_peers.is_none();
+                    self.announced_peers = Some(peers);
                     self.refresh_geo();
-                    let peer_ips = self.peer_ips();
-                    let _ = self
-                        .outgoing_sender
-                        .send(CoreToWorker::RequestToRoot(RequestToRoot::UpdatePeerIps { peer_ips }))
-                        .await;
-                    if is_first_fetch {
+                    self.send_peer_ips().await;
+                    if is_first_snapshot {
                         self.act_on_target(results_sender);
                     }
                 }
-                Err(err) => tracing::error!(?err, "failed to fetch announced peers"),
+                Err(err) => tracing::warn!(%err, "failed to fetch announced peers"),
             },
+
+            Results::PeerHostsResolved { resolved } => {
+                // Armed since the lookup started, so the answer may have come through the exit's tunnel DNS.
+                if self.killswitch_armed {
+                    tracing::debug!(num_resolved = %resolved.len(), "dropping peer host answers resolved while armed");
+                } else if let Some(peers) = &self.announced_peers {
+                    tracing::info!(num_resolved = %resolved.len(), "resolved announced peer hosts");
+                    remember_peer_hosts(&mut self.peer_hosts, peers, resolved);
+                    self.refresh_geo();
+                    self.send_peer_ips().await;
+                }
+            }
 
             Results::Routability { map } => {
                 let was_any_routable = self.route_healths.values().any(|rh| rh.is_routable());
@@ -2790,7 +2826,7 @@ impl Core {
                     ConnectStep::WaitProbe => {
                         tracing::debug!(destination = %dest, "waiting for the probe's initial checks before connecting");
                     }
-                    ConnectStep::Connect(_) if self.announced_ipv4.is_none() => {
+                    ConnectStep::Connect(_) if self.announced_peers.is_none() => {
                         tracing::info!(destination = %dest, "waiting for the announced peers before connecting");
                     }
                     ConnectStep::Connect(bridge_session) => {
@@ -4419,6 +4455,13 @@ mod tests {
         assert!(addrs_of(3).is_empty());
     }
 
+    fn update_peer_ips(request: Result<CoreToWorker, mpsc::error::TryRecvError>) -> Option<Vec<net::Ipv4Addr>> {
+        match request {
+            Ok(CoreToWorker::RequestToRoot(RequestToRoot::UpdatePeerIps { peer_ips })) => Some(peer_ips),
+            _ => None,
+        }
+    }
+
     // gnosis_vpn-client#1118: a relay announcing only a hostname had no killswitch exception.
     #[tokio::test]
     async fn the_lockdown_carries_the_resolved_address_of_a_hostname_only_peer() {
@@ -4428,15 +4471,15 @@ mod tests {
             results,
             ..
         } = fresh_core().await;
+        core.announced_peers = Some(HashMap::from([
+            peer(1, &[], &[RELAY]),
+            peer(2, &["78.60.147.136"], &[]),
+        ]));
+        let resolved = answers(&[(RELAY, &["79.184.15.90"])]);
+        core.on_results(Results::PeerHostsResolved { resolved }, &results).await;
+        let update = update_peer_ips(from_core.try_recv());
         // Skips the blokli move check, which would hit the system resolver.
         core.killswitch_armed = true;
-        let announced = runner::AnnouncedPeers {
-            peers: HashMap::from([peer(1, &[], &[RELAY]), peer(2, &["78.60.147.136"], &[])]),
-            resolved: answers(&[(RELAY, &["79.184.15.90"])]),
-        };
-        core.on_results(Results::AnnouncedPeers { res: Ok(announced) }, &results)
-            .await;
-        let update = from_core.try_recv();
         let (resp, _) = oneshot::channel();
         let lockdown = RunnerToRoot::KillswitchLockdown {
             tunnel: crate::killswitch::TunnelAccess::Closed,
@@ -4447,14 +4490,91 @@ mod tests {
             .await;
 
         let expected = vec![ipv4("78.60.147.136"), ipv4("79.184.15.90")];
-        assert!(
-            matches!(&update, Ok(CoreToWorker::RequestToRoot(RequestToRoot::UpdatePeerIps { peer_ips })) if *peer_ips == expected),
-            "{update:?}"
-        );
+        assert_eq!(update, Some(expected.clone()));
         let request = from_core.try_recv();
         assert!(
             matches!(&request, Ok(CoreToWorker::RequestToRoot(RequestToRoot::KillswitchLockdown { peer_ips, .. })) if *peer_ips == expected),
             "{request:?}"
         );
+    }
+
+    // Once armed, DNS may run through the exit's tunnel, which could hand out any address.
+    #[tokio::test]
+    async fn host_answers_arriving_while_armed_are_dropped() {
+        let TestCore {
+            mut core,
+            mut from_core,
+            results,
+            ..
+        } = fresh_core().await;
+        core.announced_peers = Some(HashMap::from([peer(1, &[], &[RELAY])]));
+        core.killswitch_armed = true;
+
+        let resolved = answers(&[(RELAY, &["79.184.15.90"])]);
+        core.on_results(Results::PeerHostsResolved { resolved }, &results).await;
+
+        assert!(core.peer_hosts.is_empty());
+        assert!(from_core.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn hostnames_are_looked_up_only_while_unarmed() {
+        let TestCore { mut core, .. } = fresh_core().await;
+        let peers = HashMap::from([peer(1, &[], &["localhost"])]);
+        let (results, mut lookups) = mpsc::channel(4);
+
+        core.killswitch_armed = true;
+        core.spawn_peer_hosts_resolve(&peers, &results);
+        let while_armed = tokio::time::timeout(Duration::from_millis(200), lookups.recv()).await;
+        core.killswitch_armed = false;
+        core.spawn_peer_hosts_resolve(&peers, &results);
+        let while_unarmed = tokio::time::timeout(Duration::from_secs(5), lookups.recv()).await;
+
+        assert!(while_armed.is_err(), "no lookup while armed");
+        assert!(
+            matches!(while_unarmed, Ok(Some(Results::PeerHostsResolved { .. }))),
+            "a lookup while unarmed"
+        );
+        core.cancel_on_shutdown.cancel();
+    }
+
+    #[tokio::test]
+    async fn an_empty_fetch_keeps_connects_waiting_and_the_last_snapshot() {
+        let TestCore {
+            mut core,
+            mut from_core,
+            results,
+            ..
+        } = fresh_core().await;
+
+        core.on_results(
+            Results::AnnouncedPeers {
+                res: Ok(HashMap::new()),
+            },
+            &results,
+        )
+        .await;
+        assert!(core.announced_peers.is_none(), "no snapshot yet");
+
+        core.on_results(
+            Results::AnnouncedPeers {
+                res: Ok(HashMap::from([peer(1, &["78.60.147.136"], &[])])),
+            },
+            &results,
+        )
+        .await;
+        let first = update_peer_ips(from_core.try_recv());
+        core.on_results(
+            Results::AnnouncedPeers {
+                res: Ok(HashMap::new()),
+            },
+            &results,
+        )
+        .await;
+
+        assert_eq!(first, Some(vec![ipv4("78.60.147.136")]));
+        assert!(core.announced_peers.is_some(), "the last snapshot is kept");
+        assert!(from_core.try_recv().is_err(), "no empty update sent to root");
+        core.cancel_on_shutdown.cancel();
     }
 }
