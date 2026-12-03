@@ -99,6 +99,7 @@ pub(crate) enum Results {
     },
     /// Only the hostnames whose lookup succeeded.
     PeerHostsResolved {
+        lookup: u64,
         resolved: HashMap<String, Vec<std::net::Ipv4Addr>>,
     },
     /// One graph walk over every configured destination.
@@ -383,7 +384,7 @@ where
 }
 
 /// Looks up every announced hostname once.
-pub(crate) async fn resolve_peer_hosts(hosts: BTreeSet<String>, results_sender: mpsc::Sender<Results>) {
+pub(crate) async fn resolve_peer_hosts(lookup: u64, hosts: BTreeSet<String>, results_sender: mpsc::Sender<Results>) {
     let resolved = futures_util::stream::iter(hosts)
         .map(|host| async move {
             let ipv4_addrs = resolve_peer_host(&host).await;
@@ -393,7 +394,9 @@ pub(crate) async fn resolve_peer_hosts(hosts: BTreeSet<String>, results_sender: 
         .filter_map(std::future::ready)
         .collect()
         .await;
-    let _ = results_sender.send(Results::PeerHostsResolved { resolved }).await;
+    let _ = results_sender
+        .send(Results::PeerHostsResolved { lookup, resolved })
+        .await;
 }
 
 /// Walks the graph once for every target; a failed walk is reported as such, not as not routable.
@@ -784,7 +787,9 @@ impl Display for Results {
                 Ok(peers) => write!(f, "AnnouncedPeers: {}", peers.len()),
                 Err(err) => write!(f, "AnnouncedPeers: Error({})", err),
             },
-            Results::PeerHostsResolved { resolved } => write!(f, "PeerHostsResolved: {}", resolved.len()),
+            Results::PeerHostsResolved { lookup, resolved } => {
+                write!(f, "PeerHostsResolved {lookup}: {}", resolved.len())
+            }
             Results::Routability { map } => {
                 let routable = map
                     .values()

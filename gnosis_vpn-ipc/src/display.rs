@@ -348,6 +348,7 @@ impl Display for ConnectIssue {
 impl Display for ConnectIssueKind {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
+            ConnectIssueKind::PeersUnavailable => write!(f, "peer list unavailable"),
             ConnectIssueKind::ExitUnreachable => write!(f, "exit unreachable"),
             ConnectIssueKind::PaymentRouteUnavailable => write!(f, "payment route unavailable"),
             ConnectIssueKind::RegistrationFailed { .. } => write!(f, "registration failed"),

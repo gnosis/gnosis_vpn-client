@@ -264,6 +264,8 @@ pub struct ConnectIssue {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ConnectIssueKind {
+    /// The announced peers could not be fetched, so the killswitch has no peer list to arm with yet.
+    PeersUnavailable,
     ExitUnreachable,
     /// The exit does not open the route to the payment relayer.
     PaymentRouteUnavailable,

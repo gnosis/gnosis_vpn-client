@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 
+use std::collections::BTreeMap;
 use std::net::Ipv4Addr;
 use std::time::Duration;
 
@@ -101,6 +102,8 @@ pub enum RequestToRoot {
     KillswitchLockdown {
         request_id: u64,
         peer_ips: Vec<Ipv4Addr>,
+        /// Root keeps them for a worker respawned while armed, which cannot resolve hostnames itself.
+        peer_hosts: BTreeMap<String, Vec<Ipv4Addr>>,
         /// Exempt like the peers, or the worker loses chain access once armed.
         blokli_ip: Ipv4Addr,
         tunnel: TunnelAccess,
