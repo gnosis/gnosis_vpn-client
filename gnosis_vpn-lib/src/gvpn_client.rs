@@ -8,6 +8,8 @@ use std::fmt::{self, Display};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
+use gnosis_vpn_ipc::{ApiVersion, ExitVersions, Health, RegistrationFailure};
+
 use crate::remote_data;
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -42,16 +44,55 @@ pub struct Input {
 pub enum Error {
     #[error("Error parsing url: {0}")]
     Url(#[from] url::ParseError),
-    #[error("Error making http request: {0:?}")]
+    #[error("Error making http request")]
     Request(#[from] reqwest::Error),
-    #[error("Error connecting on specified port: {0:?}")]
-    SocketConnect(reqwest::Error),
-    #[error("Connection reset by peer: {0:?}")]
-    ConnectionReset(reqwest::Error),
-    #[error("Request timed out: {0:?}")]
-    Timeout(reqwest::Error),
+    #[error("Error connecting on specified port")]
+    SocketConnect(#[source] reqwest::Error),
+    #[error("Connection reset by peer")]
+    ConnectionReset(#[source] reqwest::Error),
+    #[error("Request timed out")]
+    Timeout(#[source] reqwest::Error),
     #[error("Registration not found")]
     RegistrationNotFound,
+}
+
+impl Error {
+    pub fn failure(&self) -> RegistrationFailure {
+        match self {
+            Error::Url(_) => RegistrationFailure::InvalidUrl,
+            Error::Request(_) => RegistrationFailure::Request,
+            Error::SocketConnect(_) => RegistrationFailure::LocalListenerUnreachable,
+            Error::ConnectionReset(_) => RegistrationFailure::ConnectionReset,
+            Error::Timeout(_) => RegistrationFailure::Timeout,
+            Error::RegistrationNotFound => RegistrationFailure::NotFound,
+        }
+    }
+
+    /// The request never reached the exit: the host could not connect to its own session listener.
+    pub fn is_local_connect(&self) -> bool {
+        matches!(self, Error::SocketConnect(_))
+    }
+
+    /// `AddrNotAvailable` is a host fault a new session cannot fix.
+    pub fn is_listener_gone(&self) -> bool {
+        let Error::SocketConnect(err) = self else {
+            return false;
+        };
+        let addr_unavailable = io_error_of(err).is_some_and(|e| e.kind() == std::io::ErrorKind::AddrNotAvailable);
+        !addr_unavailable
+    }
+}
+
+/// reqwest's `Display` hides the source chain, so the io error has to be dug out.
+fn io_error_of(err: &reqwest::Error) -> Option<&std::io::Error> {
+    let mut source: Option<&(dyn std::error::Error + 'static)> = std::error::Error::source(err);
+    while let Some(current) = source {
+        if let Some(io_error) = current.downcast_ref::<std::io::Error>() {
+            return Some(io_error);
+        }
+        source = current.source();
+    }
+    None
 }
 
 impl Input {
@@ -65,6 +106,10 @@ impl Input {
 }
 
 impl Registration {
+    pub fn ip(&self) -> Ipv4Addr {
+        self.ip
+    }
+
     pub fn address(&self) -> String {
         format!("{}/32", self.ip)
     }
@@ -78,34 +123,17 @@ impl Registration {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct Versions {
-    pub versions: Vec<String>,
-    pub latest: String,
+/// The only exit API this client speaks; every route below lives under it.
+pub const API: ApiVersion = ApiVersion::new(1);
+
+/// What `/versions` publishes; `latest` is ignored, as no decision depends on it.
+#[derive(Deserialize)]
+struct PublishedVersions {
+    versions: Vec<String>,
+    server: Option<semver::Version>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct Health {
-    pub slots: Slots,
-    pub load_avg: LoadAvg,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct Slots {
-    pub total: u32,
-    pub available: u32,
-    pub connected: u32,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct LoadAvg {
-    pub one: f32,
-    pub five: f32,
-    pub fifteen: f32,
-    pub nproc: u16,
-}
-
-pub async fn versions(client: &Client, socket_addr: SocketAddr, timeout: Duration) -> Result<Versions, Error> {
+pub async fn versions(client: &Client, socket_addr: SocketAddr, timeout: Duration) -> Result<ExitVersions, Error> {
     let headers = remote_data::json_headers();
     let url = Url::parse(
         format!(
@@ -124,18 +152,25 @@ pub async fn versions(client: &Client, socket_addr: SocketAddr, timeout: Duratio
         .await
         .map_err(connect_errors)?
         .error_for_status()?
-        .json::<Versions>()
-        .await?;
+        .json::<PublishedVersions>()
+        .await
+        .map_err(body_errors)?;
 
-    Ok(resp)
+    // Labels this client cannot parse are versions it does not speak, so they must not fail the check.
+    let api = resp.versions.iter().filter_map(|label| label.parse().ok()).collect();
+    Ok(ExitVersions {
+        api,
+        server: resp.server,
+    })
 }
 
 pub async fn ping(client: &Client, socket_addr: SocketAddr, timeout: Duration) -> Result<(), Error> {
     let url = Url::parse(
         format!(
-            "http://{host}:{port}/api/v1/ping",
+            "http://{host}:{port}{api}/ping",
             host = socket_addr.ip(),
-            port = socket_addr.port()
+            port = socket_addr.port(),
+            api = API.path()
         )
         .as_str(),
     )?;
@@ -155,9 +190,10 @@ pub async fn health(client: &Client, socket_addr: SocketAddr, timeout: Duration)
     let headers = remote_data::json_headers();
     let url = Url::parse(
         format!(
-            "http://{host}:{port}/api/v1/status",
+            "http://{host}:{port}{api}/status",
             host = socket_addr.ip(),
-            port = socket_addr.port()
+            port = socket_addr.port(),
+            api = API.path()
         )
         .as_str(),
     )?;
@@ -172,7 +208,8 @@ pub async fn health(client: &Client, socket_addr: SocketAddr, timeout: Duration)
         .map_err(connect_errors)?
         .error_for_status()?
         .json::<Health>()
-        .await?;
+        .await
+        .map_err(body_errors)?;
 
     Ok(resp)
 }
@@ -181,9 +218,10 @@ pub async fn register(client: &Client, input: &Input) -> Result<Registration, Er
     let headers = remote_data::json_headers();
     let url = Url::parse(
         format!(
-            "http://{host}:{port}/api/v1/clients/register",
+            "http://{host}:{port}{api}/clients/register",
             host = input.socket_addr.ip(),
-            port = input.socket_addr.port()
+            port = input.socket_addr.port(),
+            api = API.path()
         )
         .as_str(),
     )?;
@@ -202,7 +240,8 @@ pub async fn register(client: &Client, input: &Input) -> Result<Registration, Er
         .map_err(connect_errors)?
         .error_for_status()?
         .json::<Registration>()
-        .await?;
+        .await
+        .map_err(body_errors)?;
 
     Ok(resp)
 }
@@ -211,9 +250,10 @@ pub async fn unregister(client: &Client, input: &Input) -> Result<(), Error> {
     let headers = remote_data::json_headers();
     let url = Url::parse(
         format!(
-            "http://{host}:{port}/api/v1/clients/unregister",
+            "http://{host}:{port}{api}/clients/unregister",
             host = input.socket_addr.ip(),
-            port = input.socket_addr.port()
+            port = input.socket_addr.port(),
+            api = API.path()
         )
         .as_str(),
     )?;
@@ -249,6 +289,18 @@ fn connect_errors(err: reqwest::Error) -> Error {
     }
 }
 
+/// Body-read failures keep their timeout/reset meaning even after the headers arrived.
+fn body_errors(err: reqwest::Error) -> Error {
+    let reset = io_error_of(&err).is_some_and(|e| e.kind() == std::io::ErrorKind::ConnectionReset);
+    if err.is_timeout() {
+        Error::Timeout(err)
+    } else if reset {
+        Error::ConnectionReset(err)
+    } else {
+        err.into()
+    }
+}
+
 fn response_errors(err: reqwest::Error) -> Error {
     if err.status() == Some(reqwest::StatusCode::NOT_FOUND) {
         Error::RegistrationNotFound
@@ -263,46 +315,12 @@ impl Display for Registration {
     }
 }
 
-impl Display for Slots {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        // whatever is neither in use nor free is held by a registration still settling
-        let pending = self.total.saturating_sub(self.connected.saturating_add(self.available));
-        write!(f, "slots: {}", self.connected)?;
-        if pending > 0 {
-            write!(f, "({pending} pending)")?;
-        }
-        write!(f, " / {}", self.total)
-    }
-}
-
-impl Display for LoadAvg {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        write!(
-            f,
-            "{:.2}/{n} (1 min), {:.2}/{n} (5 min), {:.2}/{n} (15 min)",
-            self.one,
-            self.five,
-            self.fifteen,
-            n = self.nproc
-        )
-    }
-}
-
-impl Display for Versions {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        write!(f, "latest: {}, supported: {}", self.latest, self.versions.join(", "))
-    }
-}
-
-impl Display for Health {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        write!(f, "{}, {}", self.load_avg, self.slots)
-    }
-}
-
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    use std::net::TcpListener;
+    use std::time::Duration;
 
     #[test]
     fn registration_debug_hides_the_preshared_key() {
@@ -319,24 +337,104 @@ mod tests {
         assert!(!printed.contains("secret-psk"), "{printed}");
     }
 
-    fn slots(connected: u32, available: u32, total: u32) -> String {
-        Slots {
-            total,
-            available,
-            connected,
+    #[tokio::test]
+    async fn a_closed_listener_is_gone() {
+        let err = closed_listener_error().await;
+
+        assert!(err.is_local_connect(), "{err:?}");
+        assert!(err.is_listener_gone(), "{err:?}");
+        assert_eq!(err.failure(), RegistrationFailure::LocalListenerUnreachable);
+    }
+
+    /// A listener that accepts but never answers is a request failure, not a local connect one.
+    #[tokio::test]
+    async fn a_silent_listener_is_not_a_local_connect_failure() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("local addr");
+        // Hold the accepted connection open; the response never comes. The request times out after
+        // 300 ms; a full second leaves headroom on a loaded machine without slowing the suite much.
+        let held = std::thread::spawn(move || {
+            let _accepted = listener.accept().map(|(stream, _)| stream);
+            std::thread::sleep(Duration::from_secs(1));
+        });
+        let input = Input::new("pub".to_string(), addr, Duration::from_millis(300));
+
+        let err = register(&Client::new(), &input)
+            .await
+            .expect_err("silent listener times out");
+
+        assert!(!err.is_local_connect(), "{err:?}");
+        assert!(!err.is_listener_gone(), "{err:?}");
+        assert!(matches!(err, Error::Timeout(_)), "{err:?}");
+        assert_eq!(err.failure(), RegistrationFailure::Timeout);
+        assert_eq!(crate::connection::up::root_cause(&err), "operation timed out");
+        let _ = held.join();
+    }
+
+    /// An exit that sends headers and then stalls the body still times out.
+    #[tokio::test]
+    async fn a_stalled_body_is_a_timeout() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("local addr");
+        let held = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut request = [0u8; 4096];
+            let _ = std::io::Read::read(&mut stream, &mut request);
+            let headers = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{";
+            let _ = std::io::Write::write_all(&mut stream, headers.as_bytes());
+            std::thread::sleep(Duration::from_secs(1));
+        });
+        let input = Input::new("pub".to_string(), addr, Duration::from_millis(300));
+
+        let err = register(&Client::new(), &input)
+            .await
+            .expect_err("stalled body times out");
+
+        assert_eq!(err.failure(), RegistrationFailure::Timeout, "{err:?}");
+        let _ = held.join();
+    }
+
+    /// An exit that resets the connection mid-body is a reset, not a generic request error.
+    #[tokio::test]
+    async fn a_reset_body_is_a_connection_reset() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local addr");
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept");
+            let mut request = [0u8; 4096];
+            let _ = tokio::io::AsyncReadExt::read(&mut stream, &mut request).await;
+            let headers = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{";
+            let _ = tokio::io::AsyncWriteExt::write_all(&mut stream, headers.as_bytes()).await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            stream.set_zero_linger().expect("zero linger");
+        });
+        let input = Input::new("pub".to_string(), addr, Duration::from_secs(5));
+
+        let err = register(&Client::new(), &input).await.expect_err("reset body fails");
+
+        assert_eq!(err.failure(), RegistrationFailure::ConnectionReset, "{err:?}");
+        let _ = server.await;
+    }
+
+    /// The freed port can be taken again by a parallel test, so retry until the connect is refused.
+    pub(crate) async fn closed_listener_error() -> Error {
+        for _ in 0..16 {
+            let port = {
+                let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+                listener.local_addr().expect("local addr").port()
+            };
+            let input = Input::new(
+                "pub".to_string(),
+                format!("127.0.0.1:{port}").parse().unwrap(),
+                Duration::from_secs(5),
+            );
+            let err = register(&Client::new(), &input)
+                .await
+                .expect_err("closed listener fails");
+            if err.is_listener_gone() {
+                return err;
+            }
         }
-        .to_string()
-    }
-
-    #[test]
-    fn slots_name_the_ones_a_registration_still_holds() {
-        assert_eq!("slots: 1 / 16", slots(1, 15, 16));
-        assert_eq!("slots: 1(5 pending) / 16", slots(1, 10, 16));
-    }
-
-    /// A server reporting more in use than it has must not panic the status output.
-    #[test]
-    fn slots_beyond_the_total_report_none_pending() {
-        assert_eq!("slots: 9 / 8", slots(9, 4, 8));
+        panic!("no loopback connect was refused in 16 attempts");
     }
 }

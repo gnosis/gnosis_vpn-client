@@ -1,4 +1,3 @@
-use backon::Retryable;
 use gnosis_vpn_lib::logging::LogReloadHandle;
 use notify::{Event, EventKind, RecursiveMode, Watcher};
 use tokio::fs;
@@ -8,7 +7,7 @@ use tokio::net::{UnixListener as TokioUnixListener, UnixStream as TokioUnixStrea
 use tokio::process::Command as TokioCommand;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::{mpsc, oneshot};
-use tokio::task::{JoinHandle, JoinSet};
+use tokio::task::JoinSet;
 use tokio::time;
 use tokio_util::sync::CancellationToken;
 
@@ -23,18 +22,20 @@ use std::path::{Path, PathBuf};
 use std::process::{self, Stdio};
 use std::time::Duration;
 
-use gnosis_vpn_lib::command::{self, Command as LibCommand, Response, WorkerCommand};
+use gnosis_vpn_ipc::{self as ipc, Reply, Request, Response, ServiceError};
+use gnosis_vpn_lib::command::{CommandRoute, RootCommand, WorkerCommand};
 use gnosis_vpn_lib::config::{self, Config};
-use gnosis_vpn_lib::connection::destination::Destination;
 use gnosis_vpn_lib::event::{RequestToRoot, ResponseFromRoot, RootToWorker, WorkerToRoot};
-use gnosis_vpn_lib::worker_params::WorkerParams;
-use gnosis_vpn_lib::{dirs, logging, ping, remote_data, socket, worker};
+use gnosis_vpn_lib::killswitch::TunnelAccess;
+use gnosis_vpn_lib::worker::{self, WorkerOwner};
+use gnosis_vpn_lib::{dirs, hopr, logging, ping, socket};
 
 mod cli;
 mod device_monitor;
 mod network_info;
 mod routing;
 mod routing_actor;
+mod traffic;
 
 // Avoid musl's default allocator due to degraded performance
 // https://nickb.dev/blog/default-musl-allocator-considered-harmful-to-performance
@@ -43,7 +44,7 @@ mod routing_actor;
 static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
 pub const ENV_VAR_PID_FILE: &str = "GNOSISVPN_PID_FILE";
-const DAEMON_LOCK_PATH: &str = "/var/run/gnosisvpn/daemon.lock";
+const DAEMON_LOCK_FILE: &str = "daemon.lock";
 
 fn try_acquire_daemon_lock_at(path: &Path) -> std::io::Result<File> {
     use std::os::unix::fs::OpenOptionsExt;
@@ -63,11 +64,23 @@ fn try_acquire_daemon_lock_at(path: &Path) -> std::io::Result<File> {
 }
 
 struct DaemonState {
-    worker_user: worker::Worker,
+    cli: cli::Cli,
+    worker_binary: PathBuf,
+    /// Whose worker runs or is still shutting down; outlives `worker_child` until forgotten.
+    worker_owner: Option<WorkerOwner>,
+    /// Whose killswitch is armed; outlives a crashed owner so no other user can lift it.
+    killswitch_holder: Option<u32>,
+    /// The last address a worker reported; pins the next spawn while the killswitch blocks DNS.
+    blokli_ip: Option<Ipv4Addr>,
+    /// Mirrors the routing actor's policy: a worker can only look Blokli up while this is false.
+    killswitch_armed: bool,
+    /// The config file as read; workers run [`DaemonState::effective_config`].
     config: Config,
+    /// The mode the app asked for; not persisted, so a restarted service runs normal mode.
+    mode: ipc::Mode,
+    /// The mode the last worker started in; a target it accepted only exists in that mode.
+    worker_mode: Option<ipc::Mode>,
     config_path: PathBuf,
-    log_file: Option<PathBuf>,
-    worker_params: WorkerParams,
     reload_handle: Option<LogReloadHandle>,
     shutdown_ongoing: Shutdown,
     // keep track of the current target for restore/restart/reload logic
@@ -86,10 +99,11 @@ struct DaemonState {
     // root process will keep track of worker requests and map their responses
     // so that the requesting stream on the socket receives it's answer
     pending_response_counter: u64,
-    pending_responses: HashMap<u64, oneshot::Sender<Response>>,
+    pending_responses: HashMap<u64, oneshot::Sender<Reply>>,
     // keepalive instructions from service to timer loop
     keep_alive_instruction_sender: mpsc::Sender<KeepAliveInstruction>,
     routing_actor_sender: mpsc::Sender<routing_actor::Msg>,
+    traffic: traffic::TrafficService,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -106,8 +120,10 @@ enum SignalMessage {
 }
 
 struct SocketCmd {
-    cmd: LibCommand,
-    resp: oneshot::Sender<Response>,
+    request: Request,
+    resp: oneshot::Sender<Reply>,
+    /// Kernel-reported uid of the socket peer; the ownership gate trusts nothing else.
+    peer_uid: u32,
 }
 
 struct WorkerChild {
@@ -124,6 +140,8 @@ struct WorkerChild {
     /// (see gnosis_vpn-root/tests/tun_fd_pass.rs). There is no consumption ack to
     /// close on, so it is held until the worker exits.
     _child_tun_socket: UnixStream,
+    /// SIGKILLs the worker; its exit is still reported through the exit channel.
+    kill: CancellationToken,
 }
 
 #[derive(Debug)]
@@ -189,54 +207,58 @@ async fn signal_channel() -> Result<(CancellationToken, mpsc::Receiver<SignalMes
     Ok((owned_cancel, receiver))
 }
 
-async fn incoming_on_root_socket(
-    stream: TokioUnixStream,
-    socket_cmd_sender: mpsc::Sender<SocketCmd>,
-) -> Option<JoinHandle<()>> {
-    let (socket_reader_half, socket_writer_half) = stream.into_split();
-    let socket_reader = BufReader::new(socket_reader_half);
-    let res_line = socket_reader.lines().next_line().await;
-    match res_line {
-        Ok(Some(line)) => {
-            let res_decode = serde_json::from_str::<LibCommand>(&line);
-            match res_decode {
-                Ok(cmd) => {
-                    tracing::debug!(command = ?cmd, "received socket command");
-                    let (resp_sender, resp_receiver) = oneshot::channel();
-                    let socket_cmd = SocketCmd { cmd, resp: resp_sender };
-                    if let Err(err) = socket_cmd_sender.send(socket_cmd).await {
-                        tracing::error!(error = ?err, "failed to send socket command to main loop");
-                        return None;
-                    }
-                    // wait for response and send back to socket
-                    let handle = tokio::spawn(async move {
-                        match resp_receiver.await {
-                            Ok(resp) => {
-                                let mut writer = BufWriter::new(socket_writer_half);
-                                if let Err(err) = send_to_socket(&resp, &mut writer).await {
-                                    tracing::error!(error = ?err, "failed to send response to socket");
-                                }
-                            }
-                            Err(err) => {
-                                tracing::error!(error = ?err, "socket command response channel closed");
-                            }
-                        }
-                    });
-                    return Some(handle);
-                }
-                Err(err) => {
-                    tracing::error!(error = %err, "failed parsing incoming socket command");
-                }
-            }
-        }
-        Ok(None) => {
-            tracing::warn!("socket connection closed by peer");
-        }
+/// Serves one connection: each request line is answered in order until the caller hangs up.
+async fn incoming_on_root_socket(stream: TokioUnixStream, socket_cmd_sender: mpsc::Sender<SocketCmd>) {
+    let peer_uid = match stream.peer_cred() {
+        Ok(cred) => cred.uid(),
         Err(err) => {
-            tracing::error!(error = ?err, "error reading from socket");
+            tracing::error!(error = ?err, "failed to read socket peer credentials - dropping connection");
+            return;
         }
     };
-    None
+    let (socket_reader_half, socket_writer_half) = stream.into_split();
+    let mut lines = BufReader::new(socket_reader_half).lines();
+    let mut writer = BufWriter::new(socket_writer_half);
+    loop {
+        let line = match lines.next_line().await {
+            Ok(Some(line)) => line,
+            Ok(None) => return,
+            Err(err) => {
+                tracing::error!(error = ?err, "error reading from socket");
+                return;
+            }
+        };
+        let reply = match ipc::decode_request(&line) {
+            Ok(request) => {
+                tracing::debug!(?request, "received socket request");
+                let (resp_sender, resp_receiver) = oneshot::channel();
+                let socket_cmd = SocketCmd {
+                    request,
+                    resp: resp_sender,
+                    peer_uid,
+                };
+                if let Err(err) = socket_cmd_sender.send(socket_cmd).await {
+                    tracing::error!(error = ?err, "failed to send socket request to main loop");
+                    return;
+                }
+                match resp_receiver.await {
+                    Ok(reply) => reply,
+                    Err(err) => {
+                        tracing::error!(error = ?err, "socket request response channel closed");
+                        return;
+                    }
+                }
+            }
+            Err(error) => {
+                tracing::warn!(%error, "refusing socket request");
+                Reply::Err { error }
+            }
+        };
+        if let Err(err) = send_to_socket(&reply, &mut writer).await {
+            tracing::error!(error = ?err, "failed to send reply to socket");
+            return;
+        }
+    }
 }
 
 async fn socket_listener(
@@ -287,11 +309,7 @@ async fn socket_listener(
             let cloned_sender = sender.clone();
             tokio::select! {
                 Ok((stream, _addr)) = listener.accept() => {
-                    ongoing.spawn(async move {
-                        if let Some(handle) = incoming_on_root_socket(stream, cloned_sender).await {
-                            handle.await.ok();
-                        }
-                    });
+                    ongoing.spawn(incoming_on_root_socket(stream, cloned_sender));
                 },
                 _ = cancel.cancelled() => {
                     tracing::debug!("socket listener received cancellation");
@@ -452,37 +470,31 @@ async fn keep_alive_timer(
 }
 
 async fn daemon(args: cli::Cli) -> Result<(), exitcode::ExitCode> {
-    // ensure worker user exists
-    let input = worker::Input::new(
-        args.worker_user.clone(),
-        args.worker_binary.clone(),
-        env!("CARGO_PKG_VERSION"),
-        args.state_home.clone(),
-    );
-    let worker_user = worker::Worker::from_system(input).await.map_err(|error| {
-        eprintln!("error determining worker user: {:?}", error);
-        exitcode::NOUSER
+    // Checked as root once; whether an owner may execute it is probed at every spawn.
+    let worker_binary = worker::resolve_binary(&args.worker_binary).map_err(|error| {
+        eprintln!("error locating worker binary: {error}");
+        exitcode::NOINPUT
     })?;
 
     // setup logging
-    let reload_handle = setup_logging(&args.log_file, &worker_user)?;
+    let reload_handle = setup_logging(args.log_file.as_deref());
 
     // introduce ourself in the logs
     tracing::info!(
         version = env!("CARGO_PKG_VERSION"),
-        state_home = %args.state_home.display(),
         "starting {}",
         env!("CARGO_PKG_NAME")
     );
 
     // This fixed lock guards global recovery and networking state. It must be held
     // before the startup sweep, including when an alternate socket path is used.
-    let _daemon_lock = try_acquire_daemon_lock_at(Path::new(DAEMON_LOCK_PATH)).map_err(|error| {
+    let lock_path = dirs::runtime_file(DAEMON_LOCK_FILE);
+    let _daemon_lock = try_acquire_daemon_lock_at(&lock_path).map_err(|error| {
         if error.kind() == std::io::ErrorKind::WouldBlock {
             tracing::error!("system service is already running - cannot start another instance");
             exitcode::TEMPFAIL
         } else {
-            tracing::error!(%error, path = DAEMON_LOCK_PATH, "failed to acquire daemon lock");
+            tracing::error!(%error, path = %lock_path.display(), "failed to acquire daemon lock");
             exitcode::IOERR
         }
     })?;
@@ -494,23 +506,7 @@ async fn daemon(args: cli::Cli) -> Result<(), exitcode::ExitCode> {
     // without tearing down its tunnel.
     routing::sweep::startup_sweep().await;
 
-    // Once, while DNS still works (the killswitch blocks it later); without blokli nothing works, so exit and get restarted.
-    let blokli_url = args.hopr_blokli_url.clone();
-    let blokli_ip = (|| remote_data::resolve_blokli_ip(&blokli_url))
-        .retry(remote_data::backoff_expo_long_delay().with_max_times(5))
-        .notify(|error, delay| tracing::warn!(%error, ?delay, %blokli_url, "blokli host not resolvable - retrying"))
-        .await
-        .map_err(|error| {
-            tracing::error!(%error, %blokli_url, "cannot resolve blokli host - exiting");
-            exitcode::NOHOST
-        })?;
-    tracing::info!(%blokli_url, %blokli_ip, "resolved blokli host - pinning it for this session");
-    let worker_params = args.worker_params(blokli_ip);
-
-    // Write root pidfile for the newsyslog service to send signals to
-    write_pidfile(&args.pid_file).await?;
-
-    // prepare worker resources
+    // Before blokli, whose startup query honors the configured request timeout.
     let config_path = match args.config_path.canonicalize() {
         Ok(path) => path,
         Err(e) => {
@@ -524,10 +520,13 @@ async fn daemon(args: cli::Cli) -> Result<(), exitcode::ExitCode> {
         exitcode::NOINPUT
     })?;
 
+    // Write root pidfile for the newsyslog service to send signals to
+    write_pidfile(&args.pid_file).await?;
+
     // set up signal handlers
     let (cancel_signal_handlers, signal_receiver) = signal_channel().await?;
 
-    // set up system socket
+    // Before any Blokli contact, or an unreachable Blokli reads as a stopped service to every client.
     let socket_path = args.socket_path.clone();
     let (cancel_socket_listener, socket_listener) = socket_listener(&args.socket_path).await?;
 
@@ -548,32 +547,30 @@ async fn daemon(args: cli::Cli) -> Result<(), exitcode::ExitCode> {
         })?;
 
     let mut state = DaemonState {
+        cli: args,
+        worker_binary,
+        worker_owner: None,
+        killswitch_holder: None,
+        blokli_ip: None,
+        killswitch_armed: false,
         config,
+        mode: ipc::Mode::Normal,
         config_path,
         incoming_worker_channel: mpsc::channel(32),
-        log_file: args.log_file,
         pending_response_counter: 0,
         pending_responses: HashMap::new(),
         ping_tasks: JoinSet::new(),
         reload_handle,
         shutdown_ongoing: Shutdown::None,
         target_dest_id: None,
+        worker_mode: None,
         probing: false,
         worker_child: None,
         worker_exit_channel: mpsc::channel(1),
-        worker_params,
-        worker_user,
         keep_alive_instruction_sender,
         routing_actor_sender,
+        traffic: traffic::TrafficService::new(),
     };
-    if let Some(keepalive) = args.client_autostart {
-        tracing::debug!(?keepalive, "autostarting worker process");
-        state.setup_worker().await?;
-        let _ = state
-            .keep_alive_instruction_sender
-            .send(KeepAliveInstruction::Ignite(keepalive))
-            .await;
-    }
     let res = state
         .daemon_loop(
             signal_receiver,
@@ -677,19 +674,14 @@ where
     }
 }
 
-async fn send_to_socket(msg: &Response, writer: &mut BufWriter<OwnedWriteHalf>) -> Result<(), exitcode::ExitCode> {
-    let serialized = serde_json::to_string(msg).map_err(|err| {
-        tracing::error!(error = ?err, "failed to serialize response");
-        exitcode::DATAERR
-    })?;
-    writer.write_all(serialized.as_bytes()).await.map_err(|err| {
-        tracing::error!(error = ?err, "error writing to system socket");
-        exitcode::IOERR
-    })?;
-    writer.write_all(b"\n").await.map_err(|err| {
-        tracing::error!(error = ?err, "error appending newline to system socket");
-        exitcode::IOERR
-    })?;
+async fn send_to_socket(reply: &Reply, writer: &mut BufWriter<OwnedWriteHalf>) -> Result<(), exitcode::ExitCode> {
+    writer
+        .write_all(ipc::encode_reply(reply).as_bytes())
+        .await
+        .map_err(|err| {
+            tracing::error!(error = ?err, "error writing to system socket");
+            exitcode::IOERR
+        })?;
     writer.flush().await.map_err(|err| {
         tracing::error!(error = ?err, "error flushing system socket");
         exitcode::IOERR
@@ -697,10 +689,15 @@ async fn send_to_socket(msg: &Response, writer: &mut BufWriter<OwnedWriteHalf>) 
     Ok(())
 }
 
+fn service_version() -> semver::Version {
+    semver::Version::parse(env!("CARGO_PKG_VERSION")).expect("cargo package versions are semver")
+}
+
 /// Dropping a pending sender closes the caller's socket with zero bytes, read as EOF.
-fn answer_pending(pending: &mut HashMap<u64, oneshot::Sender<Response>>, response: Response) {
+fn answer_pending(pending: &mut HashMap<u64, oneshot::Sender<Reply>>, error: ServiceError) {
     for (_, resp) in pending.drain() {
-        let _ = resp.send(response.clone()).map_err(|error| {
+        let reply = Reply::Err { error: error.clone() };
+        let _ = resp.send(reply).map_err(|error| {
             tracing::error!(?error, "socket command response channel closed");
         });
     }
@@ -715,33 +712,49 @@ async fn spawn_ping(options: ping::Options) -> Result<Duration, String> {
     })
 }
 
-fn setup_logging(
-    log_file: &Option<std::path::PathBuf>,
-    worker: &worker::Worker,
-) -> Result<Option<logging::LogReloadHandle>, exitcode::ExitCode> {
-    match log_file {
-        Some(log_path) => {
-            if let Some(parent) = log_path.parent() {
-                dirs::ensure_dir(parent.to_path_buf(), 0o755, worker.uid, worker.gid).map_err(|err| {
-                    eprintln!("Failed to create log directory {}: {}", parent.display(), err);
-                    exitcode::IOERR
-                })?;
-            }
-            let fmt_layer = logging::make_file_fmt_layer(&log_path.to_string_lossy(), worker).map_err(|err| {
-                eprintln!("Failed to create log layer for file {}: {}", log_path.display(), err);
-                exitcode::IOERR
-            })?;
-            let handle = logging::setup_log_file(fmt_layer).map_err(|err| {
-                eprintln!("Failed to open log file {}: {}", log_path.display(), err);
-                exitcode::IOERR
-            })?;
-            Ok(Some(handle))
-        }
-        None => {
-            logging::setup_stdout();
-            Ok(None)
-        }
+/// Root reads and stops but never owns; everyone else must be the owner.
+fn gate(owner_uid: Option<u32>, request: &Request, peer_uid: u32) -> Option<ServiceError> {
+    if matches!(request, Request::Ping | Request::Info) {
+        return None;
     }
+    let caller_is_root = peer_uid == 0;
+    if caller_is_root && matches!(request, Request::StartClient { .. }) {
+        return Some(ServiceError::RootCannotOwnWorker);
+    }
+    if caller_is_root {
+        return None;
+    }
+    let owner_uid = owner_uid?;
+    if owner_uid == peer_uid {
+        return None;
+    }
+    Some(ServiceError::InUseByOtherUser)
+}
+
+/// A target only exists among the exits of the mode its worker runs; a worker that a mode switch
+/// is stopping still answers with exits of the old mode.
+fn target_from_reply(destination_id: String, worker_mode: Option<ipc::Mode>, mode: ipc::Mode) -> Option<String> {
+    (worker_mode == Some(mode)).then_some(destination_id)
+}
+
+/// Bootstrap mode needs the config's node set; leaving it never does.
+fn mode_change(current: ipc::Mode, requested: ipc::Mode, bootstrap_available: bool) -> ipc::SetModeResponse {
+    if requested == ipc::Mode::Bootstrap && !bootstrap_available {
+        return ipc::SetModeResponse::Unavailable;
+    }
+    if requested == current {
+        return ipc::SetModeResponse::Unchanged;
+    }
+    ipc::SetModeResponse::Switching
+}
+
+/// An unopenable log file degrades to stdout; only a configured file yields a reload handle for SIGHUP.
+fn setup_logging(log_file: Option<&std::path::Path>) -> Option<logging::LogReloadHandle> {
+    let Some(log_path) = log_file else {
+        logging::setup_stdout();
+        return None;
+    };
+    logging::setup_file_or_stdout(log_path, logging::make_file_fmt_layer(log_path))
 }
 
 // On macOS newsyslog service needs the pid accessible via pidfile
@@ -815,19 +828,14 @@ impl DaemonState {
 
     /// Sends ForceReconnect to the worker so the HOPR session restarts after a network change.
     /// The worker tears down and re-establishes routing and the HOPR connection.
-    /// Fire-and-forget: we don't wait for or track the acknowledgment.
+    /// Fire-and-forget: the worker sends no acknowledgment.
     async fn force_reconnect_on_network_change(&mut self) {
         tracing::info!("network changed — triggering HOPR session reconnect");
         if matches!(self.shutdown_ongoing, Shutdown::None)
             && let Some(ref mut child) = self.worker_child
+            && let Err(e) = send_to_worker(RootToWorker::ForceReconnect, &mut child.socket_writer).await
         {
-            let msg = RootToWorker::WorkerCommand {
-                cmd: WorkerCommand::ForceReconnect,
-                id: 0,
-            };
-            if let Err(e) = send_to_worker(msg, &mut child.socket_writer).await {
-                tracing::warn!(?e, "failed to send ForceReconnect to worker");
-            }
+            tracing::warn!(?e, "failed to send ForceReconnect to worker");
         }
     }
 
@@ -839,7 +847,7 @@ impl DaemonState {
                     self.shutdown_ongoing = Shutdown::Service;
                     if let Some(ref mut child) = self.worker_child {
                         tracing::debug!("sending shutdown signal to worker process");
-                        send_to_worker(RootToWorker::Shutdown, &mut child.socket_writer).await?;
+                        send_to_worker_lossy(RootToWorker::Shutdown, &mut child.socket_writer).await;
                         self.cleanup_worker_resources().await;
                         Ok(())
                     } else {
@@ -868,26 +876,20 @@ impl DaemonState {
                     Ok(())
                 }
             },
+            // Root-only: the worker log lives in the owner's dir and rolls itself.
             SignalMessage::RotateLogs => {
-                if let (Some(handle), Some(path)) = (&self.reload_handle, &self.log_file) {
-                    let res = logging::make_file_fmt_layer(&path.to_string_lossy(), &self.worker_user)
-                        .map(|new_layer| handle.reload(new_layer));
-                    match res {
-                        Ok(_) => {
-                            tracing::info!("successfully reloaded logging layer with new log file after SIGHUP");
-                            if matches!(self.shutdown_ongoing, Shutdown::None)
-                                && let Some(ref mut child) = self.worker_child
-                            {
-                                tracing::debug!("sending rotate logs to worker process");
-                                send_to_worker(RootToWorker::RotateLogs, &mut child.socket_writer).await?;
-                            }
-                            Ok(())
+                if let (Some(handle), Some(path)) = (&self.reload_handle, &self.cli.log_file) {
+                    // A failed reopen keeps the current file descriptor; a log must never stop the service.
+                    match logging::make_file_fmt_layer(path).map(|new_layer| handle.reload(new_layer)) {
+                        Ok(Ok(())) => tracing::info!("reopened log file after SIGHUP"),
+                        Ok(Err(e)) => {
+                            tracing::error!(error = %e, "failed to swap the log layer after SIGHUP, keeping the current one")
                         }
                         Err(e) => {
-                            eprintln!("failed to reopen log file {:?}: {}", path, e);
-                            Err(exitcode::IOERR)
+                            tracing::error!(path = %path.display(), error = %e, "failed to reopen log file after SIGHUP, keeping the current one")
                         }
                     }
+                    Ok(())
                 } else {
                     tracing::debug!("no log file configured, skipping log reload on SIGHUP");
                     Ok(())
@@ -897,9 +899,26 @@ impl DaemonState {
     }
 
     async fn incoming_socket_command(&mut self, socket_cmd: SocketCmd) -> Result<(), exitcode::ExitCode> {
-        let SocketCmd { cmd, resp } = socket_cmd;
-        match WorkerCommand::try_from(cmd.clone()) {
-            Ok(w_cmd) => {
+        let SocketCmd {
+            request,
+            resp,
+            peer_uid,
+        } = socket_cmd;
+        // Before any side effect: a refused connect must not touch the owner's idle countdown.
+        let owner_uid = self
+            .worker_owner
+            .as_ref()
+            .map(|owner| owner.uid)
+            .or(self.killswitch_holder);
+        if let Some(error) = gate(owner_uid, &request, peer_uid) {
+            tracing::debug!(?request, peer_uid, owner_uid, "refusing socket request");
+            let _ = resp.send(Reply::Err { error }).map_err(|error| {
+                tracing::error!(?error, "socket command response channel closed");
+            });
+            return Ok(());
+        }
+        match CommandRoute::from(request) {
+            CommandRoute::Worker(w_cmd) => {
                 self.handle_hybrid_cmd(&w_cmd).await;
                 if matches!(self.shutdown_ongoing, Shutdown::None)
                     && let Some(ref mut child) = self.worker_child
@@ -914,7 +933,10 @@ impl DaemonState {
                         // The worker died before the command could reach it; answer
                         // the caller directly instead of leaving the response pending.
                         if let Some(resp) = self.pending_responses.remove(&self.pending_response_counter) {
-                            let _ = resp.send(Response::WorkerRestarting).map_err(|error| {
+                            let reply = Reply::Err {
+                                error: ServiceError::WorkerRestarting,
+                            };
+                            let _ = resp.send(reply).map_err(|error| {
                                 tracing::error!(?error, "socket command response channel closed");
                             });
                         }
@@ -926,22 +948,25 @@ impl DaemonState {
                         .await;
                     Ok(())
                 } else {
-                    let response = self
-                        .offline_response(&w_cmd)
-                        .unwrap_or_else(|| self.worker_gone_response());
+                    let reply = match self.offline_response(&w_cmd) {
+                        Some(response) => Reply::Ok { response },
+                        None => Reply::Err {
+                            error: self.worker_gone_error(),
+                        },
+                    };
                     // The command suspended the countdown before we knew there was no worker; undo that.
-                    if matches!(w_cmd, WorkerCommand::Connect(_) | WorkerCommand::Probe(_)) {
+                    if matches!(w_cmd, WorkerCommand::Connect { .. } | WorkerCommand::Probe { .. }) {
                         self.probe_ended().await;
                     }
-                    let _ = resp.send(response).map_err(|error| {
+                    let _ = resp.send(reply).map_err(|error| {
                         tracing::error!(?error, "socket command response channel closed");
                     });
                     Ok(())
                 }
             }
-            Err(_) => {
-                let response = self.incoming_root_command(cmd).await?;
-                let _ = resp.send(response).map_err(|error| {
+            CommandRoute::Root(root_cmd) => {
+                let response = self.incoming_root_command(root_cmd, peer_uid).await?;
+                let _ = resp.send(Reply::Ok { response }).map_err(|error| {
                     tracing::error!(?error, "socket command response channel closed");
                 });
                 Ok(())
@@ -955,12 +980,17 @@ impl DaemonState {
         match config::read(self.config_path.as_path()).await {
             Ok(new_config) => {
                 self.config = new_config;
+                // Leaving bootstrap mode this way drops its exit, like a mode switch does.
+                if self.config.bootstrap.is_none() && self.mode == ipc::Mode::Bootstrap {
+                    self.mode = ipc::Mode::Normal;
+                    self.target_dest_id = None;
+                }
                 if matches!(self.shutdown_ongoing, Shutdown::None)
                     && let Some(ref mut child) = self.worker_child
                 {
                     tracing::debug!("sending shutdown signal to worker process due to config reload");
                     self.shutdown_ongoing = Shutdown::RestartWorker;
-                    send_to_worker(RootToWorker::Shutdown, &mut child.socket_writer).await?;
+                    send_to_worker_lossy(RootToWorker::Shutdown, &mut child.socket_writer).await;
                     self.cleanup_worker_resources().await;
                 }
             }
@@ -997,86 +1027,93 @@ impl DaemonState {
     }
 
     /// What root answers once the worker is gone and it has no config-level answer.
-    fn worker_gone_response(&self) -> Response {
+    fn worker_gone_error(&self) -> ServiceError {
         match self.shutdown_ongoing {
-            Shutdown::RestartWorker => Response::WorkerRestarting,
-            _ => Response::WorkerOffline,
+            Shutdown::RestartWorker => ServiceError::WorkerRestarting,
+            _ => ServiceError::WorkerOffline,
         }
     }
 
+    /// The config file in the requested mode: what a worker spawned now runs with.
+    fn effective_config(&self) -> Config {
+        self.config.clone().in_mode(self.mode)
+    }
+
     /// Only what the config file names; the worker's answer also carries whatever discovery found.
-    fn configured_destination_ids(&self) -> Vec<String> {
-        self.config.destinations.connect_ids()
+    fn configured_destination_ids(&self) -> Vec<ipc::DestinationId> {
+        self.effective_config()
+            .destinations
+            .connect_ids()
+            .into_iter()
+            .map(Into::into)
+            .collect()
     }
 
     fn status_response_offline(&self) -> Response {
-        let mut vals: Vec<&Destination> = self.config.destinations.values().collect();
-        vals.sort_unstable_by(|a, b| a.connect_id.cmp(&b.connect_id));
-        let destinations = vals
-            .into_iter()
-            .map(|dest| command::DestinationState {
-                destination: dest.clone(),
-                route_health: None,
-            })
-            .collect();
         let run_mode = match self.shutdown_ongoing {
-            Shutdown::RestartWorker => command::RunMode::Restarting,
-            _ => command::RunMode::NotRunning,
+            Shutdown::RestartWorker => ipc::RunMode::Restarting,
+            _ => ipc::RunMode::NotRunning,
         };
-        Response::status(command::StatusResponse {
-            run_mode,
-            destinations,
-            target_destination: self.target_dest_id.clone(),
-            connecting: None,
-            reconnecting: None,
-            connected: None,
-            disconnecting: vec![],
-            probe: None,
-        })
+        let status = self
+            .effective_config()
+            .offline_status(run_mode, self.target_dest_id.as_deref());
+        Response::Status(Box::new(status))
     }
 
-    async fn incoming_root_command(&mut self, cmd: LibCommand) -> Result<Response, exitcode::ExitCode> {
+    async fn incoming_root_command(&mut self, cmd: RootCommand, peer_uid: u32) -> Result<Response, exitcode::ExitCode> {
         match cmd {
-            LibCommand::Status => Ok(self.status_response_offline()),
-            LibCommand::NerdStats
-            | LibCommand::Connect(_)
-            | LibCommand::Disconnect
-            | LibCommand::Probe(_)
-            | LibCommand::Unprobe
-            | LibCommand::QuickProbe(_)
-            | LibCommand::Balance
-            | LibCommand::FundingTool(_)
-            | LibCommand::Telemetry => Ok(self.worker_gone_response()),
-            LibCommand::Ping => Ok(Response::Pong),
-            LibCommand::Destinations => Ok(Response::Destinations(self.configured_destination_ids())),
-            LibCommand::Info => {
+            RootCommand::Ping => Ok(Response::Pong),
+            RootCommand::Info => {
                 let package_version = fs::read_to_string("/etc/gnosisvpn/version.txt")
                     .await
                     .ok()
                     .map(|s| s.trim().to_string());
-                let info = command::InfoResponse {
-                    version: env!("CARGO_PKG_VERSION").to_string(),
-                    log_file: self.log_file.clone(),
+                // Another user's home path is not for everyone to see.
+                // Without a root log file the worker logs to stdout, so its log dir stays empty.
+                let worker_logs_to_file = self.cli.log_file.is_some();
+                let worker_log_dir = self
+                    .worker_owner
+                    .as_ref()
+                    .filter(|_| worker_logs_to_file)
+                    .filter(|owner| peer_uid == 0 || owner.uid == peer_uid)
+                    .map(|owner| owner.dirs.logs.clone());
+                let info = ipc::InfoResponse {
+                    version: service_version(),
+                    log_file: self.cli.log_file.clone(),
                     package_version,
+                    worker_log_dir,
                 };
                 Ok(Response::Info(info))
             }
-
-            LibCommand::StartClient(keepalive) => match (self.shutdown_ongoing, &self.worker_child) {
+            RootCommand::StartClient(keepalive) => match (self.shutdown_ongoing, &self.worker_child) {
                 (Shutdown::None, Some(_)) => {
                     let _ = self
                         .keep_alive_instruction_sender
                         .send(KeepAliveInstruction::Ignite(keepalive))
                         .await;
-                    Ok(Response::StartClient(command::StartClientResponse::AlreadyRunning))
+                    Ok(Response::StartClient(ipc::StartClientResponse::AlreadyRunning))
                 }
                 (Shutdown::None, None) => {
-                    self.setup_worker().await?;
+                    let owner = match WorkerOwner::from_uid(peer_uid) {
+                        Ok(owner) => owner,
+                        Err(error) => {
+                            tracing::warn!(%error, peer_uid, "cannot start a worker for this caller");
+                            return Ok(Response::StartClient(ipc::StartClientResponse::SpawnFailed {
+                                reason: error.to_string(),
+                            }));
+                        }
+                    };
+                    tracing::info!(uid = owner.uid, user = %owner.name, "starting worker for user");
+                    self.worker_owner = Some(owner);
+                    if let Err(reason) = self.setup_worker().await {
+                        self.forget_owner();
+                        return Ok(Response::StartClient(ipc::StartClientResponse::SpawnFailed { reason }));
+                    }
                     let _ = self
                         .keep_alive_instruction_sender
                         .send(KeepAliveInstruction::Ignite(keepalive))
                         .await;
-                    Ok(Response::StartClient(command::StartClientResponse::Started))
+                    Ok(Response::StartClient(ipc::StartClientResponse::Started))
                 }
                 (Shutdown::Worker, _) => {
                     // escalate to restart
@@ -1086,7 +1123,7 @@ impl DaemonState {
                         .keep_alive_instruction_sender
                         .send(KeepAliveInstruction::Ignite(keepalive))
                         .await;
-                    Ok(Response::StartClient(command::StartClientResponse::Started))
+                    Ok(Response::StartClient(ipc::StartClientResponse::Started))
                 }
                 (Shutdown::RestartWorker, _) => {
                     // ignore already restarting
@@ -1095,7 +1132,7 @@ impl DaemonState {
                         .keep_alive_instruction_sender
                         .send(KeepAliveInstruction::Ignite(keepalive))
                         .await;
-                    Ok(Response::StartClient(command::StartClientResponse::Started))
+                    Ok(Response::StartClient(ipc::StartClientResponse::Started))
                 }
                 (Shutdown::Service, _) => {
                     tracing::warn!("received start client command during service shutdown - cannot start client");
@@ -1103,21 +1140,25 @@ impl DaemonState {
                 }
             },
 
-            LibCommand::StopClient => match (self.shutdown_ongoing, &mut self.worker_child) {
-                (Shutdown::None, None) => Ok(Response::StopClient(command::StopClientResponse::NotRunning)),
+            RootCommand::StopClient => match (self.shutdown_ongoing, &mut self.worker_child) {
+                (Shutdown::None, None) => {
+                    // A crashed worker leaves the killswitch armed with nothing left to disconnect.
+                    self.disable_killswitch().await;
+                    Ok(Response::StopClient(ipc::StopClientResponse::NotRunning))
+                }
                 (Shutdown::None, Some(child)) => {
                     tracing::debug!("sending shutdown signal to worker process due to stop client command");
                     self.shutdown_ongoing = Shutdown::Worker;
-                    send_to_worker(RootToWorker::Shutdown, &mut child.socket_writer).await?;
+                    send_to_worker_lossy(RootToWorker::Shutdown, &mut child.socket_writer).await;
                     self.cleanup_worker_resources().await;
                     self.disable_killswitch().await;
                     self.target_dest_id = None;
-                    Ok(Response::StopClient(command::StopClientResponse::Stopped))
+                    Ok(Response::StopClient(ipc::StopClientResponse::Stopped))
                 }
                 (Shutdown::Worker, _) => {
                     // ignore already stopping
                     tracing::debug!("received stop client command during worker shutdown - ignoring");
-                    Ok(Response::StopClient(command::StopClientResponse::Stopped))
+                    Ok(Response::StopClient(ipc::StopClientResponse::Stopped))
                 }
                 (Shutdown::RestartWorker, _) => {
                     // cancel worker restart and keep it stopped
@@ -1125,46 +1166,80 @@ impl DaemonState {
                     self.shutdown_ongoing = Shutdown::Worker;
                     self.disable_killswitch().await;
                     self.target_dest_id = None;
-                    Ok(Response::StopClient(command::StopClientResponse::Stopped))
+                    Ok(Response::StopClient(ipc::StopClientResponse::Stopped))
                 }
                 (Shutdown::Service, _) => {
                     tracing::warn!("received stop client command during service shutdown - cannot stop client");
                     Err(exitcode::TEMPFAIL)
                 }
             },
+
+            RootCommand::SetMode(mode) => Ok(Response::SetMode(self.set_mode(mode).await)),
+
+            RootCommand::TrafficInterfaces => Ok(Response::TrafficInterfaces(self.traffic.interfaces())),
+            RootCommand::TrafficStart(request) => {
+                let reply = match self.traffic.start(request).await {
+                    Ok(started) => ipc::traffic::StartReply::Started(started),
+                    Err(reason) => ipc::traffic::StartReply::Failed { reason },
+                };
+                Ok(Response::TrafficStart(reply))
+            }
+            RootCommand::TrafficRead(request) => Ok(Response::TrafficRead(self.traffic.read(request))),
+            RootCommand::TrafficStop(request) => Ok(Response::TrafficStop(self.traffic.stop(request))),
         }
     }
 
     async fn incoming_worker_line(&mut self, line: String) -> Result<(), exitcode::ExitCode> {
-        let cmd: WorkerToRoot = serde_json::from_str(&line).map_err(|err| {
-            tracing::error!(error = %err, "failed parsing incoming worker command");
-            exitcode::DATAERR
-        })?;
+        let cmd: WorkerToRoot = match serde_json::from_str(&line) {
+            Ok(cmd) => cmd,
+            Err(error) => {
+                // The worker runs as its user, who may write anything; that must not stop root for everyone.
+                tracing::error!(%error, "failed parsing incoming worker command - killing worker");
+                if let Some(child) = self.worker_child.as_ref() {
+                    child.kill.cancel();
+                }
+                return Ok(());
+            }
+        };
         match cmd {
             WorkerToRoot::Response { id, resp } => self.incoming_worker_response(id, *resp).await,
+            WorkerToRoot::Refused { id, error } => {
+                if let Some(resp_sender) = self.pending_responses.remove(&id) {
+                    let _ = resp_sender.send(Reply::Err { error });
+                }
+                // A refused Connect or Probe was suspended on the way in and holds nothing.
+                if self.target_dest_id.is_none() && !self.probing {
+                    let _ = self
+                        .keep_alive_instruction_sender
+                        .send(KeepAliveInstruction::Resume)
+                        .await;
+                }
+                Ok(())
+            }
             WorkerToRoot::RequestToRoot(request) => self.incoming_worker_request(request).await,
         }
     }
 
     async fn incoming_worker_response(&mut self, id: u64, resp: Response) -> Result<(), exitcode::ExitCode> {
         tracing::debug!(?resp, "received worker response");
-        // ForceReconnect is fire-and-forget (id=0), no pending response entry
-        if matches!(resp, Response::ForceReconnectAcknowledged) {
-            return Ok(());
-        }
         // Only an accepted connect sets the target, and as the connect id, not the typed token.
         if let Response::Connect(
-            command::ConnectResponse::Connecting { destination }
-            | command::ConnectResponse::WaitingToConnect { destination, .. }
-            | command::ConnectResponse::AlreadyConnected { destination },
+            ipc::ConnectResponse::Connecting { destination }
+            | ipc::ConnectResponse::WaitingToConnect { destination, .. }
+            | ipc::ConnectResponse::AlreadyConnected { destination },
         ) = &resp
         {
-            tracing::debug!(id = %destination.connect_id, "remembering target destination from connect response");
-            self.target_dest_id = Some(destination.connect_id.clone());
+            match target_from_reply(destination.id.to_string(), self.worker_mode, self.mode) {
+                Some(target) => {
+                    tracing::debug!(id = %target, "remembering target destination from connect response");
+                    self.target_dest_id = Some(target);
+                }
+                None => tracing::debug!(id = %destination.id, "ignoring connect response from the previous mode"),
+            }
         }
         self.track_probe(&resp).await;
         if let Some(resp_sender) = self.pending_responses.remove(&id) {
-            if resp_sender.send(resp).is_err() {
+            if resp_sender.send(Reply::Ok { response: resp }).is_err() {
                 tracing::error!(id, "unexpected channel closure");
             }
         } else {
@@ -1173,24 +1248,30 @@ impl DaemonState {
         Ok(())
     }
 
-    async fn apply_killswitch(&self, interface: Option<String>, ips: Vec<IpAddr>) -> Result<(), String> {
+    async fn apply_killswitch(&mut self, tunnel: TunnelAccess, ips: Vec<IpAddr>) -> Result<(), String> {
         let (reply_tx, reply_rx) = oneshot::channel();
         let _ = self
             .routing_actor_sender
             .send(routing_actor::Msg::SetAllowedIps {
                 ips,
-                interface,
+                tunnel,
                 lan_lockdown: self.config.connection.lan_lockdown,
                 reply: reply_tx,
             })
             .await;
-        match reply_rx.await {
+        let res = match reply_rx.await {
             Ok(res) => res,
             Err(_) => Err("killswitch actor dropped reply channel".to_string()),
+        };
+        if res.is_ok() {
+            self.killswitch_holder = self.worker_owner.as_ref().map(|owner| owner.uid);
         }
+        res
     }
 
-    async fn disable_killswitch(&self) {
+    async fn disable_killswitch(&mut self) {
+        self.killswitch_armed = false;
+        self.killswitch_holder = None;
         let _ = self
             .routing_actor_sender
             .send(routing_actor::Msg::DisableKillswitch)
@@ -1203,10 +1284,19 @@ impl DaemonState {
             RequestToRoot::KillswitchLockdown {
                 request_id,
                 peer_ips,
-                interface,
+                blokli_ip,
+                tunnel,
             } => {
-                let ips: Vec<IpAddr> = peer_ips.into_iter().map(IpAddr::V4).collect();
-                let res = self.apply_killswitch(interface, ips).await;
+                // A stop may have lifted the killswitch while this request was in flight; never re-arm after it.
+                if !matches!(self.shutdown_ongoing, Shutdown::None) {
+                    tracing::info!(request_id, "ignoring killswitch lockdown during worker shutdown");
+                    return Ok(());
+                }
+                self.blokli_ip = Some(blokli_ip);
+                let mut ips: Vec<IpAddr> = peer_ips.into_iter().map(IpAddr::V4).collect();
+                ips.push(IpAddr::V4(blokli_ip));
+                let res = self.apply_killswitch(tunnel, ips).await;
+                self.killswitch_armed |= res.is_ok();
                 if matches!(self.shutdown_ongoing, Shutdown::None)
                     && let Some(ref mut child) = self.worker_child
                 {
@@ -1223,9 +1313,16 @@ impl DaemonState {
                 interface_address,
                 mtu,
                 dns,
-                peer_ips,
+                mut peer_ips,
+                blokli_ip,
             } => {
-                let res = match self.setup_static_routing(interface_address, mtu, dns, peer_ips).await {
+                self.blokli_ip = Some(blokli_ip);
+                // Blokli stays on the WAN like the peers, or the worker's chain access would depend on its own tunnel.
+                peer_ips.push(blokli_ip);
+                let res = match self
+                    .setup_static_routing(interface_address, mtu, dns, peer_ips, blokli_ip)
+                    .await
+                {
                     Ok((interface, tun_fd)) => match self.worker_child {
                         // Pass the fd out-of-band first; the worker recv_fd's it only
                         // after seeing TunnelReady below (a simple happens-before).
@@ -1300,6 +1397,7 @@ impl DaemonState {
                 Ok(())
             }
             RequestToRoot::UpdatePeerIps { peer_ips } => {
+                self.traffic.update_hopr_peers(&peer_ips);
                 let _ = self
                     .routing_actor_sender
                     .send(routing_actor::Msg::UpdatePeerIps { peer_ips })
@@ -1310,23 +1408,32 @@ impl DaemonState {
     }
 
     async fn incoming_worker_exit(&mut self, status: process::ExitStatus) -> Result<(), exitcode::ExitCode> {
+        // Gone first, so a drained SetupTunnel hits the "worker gone" arm instead of a dead socket.
         self.worker_child = None;
+        // Lines were sent before the exit but select! may pick the exit first; a late connect would leak the target to the next owner.
+        while let Ok(line) = self.incoming_worker_channel.1.try_recv() {
+            self.incoming_worker_line(line).await?;
+        }
         self.probing = false;
         // A dead worker's device must never be handed to its replacement as a reusable one.
         self.teardown_any_routing().await;
         match self.shutdown_ongoing {
+            // A failed per-user init (CANTCREAT) or the owner killing its own worker; neither may take root down for everyone.
+            Shutdown::None if !status.success() => {
+                tracing::error!(
+                    user = self.worker_owner.as_ref().map(|owner| owner.name.as_str()),
+                    status = ?status.code(),
+                    "worker process exited unexpectedly - not restarting"
+                );
+                self.forget_owner();
+                Ok(())
+            }
             Shutdown::None => {
-                if status.success() {
-                    tracing::warn!(exit_code = ?status.code(), "worker process exited cleanly without shutdown signal - restarting");
-                    // Ids issued to the dead worker are never answered by its replacement.
-                    answer_pending(&mut self.pending_responses, Response::WorkerRestarting);
-                    self.setup_worker().await?;
-                    self.restart_idle_countdown().await;
-                    Ok(())
-                } else {
-                    tracing::error!(status = ?status.code(), "worker process exited unexpectedly");
-                    Err(exitcode::TEMPFAIL)
-                }
+                tracing::warn!("worker process exited cleanly without shutdown signal - restarting");
+                // Ids issued to the dead worker are never answered by its replacement.
+                answer_pending(&mut self.pending_responses, ServiceError::WorkerRestarting);
+                self.respawn_or_forget().await;
+                Ok(())
             }
             Shutdown::Worker => {
                 if status.success() {
@@ -1335,6 +1442,7 @@ impl DaemonState {
                     tracing::warn!(status = ?status.code(), "worker exited with error during requested shutdown");
                 }
                 self.shutdown_ongoing = Shutdown::None;
+                self.forget_owner();
                 Ok(())
             }
             Shutdown::Service => {
@@ -1353,11 +1461,53 @@ impl DaemonState {
                     tracing::warn!(status = ?status.code(), "worker exited with error before restart");
                 }
                 self.shutdown_ongoing = Shutdown::None;
-                self.setup_worker().await?;
-                self.restart_idle_countdown().await;
+                self.respawn_or_forget().await;
                 Ok(())
             }
         }
+    }
+
+    /// A failed respawn is not fatal: root stays up with no worker and the next `start-client` tries again.
+    async fn respawn_or_forget(&mut self) {
+        match self.setup_worker().await {
+            Ok(()) => self.restart_idle_countdown().await,
+            Err(reason) => {
+                tracing::error!(%reason, "respawning the worker failed - forgetting its owner");
+                self.forget_owner();
+            }
+        }
+    }
+
+    /// A change restarts a running worker in the new mode, like a config reload does. The target is
+    /// dropped because the new mode has other exits; the killswitch stays until the next connect or
+    /// a disconnect, so no traffic leaks while the app reconnects.
+    async fn set_mode(&mut self, mode: ipc::Mode) -> ipc::SetModeResponse {
+        let response = mode_change(self.mode, mode, self.config.bootstrap.is_some());
+        if response != ipc::SetModeResponse::Switching {
+            return response;
+        }
+        tracing::info!(?mode, "switching mode");
+        self.mode = mode;
+        self.target_dest_id = None;
+        // A switch back before the old worker exits would otherwise let its replies match again.
+        self.worker_mode = None;
+        if matches!(self.shutdown_ongoing, Shutdown::None)
+            && let Some(ref mut child) = self.worker_child
+        {
+            tracing::debug!("sending shutdown signal to worker process due to mode switch");
+            self.shutdown_ongoing = Shutdown::RestartWorker;
+            send_to_worker_lossy(RootToWorker::Shutdown, &mut child.socket_writer).await;
+            self.cleanup_worker_resources().await;
+        }
+        response
+    }
+
+    /// The target goes with the owner; the killswitch stays as it is (recovery while armed is an invariant).
+    fn forget_owner(&mut self) {
+        self.worker_owner = None;
+        self.target_dest_id = None;
+        // Only the failed-exit path still has pending ids, and nothing restarts for them.
+        answer_pending(&mut self.pending_responses, ServiceError::WorkerOffline);
     }
 
     /// Restart is a no-op while suspended, so a suspend whose answer died with the worker must not outlive it.
@@ -1375,24 +1525,36 @@ impl DaemonState {
             && let Some(ref mut child) = self.worker_child
         {
             self.shutdown_ongoing = Shutdown::Worker;
-            send_to_worker(RootToWorker::Shutdown, &mut child.socket_writer).await?;
+            send_to_worker_lossy(RootToWorker::Shutdown, &mut child.socket_writer).await;
             self.cleanup_worker_resources().await;
             self.target_dest_id = None;
         }
         Ok(())
     }
 
-    async fn setup_worker(&mut self) -> Result<(), exitcode::ExitCode> {
+    /// Every failure is a reason for `SpawnFailed`, never a root exit; the caller decides what to forget.
+    async fn setup_worker(&mut self) -> Result<(), String> {
+        let owner = self
+            .worker_owner
+            .clone()
+            .ok_or_else(|| "no worker owner recorded".to_string())?;
+        worker::probe_version(&self.worker_binary, &owner, env!("CARGO_PKG_VERSION"))
+            .await
+            .map_err(|error| {
+                tracing::error!(%error, uid = owner.uid, "worker binary probe failed");
+                error.to_string()
+            })?;
+
         let (parent_socket, child_socket) = UnixStream::pair().map_err(|err| {
             tracing::error!(error = ?err, "unable to create socket pair for worker communication");
-            exitcode::IOERR
+            format!("socket pair: {err}")
         })?;
         // Dedicated socket for passing the TUN device fd to the worker via SCM_RIGHTS,
         // kept separate from the newline-JSON control channel (a BufReader there would
         // consume bytes past a newline that a raw recvmsg for the ancillary data needs).
         let (parent_tun_socket, child_tun_socket) = UnixStream::pair().map_err(|err| {
             tracing::error!(error = ?err, "unable to create socket pair for TUN fd passing");
-            exitcode::IOERR
+            format!("TUN fd socket pair: {err}")
         })?;
 
         // Hand the worker its end of the TUN-fd socket as the first message on the
@@ -1404,42 +1566,51 @@ impl DaemonState {
         // retained in WorkerChild until the worker exits.
         socket::fd_passing::send_fd(&parent_socket, &child_tun_socket).map_err(|err| {
             tracing::error!(error = ?err, "unable to send TUN fd socket to worker");
-            exitcode::IOERR
+            format!("TUN fd socket handoff: {err}")
         })?;
         tracing::debug!(
             fd = std::os::fd::AsRawFd::as_raw_fd(&parent_tun_socket),
             "created TUN fd passing socket (parent end)"
         );
 
-        let mut worker_command = TokioCommand::new(self.worker_user.binary.clone());
+        let mut worker_command = TokioCommand::new(&self.worker_binary);
 
+        // Root's whole env is inherited: its keys are world-readable config, and an allowlist would silently drop proxy/cert vars.
         worker_command
-            .current_dir(self.worker_user.home.clone())
+            .current_dir(&owner.home)
             // The control channel arrives as the worker's stdin: spawn dup2s the fd
             // onto fd 0 in the child, so no fd number crosses the environment and
             // no CLOEXEC toggling is needed.
             .stdin(Stdio::from(OwnedFd::from(child_socket)))
-            .env("HOPR_INTERNAL_MIXER_MINIMUM_DELAY_IN_MS", "0") // the client does not want to mix
-            .env("HOPR_INTERNAL_MIXER_DELAY_RANGE_IN_MS", "1") // the mix range must be minimal to retain the QoS of the client
-            .uid(self.worker_user.uid)
-            .gid(self.worker_user.gid);
+            .env("HOME", &owner.home)
+            .env("USER", &owner.name)
+            .env("LOGNAME", &owner.name)
+            .env(hopr::CURVY_ZK_DIR_ENV, &self.config.curvy_zk_dir)
+            // std clears the supplementary groups on the uid drop; only the primary gid remains.
+            .uid(owner.uid)
+            .gid(owner.gid);
 
-        if let Some(ref log_file) = self.log_file {
-            worker_command.env(logging::ENV_VAR_LOG_FILE, log_file.to_string_lossy().to_string());
-        }
-        let mut child = worker_command.spawn().map_err(|err| {
-            tracing::error!(error = ?err, ?self.worker_user, "unable to spawn worker process");
-            exitcode::IOERR
-        })?;
-
+        // Before spawn, so only the startup send can fail with a worker running, and that path kills it.
         parent_socket.set_nonblocking(true).map_err(|err| {
             tracing::error!(error = ?err, "unable to set non-blocking mode on parent socket");
-            exitcode::IOERR
+            format!("parent socket: {err}")
         })?;
 
         let parent_stream = TokioUnixStream::from_std(parent_socket).map_err(|err| {
             tracing::error!(error = ?err, "unable to create unix stream from socket");
-            exitcode::IOERR
+            format!("parent stream: {err}")
+        })?;
+
+        // Only when root itself logs to a file; otherwise both log to stdout.
+        if self.cli.log_file.is_some() {
+            worker_command.env(
+                logging::ENV_VAR_LOG_FILE,
+                owner.dirs.logs.join(logging::WORKER_LOG_FILE),
+            );
+        }
+        let mut child = worker_command.spawn().map_err(|err| {
+            tracing::error!(error = ?err, uid = owner.uid, "unable to spawn worker process");
+            format!("spawn: {err}")
         })?;
 
         // root <-> worker communication setup
@@ -1450,23 +1621,40 @@ impl DaemonState {
         let mut socket_writer = BufWriter::new(writer_half);
 
         // send initial configuration and resources to worker
-        send_to_worker(
+        // Armed means DNS is blocked, so the new worker cannot look Blokli up itself.
+        let pinned_blokli_ip = self.blokli_ip.filter(|_| self.killswitch_armed);
+        let spawn_params = self.cli.spawn_params(pinned_blokli_ip, owner.dirs.clone());
+        self.worker_mode = Some(self.mode);
+        let delivered = send_to_worker(
             RootToWorker::StartupParams {
-                config: Box::new(self.config.clone()),
-                worker_params: Box::new(self.worker_params.clone()),
+                config: Box::new(self.effective_config()),
+                spawn_params: Box::new(spawn_params),
                 target_dest_id: self.target_dest_id.clone(),
             },
             &mut socket_writer,
         )
-        .await?;
+        .await;
+        // No kill_on_drop: the listener drops the child on teardown, and the worker must get EOF, not SIGKILL.
+        if delivered.is_err() {
+            let _ = child.start_kill();
+            return Err("startup params not delivered to the worker".to_string());
+        }
 
         let cancel = CancellationToken::new();
         let owned_cancel = cancel.clone();
         let lines_sender = self.incoming_worker_channel.0.clone();
         let exit_sender = self.worker_exit_channel.0.clone();
+        let kill = CancellationToken::new();
+        let owned_kill = kill.clone();
         tokio::spawn(async move {
+            // A cancelled token resolves on every poll; kill once, then keep waiting for the exit.
+            let mut kill_sent = false;
             loop {
                 tokio::select! {
+                    _ = owned_kill.cancelled(), if !kill_sent => {
+                        kill_sent = true;
+                        let _ = child.start_kill();
+                    },
                     Ok(Some(line)) = socket_lines_reader.next_line() => {
                         let _ = lines_sender.send(line.clone()).await.map_err(|err| {
                             tracing::error!(error = ?err, "worker channel receiver dropped");
@@ -1495,6 +1683,7 @@ impl DaemonState {
             socket_writer,
             tun_fd_socket: parent_tun_socket,
             _child_tun_socket: child_tun_socket,
+            kill,
         });
         Ok(())
     }
@@ -1512,6 +1701,7 @@ impl DaemonState {
 
     /// Remove routing and stop ping tasks
     async fn teardown(&mut self) {
+        self.traffic.shutdown();
         self.cleanup_worker_resources().await;
         if let Some(ref mut child) = self.worker_child {
             child.cancel.cancel();
@@ -1520,9 +1710,11 @@ impl DaemonState {
 
     async fn cleanup_worker_resources(&mut self) {
         self.probing = false;
+        // Without a node no address is an announced peer.
+        self.traffic.update_hopr_peers(&[]);
         self.ping_tasks.shutdown().await;
         self.teardown_any_routing().await;
-        let worker_gone = self.worker_gone_response();
+        let worker_gone = self.worker_gone_error();
         answer_pending(&mut self.pending_responses, worker_gone);
         let _ = self
             .keep_alive_instruction_sender
@@ -1536,6 +1728,7 @@ impl DaemonState {
         mtu: u32,
         dns: Option<String>,
         peer_ips: Vec<Ipv4Addr>,
+        blokli_ip: Ipv4Addr,
     ) -> Result<(String, OwnedFd), String> {
         let (reply_tx, reply_rx) = oneshot::channel();
         let _ = self
@@ -1545,7 +1738,7 @@ impl DaemonState {
                 mtu,
                 dns,
                 peer_ips,
-                blokli_ip: self.worker_params.blokli_ip(),
+                blokli_ip,
                 reply: reply_tx,
             })
             .await;
@@ -1559,11 +1752,11 @@ impl DaemonState {
     async fn track_probe(&mut self, resp: &Response) {
         match resp {
             Response::Probe(
-                command::ProbeResponse::Probing { .. }
-                | command::ProbeResponse::Replaced { .. }
-                | command::ProbeResponse::AlreadyProbing { .. },
+                ipc::ProbeResponse::Probing { .. }
+                | ipc::ProbeResponse::Replaced { .. }
+                | ipc::ProbeResponse::AlreadyProbing { .. },
             ) => self.probing = true,
-            Response::Unprobe(command::UnprobeResponse::Closing { .. } | command::UnprobeResponse::NotProbing) => {
+            Response::Unprobe(ipc::UnprobeResponse::Closing { .. } | ipc::UnprobeResponse::NotProbing) => {
                 self.probing = false
             }
             // The probe command suspended the countdown before the worker refused it; undo that.
@@ -1587,7 +1780,7 @@ impl DaemonState {
     async fn handle_hybrid_cmd(&mut self, cmd: &WorkerCommand) {
         match cmd {
             // A probe is deliberate long-running activity, so it holds the idle countdown like a connection.
-            WorkerCommand::Connect(_) | WorkerCommand::Probe(_) => {
+            WorkerCommand::Connect { .. } | WorkerCommand::Probe { .. } => {
                 let _ = self
                     .keep_alive_instruction_sender
                     .send(KeepAliveInstruction::Suspend)
@@ -1629,9 +1822,14 @@ mod tests {
         let (tx, rx) = oneshot::channel();
         let mut pending = HashMap::from([(1u64, tx)]);
 
-        answer_pending(&mut pending, Response::WorkerRestarting);
+        answer_pending(&mut pending, ServiceError::WorkerRestarting);
 
-        assert!(matches!(rx.await, Ok(Response::WorkerRestarting)));
+        assert!(matches!(
+            rx.await,
+            Ok(Reply::Err {
+                error: ServiceError::WorkerRestarting
+            })
+        ));
         assert!(pending.is_empty());
     }
 
@@ -1723,6 +1921,84 @@ mod tests {
         .await;
         assert_eq!(result.unwrap_err().raw_os_error(), Some(libc::EINVAL));
         assert_eq!(attempts.get(), 2);
+    }
+
+    #[test]
+    fn a_mode_request_switches_only_to_an_available_other_mode() {
+        use ipc::Mode::{Bootstrap, Normal};
+        use ipc::SetModeResponse::{Switching, Unavailable, Unchanged};
+
+        assert_eq!(Switching, mode_change(Normal, Bootstrap, true));
+        assert_eq!(Switching, mode_change(Bootstrap, Normal, true));
+        assert_eq!(Unchanged, mode_change(Normal, Normal, true));
+        assert_eq!(Unchanged, mode_change(Bootstrap, Bootstrap, true));
+        assert_eq!(Unavailable, mode_change(Normal, Bootstrap, false));
+        // Leaving bootstrap mode stays possible after a reload removed the section.
+        assert_eq!(Switching, mode_change(Bootstrap, Normal, false));
+    }
+
+    #[test]
+    fn only_a_worker_of_the_current_mode_sets_the_target() {
+        use ipc::Mode::{Bootstrap, Normal};
+        let exit = || "exit-a".to_string();
+
+        assert_eq!(Some(exit()), target_from_reply(exit(), Some(Normal), Normal));
+        assert_eq!(Some(exit()), target_from_reply(exit(), Some(Bootstrap), Bootstrap));
+        // A late reply from the worker a mode switch is stopping names an exit of the old mode.
+        assert_eq!(None, target_from_reply(exit(), Some(Normal), Bootstrap));
+        assert_eq!(None, target_from_reply(exit(), Some(Bootstrap), Normal));
+        // A worker a switch is retiring has no mode, even if the mode switched back.
+        assert_eq!(None, target_from_reply(exit(), None, Normal));
+        assert_eq!(None, target_from_reply(exit(), None, Bootstrap));
+    }
+
+    const ALICE: u32 = 1000;
+    const BOB: u32 = 1001;
+
+    fn start_client() -> Request {
+        Request::StartClient {
+            timeout: Duration::from_secs(1),
+        }
+    }
+
+    #[test]
+    fn without_an_owner_everything_is_open_except_owning_as_root() {
+        assert!(gate(None, &Request::Status, BOB).is_none());
+        assert!(gate(None, &Request::StopClient, BOB).is_none());
+        assert!(gate(None, &start_client(), BOB).is_none());
+        assert_eq!(gate(None, &start_client(), 0), Some(ServiceError::RootCannotOwnWorker));
+    }
+
+    #[test]
+    fn another_user_is_refused_everything_but_ping_and_info() {
+        for request in [
+            Request::Status,
+            Request::Destinations,
+            Request::Connect {
+                destination: "x".into(),
+            },
+            Request::StopClient,
+            start_client(),
+        ] {
+            assert_eq!(
+                gate(Some(ALICE), &request, BOB),
+                Some(ServiceError::InUseByOtherUser),
+                "{request:?}"
+            );
+            assert!(gate(Some(ALICE), &request, ALICE).is_none(), "{request:?}");
+        }
+        assert!(gate(Some(ALICE), &Request::Ping, BOB).is_none());
+        assert!(gate(Some(ALICE), &Request::Info, BOB).is_none());
+    }
+
+    #[test]
+    fn root_reads_and_stops_but_never_owns() {
+        assert!(gate(Some(ALICE), &Request::Status, 0).is_none());
+        assert!(gate(Some(ALICE), &Request::StopClient, 0).is_none());
+        assert_eq!(
+            gate(Some(ALICE), &start_client(), 0),
+            Some(ServiceError::RootCannotOwnWorker)
+        );
     }
 
     #[test]

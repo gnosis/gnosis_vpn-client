@@ -24,13 +24,15 @@ use std::vec::Vec;
 
 use crate::config;
 use crate::connection::destination::{
-    DEFAULT_HOPS, DefaultTargets, Destination as ConnDestination, DestinationSource, Destinations, Meta, Overrides,
+    DEFAULT_HOPS, DefaultTargets, Destination as ConnDestination, DestinationSource, Destinations, Meta,
+    configured_overrides,
 };
 use crate::connection::options;
 use crate::cowswap::RefuelConfig;
 use crate::hopr::blokli_config::BlokliConfig as HoprBlokliConfig;
 use crate::hopr::pix_config::PixConfig;
 use crate::hopr::strategy_config::StrategyConfig;
+use crate::network_probing::ProbingPolicy;
 use crate::ping;
 use crate::wireguard::Config as WireGuardConfig;
 
@@ -43,6 +45,8 @@ pub(super) const MAX_HOPS: u8 = 3;
 pub(super) struct Connection {
     #[serde(default, with = "humantime_serde::option")]
     pub(super) http_timeout: Option<Duration>,
+    #[serde(default, with = "humantime_serde::option")]
+    pub(super) register_timeout: Option<Duration>,
     pub(super) bridge: Option<ConnectionProtocol>,
     pub(super) wg: Option<ConnectionProtocol>,
     pub(super) ping: Option<PingOptions>,
@@ -79,6 +83,7 @@ pub(super) struct ConnectionProtocol {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(super) struct PingOptions {
+    #[serde(default, deserialize_with = "validate_ping_address")]
     pub(super) address: Option<IpAddr>,
     #[serde(default, with = "humantime_serde::option")]
     pub(super) timeout: Option<Duration>,
@@ -144,6 +149,7 @@ pub(super) struct SurbBalancingConfig {
     pub(super) ping: Option<SessionSurbConfig>,
     pub(super) main: Option<SessionSurbConfig>,
     pub(super) bridge: Option<SessionSurbConfig>,
+    pub(super) relayer: Option<SessionSurbConfig>,
     pub(super) ramp: Option<SurbRampConfig>,
 }
 
@@ -184,6 +190,8 @@ pub(super) struct BlokliConfig {
     pub(super) sync_tolerance: Option<usize>,
     #[serde(default, with = "humantime_serde::option")]
     pub(super) request_timeout: Option<Duration>,
+    #[serde(default, with = "humantime_serde::option")]
+    pub(super) resolve_timeout: Option<Duration>,
 }
 
 // ── Shared helpers ────────────────────────────────────────────────────────────
@@ -226,6 +234,28 @@ where
             .map(Some)
             .map_err(|_| serde::de::Error::custom("tunnel_ping_max_failures is out of range")),
     }
+}
+
+// The ping gates user traffic, so only a reply that crossed the tunnel may answer it.
+fn validate_ping_address<'de, D>(deserializer: D) -> Result<Option<IpAddr>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = Option::<IpAddr>::deserialize(deserializer)?;
+    let Some(address) = value else {
+        return Ok(None);
+    };
+    let is_link_local = match address {
+        IpAddr::V4(v4) => v4.is_link_local(),
+        IpAddr::V6(v6) => v6.is_unicast_link_local(),
+    };
+    let is_host_local = address.is_loopback() || address.is_unspecified() || is_link_local;
+    if is_host_local {
+        return Err(serde::de::Error::custom(format!(
+            "connection.ping.address {address} is host-local and can't verify the tunnel"
+        )));
+    }
+    Ok(Some(address))
 }
 
 // Zero intervals feed `time::sleep(0)` and hammer the exit; a zero RTT ceiling calls every reply slow.
@@ -272,9 +302,13 @@ pub(super) fn to_flags(caps: Vec<Capability>) -> SessionCapabilities {
 }
 
 impl Connection {
-    // Bridge capabilities must never include retransmissions — those require additional SURBs.
+    // ACK-only: NACKs cannot recover a single-frame request lost whole; retransmission also activates flow control.
     pub fn default_bridge_capabilities() -> Vec<Capability> {
-        vec![Capability::Segmentation, Capability::NoRateControl]
+        vec![
+            Capability::Segmentation,
+            Capability::RetransmissionAckOnly,
+            Capability::NoRateControl,
+        ]
     }
 
     pub fn default_wg_capabilities() -> Vec<Capability> {
@@ -303,6 +337,10 @@ impl Connection {
     pub fn default_http_timeout() -> Duration {
         Duration::from_secs(60)
     }
+
+    pub fn default_register_timeout() -> Duration {
+        Duration::from_secs(10)
+    }
 }
 
 pub(super) fn apply_session_surb(
@@ -313,11 +351,13 @@ pub(super) fn apply_session_surb(
         None => def,
         Some(c) => {
             let enabled = c.enabled.unwrap_or(def.enabled);
+            // A tier that never maxes out by default (bridge) stays at 1 SURB per request.
+            let max_out_by_default = enabled && def.always_max_out_surbs;
             options::SessionSurbOptions {
                 enabled,
                 buffer: c.buffer.unwrap_or(def.buffer),
                 max_surb_upstream: c.max_surb_upstream.unwrap_or(def.max_surb_upstream),
-                always_max_out_surbs: c.always_max_out_surbs.unwrap_or(enabled),
+                always_max_out_surbs: c.always_max_out_surbs.unwrap_or(max_out_by_default),
             }
         }
     }
@@ -379,6 +419,7 @@ impl From<Option<Connection>> for options::Options {
             ping: apply_session_surb(surb_cfg.as_ref().and_then(|s| s.ping.clone()), def.ping),
             main: apply_session_surb(surb_cfg.as_ref().and_then(|s| s.main.clone()), def.main),
             bridge: apply_session_surb(surb_cfg.as_ref().and_then(|s| s.bridge.clone()), def.bridge),
+            relayer: apply_session_surb(surb_cfg.as_ref().and_then(|s| s.relayer.clone()), def.relayer),
             ramp: options::SurbRampOptions {
                 interval: surb_cfg
                     .as_ref()
@@ -408,7 +449,14 @@ impl From<Option<Connection>> for options::Options {
             .and_then(|c| c.http_timeout)
             .unwrap_or(Connection::default_http_timeout());
 
-        let timeouts = options::Timeouts { http: http_timeout };
+        let register_timeout = connection
+            .and_then(|c| c.register_timeout)
+            .unwrap_or(Connection::default_register_timeout());
+
+        let timeouts = options::Timeouts {
+            http: http_timeout,
+            register: register_timeout,
+        };
 
         let def_intervals = options::HealthCheckIntervals::default();
         let health_check_intervals = connection
@@ -475,10 +523,15 @@ impl From<Option<BlokliConfig>> for HoprBlokliConfig {
             .as_ref()
             .and_then(|b| b.request_timeout)
             .unwrap_or_else(|| HoprBlokliConfig::default().request_timeout);
+        let resolve_timeout = value
+            .as_ref()
+            .and_then(|b| b.resolve_timeout)
+            .unwrap_or_else(|| HoprBlokliConfig::default().resolve_timeout);
         HoprBlokliConfig {
             connection_sync_timeout,
             sync_tolerance,
             request_timeout,
+            resolve_timeout,
         }
     }
 }
@@ -575,6 +628,18 @@ pub(super) struct PixStrategy {
     pub(super) min_safe_hopr_reserve: Option<HoprBalance>,
     #[serde(default)]
     pub(super) relayer_url: Option<url::Url>,
+    #[serde_as(as = "Option<DisplayFromStr>")]
+    #[serde(default)]
+    pub(super) funding_min_available: Option<HoprBalance>,
+    #[serde_as(as = "Option<DisplayFromStr>")]
+    #[serde(default)]
+    pub(super) funding_top_up: Option<HoprBalance>,
+    #[serde(default)]
+    pub(super) fund_at_startup: Option<bool>,
+    #[serde(default, with = "humantime_serde::option")]
+    pub(super) max_funding_time: Option<Duration>,
+    #[serde(default, with = "humantime_serde::option")]
+    pub(super) direct_shield_settle_grace: Option<Duration>,
 }
 
 impl From<Option<PixStrategy>> for PixConfig {
@@ -601,6 +666,17 @@ impl From<Option<PixStrategy>> for PixConfig {
                 .unwrap_or(def.max_deposit_tracking_time),
             max_deposit_retries: v.as_ref().and_then(|p| p.max_deposit_retries),
             min_safe_hopr_reserve: v.as_ref().and_then(|p| p.min_safe_hopr_reserve),
+            funding_min_available: v
+                .as_ref()
+                .and_then(|p| p.funding_min_available)
+                .unwrap_or(def.funding_min_available),
+            funding_top_up: v.as_ref().and_then(|p| p.funding_top_up).unwrap_or(def.funding_top_up),
+            fund_at_startup: v
+                .as_ref()
+                .and_then(|p| p.fund_at_startup)
+                .unwrap_or(def.fund_at_startup),
+            max_funding_time: v.as_ref().and_then(|p| p.max_funding_time),
+            direct_shield_settle_grace: v.as_ref().and_then(|p| p.direct_shield_settle_grace),
             relayer_url: v.and_then(|p| p.relayer_url).unwrap_or(def.relayer_url),
         }
     }
@@ -640,6 +716,12 @@ impl From<Option<Refuel>> for RefuelConfig {
     }
 }
 
+/// Timings are not configurable on purpose; only the policy is.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(super) struct Probing {
+    pub(super) policy: Option<ProbingPolicy>,
+}
+
 // ── Destinations ───────────────────────────────────────────────────────────────
 
 #[serde_as]
@@ -652,8 +734,20 @@ pub struct Config {
     pub(super) blokli: Option<BlokliConfig>,
     pub(super) strategy: Option<Strategy>,
     pub(super) pix_strategy: Option<PixStrategy>,
+    pub(super) probing: Option<Probing>,
     pub(super) geoip_db: Option<PathBuf>,
     pub(super) refuel: Option<Refuel>,
+    pub(super) curvy_zk_dir: Option<PathBuf>,
+    pub(super) bootstrap: Option<Bootstrap>,
+}
+
+/// Bootstrap mode's fixed node set; none of it comes from discovery.
+#[serde_as]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(super) struct Bootstrap {
+    #[serde_as(as = "Vec<DisplayFromStr>")]
+    pub(super) relayers: Vec<Address>,
+    pub(super) exits: Option<HashMap<String, Destination>>,
 }
 
 #[serde_as]
@@ -680,7 +774,37 @@ pub(super) enum DestinationPath {
 pub fn wrong_keys(table: &toml::Table) -> Vec<String> {
     let mut wrong = Vec::new();
     for (key, value) in table.iter() {
-        if key == "version" || key == "geoip_db" {
+        if key == "version" || key == "geoip_db" || key == "curvy_zk_dir" {
+            continue;
+        }
+        if key == "bootstrap" {
+            if let Some(bootstrap) = value.as_table() {
+                for (k, v) in bootstrap.iter() {
+                    if k == "relayers" {
+                        continue;
+                    }
+                    if k == "exits"
+                        && let Some(exits) = v.as_table()
+                    {
+                        for (id, exit) in exits.iter() {
+                            let Some(exit) = exit.as_table() else {
+                                wrong.push(format!("bootstrap.exits.{id}"));
+                                continue;
+                            };
+                            for (k2, _) in exit.iter() {
+                                if !matches!(
+                                    k2.as_str(),
+                                    "address" | "meta" | "path" | "gnosis_vpn_server" | "wireguard_server"
+                                ) {
+                                    wrong.push(format!("bootstrap.exits.{id}.{k2}"));
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    wrong.push(format!("bootstrap.{k}"));
+                }
+            }
             continue;
         }
         if key == "wireguard" {
@@ -708,7 +832,11 @@ pub fn wrong_keys(table: &toml::Table) -> Vec<String> {
         if key == "blokli" {
             if let Some(blokli) = value.as_table() {
                 for (k, _) in blokli.iter() {
-                    if k == "connection_sync_timeout" || k == "sync_tolerance" || k == "request_timeout" {
+                    let is_known = k == "connection_sync_timeout"
+                        || k == "sync_tolerance"
+                        || k == "request_timeout"
+                        || k == "resolve_timeout";
+                    if is_known {
                         continue;
                     }
                     wrong.push(format!("blokli.{k}"));
@@ -720,6 +848,7 @@ pub fn wrong_keys(table: &toml::Table) -> Vec<String> {
             if let Some(connection) = value.as_table() {
                 for (k, v) in connection.iter() {
                     if k == "http_timeout"
+                        || k == "register_timeout"
                         || k == "lan_lockdown"
                         || k == "probe_local_addresses"
                         || k == "path_planner_min_ack_rate"
@@ -775,7 +904,7 @@ pub fn wrong_keys(table: &toml::Table) -> Vec<String> {
                     if k == "surb_balancing" {
                         if let Some(surb) = v.as_table() {
                             for (k2, v2) in surb.iter() {
-                                if k2 == "ping" || k2 == "main" || k2 == "bridge" {
+                                if k2 == "ping" || k2 == "main" || k2 == "bridge" || k2 == "relayer" {
                                     if let Some(session) = v2.as_table() {
                                         for (k3, _) in session.iter() {
                                             if k3 == "enabled"
@@ -948,6 +1077,11 @@ pub fn wrong_keys(table: &toml::Table) -> Vec<String> {
                             | "max_deposit_retries"
                             | "min_safe_hopr_reserve"
                             | "relayer_url"
+                            | "funding_min_available"
+                            | "funding_top_up"
+                            | "fund_at_startup"
+                            | "max_funding_time"
+                            | "direct_shield_settle_grace"
                     ) {
                         continue;
                     }
@@ -966,6 +1100,17 @@ pub fn wrong_keys(table: &toml::Table) -> Vec<String> {
                         continue;
                     }
                     wrong.push(format!("refuel.{k}"));
+                }
+            }
+            continue;
+        }
+        if key == "probing" {
+            if let Some(probing) = value.as_table() {
+                for (k, _) in probing.iter() {
+                    if k == "policy" {
+                        continue;
+                    }
+                    wrong.push(format!("probing.{k}"));
                 }
             }
             continue;
@@ -1004,6 +1149,10 @@ impl TryFrom<Config> for config::Config {
             wireguard_server: default_wireguard_server,
         };
         let destinations = convert_destinations(value.destinations, default_targets)?;
+        let bootstrap = value
+            .bootstrap
+            .map(|b| convert_bootstrap(b, default_targets))
+            .transpose()?;
         let wireguard = value.wireguard.into();
         let blokli = value.blokli.into();
         let strategy = value.strategy.into();
@@ -1023,10 +1172,32 @@ impl TryFrom<Config> for config::Config {
             blokli,
             strategy,
             pix_strategy,
+            probing: value.probing.and_then(|p| p.policy).unwrap_or_default(),
             geoip_db: value.geoip_db.unwrap_or_else(|| crate::geoip::DEFAULT_DB_PATH.into()),
             refuel,
+            curvy_zk_dir: value
+                .curvy_zk_dir
+                .unwrap_or_else(|| crate::hopr::pix_config::DEFAULT_CURVY_ZK_DIR.into()),
+            bootstrap,
+            mode: gnosis_vpn_ipc::Mode::Normal,
         })
     }
+}
+
+/// Exits are read like `[destinations]`.
+fn convert_bootstrap(value: Bootstrap, defaults: DefaultTargets) -> Result<config::Bootstrap, config::Error> {
+    if value.relayers.is_empty() {
+        return Err(config::Error::EmptyBootstrap("relayers"));
+    }
+    let entries = value.exits.unwrap_or_default();
+    if entries.is_empty() {
+        return Err(config::Error::EmptyBootstrap("exits"));
+    }
+    let exits = convert_destinations(Some(entries), defaults)?;
+    Ok(config::Bootstrap {
+        relayers: value.relayers.into_iter().collect(),
+        exits,
+    })
 }
 
 /// The per-destination `Option`s survive as the pins; discovery fills in what they leave open.
@@ -1044,8 +1215,8 @@ pub fn convert_destinations(
         };
 
         let labels = dest.meta.clone().unwrap_or_default();
-        let meta = Meta::from_map(labels.clone());
-        let overrides = Overrides::from_config(labels, dest.gnosis_vpn_server, dest.wireguard_server);
+        let meta = Meta::from_labels(labels.clone());
+        let overrides = configured_overrides(labels, dest.gnosis_vpn_server, dest.wireguard_server);
         let dest = ConnDestination::new(
             id.to_string(),
             dest.address,
@@ -1143,6 +1314,42 @@ request_timeout = "45s"
     }
 
     #[test]
+    fn absent_blokli_resolve_timeout_falls_back_to_the_default() {
+        let cfg = parse("version = 7\n\n[blokli]\nsync_tolerance = 50\n");
+        let blokli: HoprBlokliConfig = cfg.blokli.into();
+        assert_eq!(blokli.resolve_timeout, HoprBlokliConfig::default().resolve_timeout);
+    }
+
+    #[test]
+    fn configured_blokli_resolve_timeout_wins_over_the_default() {
+        let cfg = parse("version = 7\n\n[blokli]\nresolve_timeout = \"7s\"\n");
+        let blokli: HoprBlokliConfig = cfg.blokli.into();
+        assert_eq!(blokli.resolve_timeout, Duration::from_secs(7));
+    }
+
+    #[test]
+    fn absent_register_timeout_falls_back_to_the_default() {
+        let cfg = parse("version = 7\n\n[connection]\nhttp_timeout = \"60s\"\n");
+        let options: crate::connection::options::Options = cfg.connection.into();
+        assert_eq!(options.timeouts.register, Connection::default_register_timeout());
+    }
+
+    #[test]
+    fn configured_register_timeout_wins_over_the_default() {
+        let cfg = parse("version = 7\n\n[connection]\nregister_timeout = \"5s\"\n");
+        let options: crate::connection::options::Options = cfg.connection.into();
+        assert_eq!(options.timeouts.register, Duration::from_secs(5));
+    }
+
+    #[test]
+    fn register_timeout_is_a_supported_key() {
+        let table = "version = 7\n\n[connection]\nregister_timeout = \"5s\"\n"
+            .parse::<toml::Table>()
+            .expect("valid TOML");
+        assert!(wrong_keys(&table).is_empty());
+    }
+
+    #[test]
     fn blokli_request_timeout_is_a_supported_key() {
         let table = r#####"
 version = 7
@@ -1151,6 +1358,7 @@ version = 7
 connection_sync_timeout = "30s"
 sync_tolerance = 50
 request_timeout = "10s"
+resolve_timeout = "3s"
 nonsense = 1
 "#####
             .parse::<toml::Table>()
@@ -1935,6 +2143,11 @@ max_deposit_tracking_time = "30s"
 max_deposit_retries = 5
 min_safe_hopr_reserve = "10 wxHOPR"
 relayer_url = "https://api.curvy.dev"
+funding_min_available = "1 wxHOPR"
+funding_top_up = "10 wxHOPR"
+fund_at_startup = false
+max_funding_time = "10m"
+direct_shield_settle_grace = "1m"
 "#####,
         );
         let pix_strategy = cfg.pix_strategy.expect("pix_strategy section present");
@@ -1946,6 +2159,11 @@ relayer_url = "https://api.curvy.dev"
         assert_eq!(converted.max_deposit_retries, Some(5));
         assert_eq!(converted.min_safe_hopr_reserve, Some("10 wxHOPR".parse().unwrap()));
         assert_eq!(converted.relayer_url.as_str(), "https://api.curvy.dev/");
+        assert_eq!(converted.funding_min_available, "1 wxHOPR".parse().unwrap());
+        assert_eq!(converted.funding_top_up, "10 wxHOPR".parse().unwrap());
+        assert!(!converted.fund_at_startup);
+        assert_eq!(converted.max_funding_time, Some(Duration::from_secs(600)));
+        assert_eq!(converted.direct_shield_settle_grace, Some(Duration::from_secs(60)));
     }
 
     #[test]
@@ -1983,6 +2201,9 @@ max_deposit_retries = 7
         assert_eq!(converted.max_deposit_tracking_time, def.max_deposit_tracking_time);
         assert_eq!(converted.min_safe_hopr_reserve, def.min_safe_hopr_reserve);
         assert_eq!(converted.relayer_url, def.relayer_url);
+        assert_eq!(converted.funding_min_available, def.funding_min_available);
+        assert_eq!(converted.funding_top_up, def.funding_top_up);
+        assert_eq!(converted.fund_at_startup, def.fund_at_startup);
     }
 
     #[test]
@@ -2000,6 +2221,11 @@ max_deposit_tracking_time = "30s"
 max_deposit_retries = 5
 min_safe_hopr_reserve = "10 wxHOPR"
 relayer_url = "https://api.curvy.box"
+funding_min_available = "1 wxHOPR"
+funding_top_up = "10 wxHOPR"
+fund_at_startup = true
+max_funding_time = "10m"
+direct_shield_settle_grace = "1m"
 "#####
             .parse::<toml::Table>()
             .expect("valid TOML");
@@ -2149,6 +2375,128 @@ order_validity = "90s"
     }
 
     #[test]
+    fn probing_defaults_to_adaptive() {
+        let result: crate::config::Config = parse("version = 7\n").try_into().expect("should succeed");
+        assert_eq!(result.probing, crate::network_probing::ProbingPolicy::Adaptive);
+    }
+
+    #[test]
+    fn probing_policy_is_parsed() {
+        let toml = r#####"
+version = 7
+
+[probing]
+policy = { type = "fixed", level = { type = "high" } }
+"#####;
+        assert_eq!(
+            wrong_keys(&toml.parse::<toml::Table>().expect("valid TOML")),
+            Vec::<String>::new()
+        );
+        let result: crate::config::Config = parse(toml).try_into().expect("should succeed");
+        assert_eq!(
+            result.probing,
+            crate::network_probing::ProbingPolicy::Fixed {
+                level: gnosis_vpn_ipc::ProbingLevel::High
+            }
+        );
+        let off: crate::config::Config = parse("version = 7\n[probing]\npolicy = { type = \"off\" }\n")
+            .try_into()
+            .expect("should succeed");
+        assert_eq!(off.probing, crate::network_probing::ProbingPolicy::Off);
+    }
+
+    #[test]
+    fn probing_typo_is_reported() {
+        let table = "version = 7\n[probing]\npolcy = { type = \"off\" }\n"
+            .parse::<toml::Table>()
+            .expect("valid TOML");
+        assert_eq!(wrong_keys(&table), vec!["probing.polcy".to_string()]);
+    }
+
+    #[test]
+    fn bridge_defaults_to_ack_retransmission_and_minimal_surb_balancing() {
+        use edgli::hopr_lib::exports::transport::SessionCapability;
+
+        let cfg = parse(
+            r#####"
+version = 7
+
+[destinations.Germany]
+address = "0xD9c11f07BfBC1914877d7395459223aFF9Dc2739"
+"#####,
+        );
+        let result: crate::config::Config = cfg.try_into().expect("should succeed");
+        let caps = result.connection.sessions.bridge.capabilities;
+        assert!(caps.contains(SessionCapability::RetransmissionAck));
+        assert!(!caps.contains(SessionCapability::RetransmissionNack));
+        let surb = crate::connection::options::surb_config_for(&result.connection.surb_balancing.bridge)
+            .expect("a valid SURB configuration");
+        assert!(surb.management.is_some());
+        assert_eq!(surb.max_surbs_per_data_packet, 1);
+    }
+
+    #[test]
+    fn a_bridge_surb_section_without_max_out_keeps_one_surb_per_request() {
+        let cfg = parse(
+            r#####"
+version = 7
+
+[destinations.Germany]
+address = "0xD9c11f07BfBC1914877d7395459223aFF9Dc2739"
+
+[connection.surb_balancing.bridge]
+buffer = "32 KB"
+
+[connection.surb_balancing.ping]
+buffer = "2 MB"
+"#####,
+        );
+        let result: crate::config::Config = cfg.try_into().expect("should succeed");
+        let surb = &result.connection.surb_balancing;
+        assert!(surb.bridge.enabled);
+        assert!(!surb.bridge.always_max_out_surbs);
+        assert!(surb.ping.always_max_out_surbs, "ping still maxes out with balancing");
+    }
+
+    #[test]
+    fn relayer_tier_defaults_to_a_small_buffer_with_one_surb_per_request() {
+        let cfg = parse(
+            r#####"
+version = 7
+
+[destinations.Germany]
+address = "0xD9c11f07BfBC1914877d7395459223aFF9Dc2739"
+"#####,
+        );
+        let result: crate::config::Config = cfg.try_into().expect("should succeed");
+        let surb = crate::connection::options::surb_config_for(&result.connection.surb_balancing.relayer)
+            .expect("a valid SURB configuration");
+        let management = surb.management.expect("balanced");
+        assert_eq!(management.target_surb_buffer_size, 33);
+        assert_eq!(surb.max_surbs_per_data_packet, 1);
+    }
+
+    #[test]
+    fn relayer_tier_is_configurable() {
+        let cfg = parse(
+            r#####"
+version = 7
+
+[destinations.Germany]
+address = "0xD9c11f07BfBC1914877d7395459223aFF9Dc2739"
+
+[connection.surb_balancing.relayer]
+buffer = "64 KB"
+"#####,
+        );
+        let result: crate::config::Config = cfg.try_into().expect("should succeed");
+        assert_eq!(
+            result.connection.surb_balancing.relayer.buffer,
+            bytesize::ByteSize::kb(64)
+        );
+    }
+
+    #[test]
     fn pix_defaults_to_enabled_for_ping_main_only() {
         let cfg = parse(
             r#####"
@@ -2185,10 +2533,42 @@ enabled = false
     }
 
     #[test]
+    fn bootstrap_keys_are_known_and_typos_in_them_are_not() {
+        let table = r#####"
+version = 7
+
+[bootstrap]
+relayers = ["0x2598c0773e3fa07437de329737d3e1a18f272e8f"]
+relayer = []
+
+[bootstrap.exits.amsterdam]
+address = "0xc9a0ab0f96608b4da489321003070fda0d45f4ac"
+meta = { name = "Amsterdam" }
+path = { hops = 1 }
+gnosis_vpn_server = "172.30.0.1:8000"
+wireguard_server = "172.30.0.1:51820"
+location = "NL"
+"#####
+            .parse::<toml::Table>()
+            .expect("valid TOML");
+
+        let mut wrong = wrong_keys(&table);
+        wrong.sort();
+        assert_eq!(
+            wrong,
+            vec![
+                "bootstrap.exits.amsterdam.location".to_string(),
+                "bootstrap.relayer".to_string()
+            ]
+        );
+    }
+
+    #[test]
     fn geoip_db_is_a_known_key() {
         let table = r#####"
 version = 7
 geoip_db = "/usr/share/gnosisvpn/geoip.mmdb"
+curvy_zk_dir = "/usr/share/gnosisvpn/curvy-zk"
 "#####
             .parse::<toml::Table>()
             .expect("valid TOML");
@@ -2358,25 +2738,39 @@ version = 7
     }
 
     #[test]
-    fn pix_surplus_may_not_exceed_the_threshold() {
-        // Only explicit values can be compared here.
+    fn ping_address_rejects_host_local_targets() {
+        for bad in ["127.0.0.1", "::1", "0.0.0.0", "169.254.1.1", "fe80::1"] {
+            let toml = format!(
+                r#####"
+version = 7
+
+[connection.ping]
+address = "{bad}"
+"#####
+            );
+            assert!(toml::from_str::<Config>(&toml).is_err(), "expected rejection for {bad}");
+        }
+        let ok = r#####"
+version = 7
+
+[connection.ping]
+address = "10.128.0.1"
+"#####;
+        assert!(toml::from_str::<Config>(ok).is_ok());
+    }
+
+    #[test]
+    fn pix_surplus_may_exceed_the_threshold() {
+        // The deployed piz-palu geometry, allowed since hoprnet#8519.
         let toml = r#####"
 version = 7
 
 [connection.pix.dimensions]
-ssa_part_size     = 2
-additional_shares = 3
+num_ssa_parts     = 4096
+ssa_part_size     = 32
+additional_shares = 79
 "#####;
-        assert!(toml::from_str::<Config>(toml).is_err());
-
-        let ok = r#####"
-version = 7
-
-[connection.pix.dimensions]
-ssa_part_size     = 2
-additional_shares = 2
-"#####;
-        assert!(toml::from_str::<Config>(ok).is_ok());
+        assert!(toml::from_str::<Config>(toml).is_ok());
     }
 
     #[test]

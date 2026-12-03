@@ -1,5 +1,8 @@
+use backon::{BackoffBuilder, ExponentialBackoff, ExponentialBuilder};
 use edgli::EdgliInitState;
 use edgli::blokli::IncentiveOperations;
+use edgli::hopr_lib::api::types::internal::protocol::HoprPseudonym;
+use edgli::hopr_lib::api::types::primitive::prelude::ToHex;
 use edgli::hopr_lib::builder::Keypair;
 use futures_util::future::AbortHandle;
 use thiserror::Error;
@@ -11,25 +14,32 @@ use tokio_util::task::TaskTracker;
 use std::collections::{HashMap, HashSet};
 use std::net;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
-use crate::command::{self, Response, RunMode, WorkerCommand};
+use gnosis_vpn_ipc::{self as ipc, Response, RunMode};
+
+use crate::command::{self, WorkerCommand};
 use crate::compat::SafeModule;
 use crate::config::{self, Config};
 use crate::connection;
 use crate::connection::destination::{self, Address, Destination, Destinations, ExitKey, HopRouting};
+use crate::connection::up::StallVerdict;
 use crate::event::{CoreToWorker, RequestToRoot, ResponseFromRoot, RunnerToRoot, WorkerToCore};
 use crate::geoip::{self, GeoIp};
 use crate::hopr::types::SessionClientMetadata;
 use crate::hopr::{self, Hopr, HoprError, config as hopr_config, identity};
+use crate::network_probing::{self, Activity, NetworkProbing, Plan};
 use crate::probe::{self, Probe};
-use crate::route_health::RouteHealth;
+use crate::route_health::{self, RouteHealth};
 use crate::worker_params::{self, WorkerParams};
-use crate::{balance, cowswap, log_output, ticket_stats, wireguard};
+use crate::{balance, cowswap, log_output, wire, wireguard};
 
 mod channel_maintenance;
+mod pix_hold_failures;
 pub(crate) mod runner;
+pub mod startup_issue;
 
+use pix_hold_failures::PixHoldFailures;
 use runner::Results;
 
 enum Responder {
@@ -39,12 +49,16 @@ enum Responder {
 }
 
 const NODE_WXHOPR_WITHDRAW_INTERVAL: Duration = Duration::from_secs(45);
-/// Graph walk cadence while a destination is not routable yet or a target is pending.
+/// Slowest graph walk cadence while a destination is not routable yet or a target is pending.
 const ROUTABILITY_EAGER_INTERVAL: Duration = Duration::from_secs(10);
-/// Graph walk cadence once every destination has settled.
-const ROUTABILITY_LAZY_INTERVAL: Duration = Duration::from_secs(60);
+/// The probing policy is time-driven, and without an app nothing else wakes Core.
+const PROBING_TICK: Duration = Duration::from_secs(5);
 /// What a quick probe reports when discovery moved its exit out from under it.
 const QUICK_PROBE_MOVED: &str = "destination moved while the check was running";
+/// Balance reads while a started node's channel list is still loading.
+const CHANNEL_SETTLE_POLL: Duration = Duration::from_secs(5);
+/// The PIX pool is read from its local ledger, so a payment can show within this.
+const PIX_POOL_POLL: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Error)]
 pub enum Error {
@@ -77,6 +91,8 @@ pub struct Core {
 
     // static data
     worker_params: WorkerParams,
+    /// Mirrors root's killswitch: armed by a successful lockdown, lifted by Disconnect; DNS only works while false.
+    killswitch_armed: bool,
     node_address: Address,
     outgoing_sender: mpsc::Sender<CoreToWorker>,
     incoming_receiver: mpsc::Receiver<WorkerToCore>,
@@ -86,6 +102,7 @@ pub struct Core {
     cancel_node_wxhopr: CancellationToken,
     cancel_on_shutdown: CancellationToken,
     cancel_presafe_queries: CancellationToken,
+    cancel_cached_safe_check: CancellationToken,
     cancel_balances: CancellationToken,
     // Tracks the connection's NepTUN pump task so teardown can wait for it to
     // stop (dropping its TUN fd) before asking root to tear down routing;
@@ -97,29 +114,47 @@ pub struct Core {
     announced_peers_loop_running: bool,
     /// Mirrors root's `probing`: it holds the idle countdown for an explicit probe until we say the probe is gone.
     root_probe_hold: bool,
+    network_probing: NetworkProbing,
+    /// The last plan, for status and to log only changes.
+    probing_plan: Option<Plan>,
 
     // user provided data
     /// The connect id, resolved live - a cached clone goes stale on a discovery tick and cannot outlive a restart.
     target: Option<String>,
+    /// Start of a connect still checking the exit, before its runner reports a phase of its own.
+    target_since: Option<SystemTime>,
 
     // runtime data
     phase: Phase,
-    funding_tool: balance::FundingTool,
     refuel: cowswap::State,
     /// Where the xHOPR permit nonce probe left off; lost on restart.
     refuel_permit_nonce: u64,
     /// Known before the node runs, so the refuel can fund a node that cannot start without gas.
     refuel_safe: Option<Address>,
     incentive_operations: Option<Arc<dyn IncentiveOperations>>,
+    /// Dropping it stops the watch task.
+    ticket_params: Option<edgli::TicketParamsWatcher>,
     hopr: Option<Arc<Hopr>>,
+    /// Aborted when the chain disagrees with the Safe the node is starting with.
+    hopr_runner: Option<tokio::task::JoinHandle<()>>,
     minimum_balance_recommendation: Option<balance::BalanceRecommendation>,
+    // Safe deployment waits on the recommendation, so its failure blocks startup too.
+    minimum_balance_recommendation_issue: Option<ipc::StartupIssue>,
     ideal_balance_recommendation: Option<balance::BalanceRecommendation>,
     capacity_allocations: Option<balance::CapacityAllocations>,
     capacity_reconciler: balance::CapacityReconciler,
+    /// Holds back balances until a started node's channel list has loaded.
+    channel_settle: balance::ChannelSettle,
     balances: Option<balance::Balances>,
+    /// PIX pool read between balance polls, so a payment shows within seconds.
+    pix_pool_read: Option<balance::Balance<balance::WxHOPR>>,
     strategy_handle: Option<AbortHandle>,
     /// Read handle to the strategy reactor's health, paired with `strategy_handle`.
     strategy_state: Option<edgli::StrategyStateHandle>,
+    /// The Curvy PIX pool, paired with `strategy_handle`.
+    pix_pool: Option<hopr::PixPool>,
+    /// Outlives a pool swap: both shields draw from the same Safe.
+    pix_funding: Option<tokio::task::JoinHandle<()>>,
     channel_maintenance: channel_maintenance::Supervisor,
     route_healths: HashMap<ExitKey, RouteHealth>,
     /// The last announced-peers snapshot, so an exit discovered between fetches gets its country at once.
@@ -139,6 +174,13 @@ pub struct Core {
     ongoing_disconnections: Vec<connection::down::Down>,
     pending_unregisters: Vec<PendingUnregister>,
     reconnecting_since: Option<SystemTime>,
+    pix_hold_failures: PixHoldFailures,
+    /// Retry budget of the current connect attempts; reset once connected or on a user disconnect or switch.
+    connect_retries: Option<ExponentialBackoff>,
+    /// What holds the connect up; kept across in-place retries so the count spans them.
+    connect_issue: Option<ipc::ConnectIssue>,
+    /// Bumped on every connection teardown so an already-queued RetryConnect of an older attempt is dropped.
+    connection_generation: u64,
 }
 
 /// A disconnect whose unregister failed; re-run against its own destination snapshot on the next connect to this exit.
@@ -150,29 +192,39 @@ struct PendingUnregister {
 /// Server GC: client_handshake_timeout_s=300 plus a 180 s sweep - older entries are already collected.
 const PENDING_UNREGISTER_TTL: Duration = Duration::from_secs(8 * 60);
 const PUMP_STOP_BUDGET: Duration = Duration::from_secs(5);
+/// Few, short retries: a fresh worker rebuilds the node and costs minutes offline.
+const CONNECT_RETRY_BACKOFF: ExponentialBuilder = ExponentialBuilder::new()
+    .with_min_delay(Duration::from_secs(2))
+    .with_max_delay(Duration::from_secs(10))
+    .with_factor(2.0)
+    .with_jitter()
+    .with_max_times(3);
 
 #[derive(Debug, Clone)]
 enum Phase {
     // initial phase — create the IncentiveOperations handle (Blokli-backed)
     // and determine if a Safe has been deployed for this node
     Initial {
-        last_error: Option<String>,
+        issue: Option<ipc::StartupIssue>,
     },
     /// safe absent or safe deployment error - repeatedly query node balance and safe info
     CheckingSafe {
         node_balance: Querying<balance::PreSafe>,
         query_safe: Querying<Option<SafeModule>>,
-        deploy_safe_error: Option<String>,
+        deploy_safe_issue: Option<ipc::StartupIssue>,
     },
     /// enough funds and no deployed safe - run safe deployment
     DeployingSafe {
         node_balance: Querying<balance::PreSafe>,
         query_safe: Querying<Option<SafeModule>>,
+        // Carried through the attempt so a repeated failure keeps its `since`.
+        previous_issue: Option<ipc::StartupIssue>,
     },
     /// construct edge client
     Starting {
+        safe_module: SafeModule,
         edgli_init_state: Option<EdgliInitState>,
-        last_error: Option<String>,
+        issue: Option<ipc::StartupIssue>,
     },
     /// start edge client
     HoprSyncing,
@@ -190,7 +242,16 @@ enum Phase {
 enum Querying<T> {
     Init,
     Success(T),
-    Error(String),
+    Error(ipc::StartupIssue),
+}
+
+impl<T> Querying<T> {
+    fn issue(&self) -> Option<&ipc::StartupIssue> {
+        match self {
+            Querying::Error(issue) => Some(issue),
+            _ => None,
+        }
+    }
 }
 
 impl Core {
@@ -205,6 +266,7 @@ impl Core {
         // A database that does not open is a broken install, not a reason to run blind.
         let geoip = GeoIp::open(&config.geoip_db)?;
         let cancel_on_shutdown = CancellationToken::new();
+        let history = network_probing::load_history(&worker_params.network_data_dir()).await;
         let mut route_healths = HashMap::new();
         for (key, dest) in config.destinations.iter() {
             route_healths.insert(
@@ -223,6 +285,7 @@ impl Core {
             geoip,
 
             // static data
+            killswitch_armed: worker_params.spawned_armed(),
             worker_params,
             node_address,
             outgoing_sender,
@@ -233,30 +296,40 @@ impl Core {
             cancel_node_wxhopr: cancel_on_shutdown.child_token(),
             cancel_on_shutdown: cancel_on_shutdown.clone(),
             cancel_presafe_queries: cancel_on_shutdown.child_token(),
+            cancel_cached_safe_check: cancel_on_shutdown.child_token(),
             cancel_balances: cancel_on_shutdown.child_token(),
             wg_pump_tasks: TaskTracker::new(),
             cancel_routability: cancel_on_shutdown.child_token(),
             announced_peers_loop_running: false,
             root_probe_hold: false,
+            network_probing: NetworkProbing::new(history),
+            probing_plan: None,
 
             // user provided data
+            target_since: target.as_ref().map(|_| SystemTime::now()),
             target,
 
             // runtime data
-            phase: Phase::Initial { last_error: None },
-            funding_tool: balance::FundingTool::NotStarted,
+            phase: Phase::Initial { issue: None },
             refuel: cowswap::State::Idle,
             refuel_permit_nonce: 0,
             refuel_safe: None,
             hopr: None,
+            hopr_runner: None,
             incentive_operations: None,
+            ticket_params: None,
             minimum_balance_recommendation: None,
+            minimum_balance_recommendation_issue: None,
             ideal_balance_recommendation: None,
             capacity_allocations: None,
             capacity_reconciler: balance::CapacityReconciler::default(),
+            channel_settle: balance::ChannelSettle::new(Instant::now()),
             balances: None,
+            pix_pool_read: None,
             strategy_handle: None,
             strategy_state: None,
+            pix_pool: None,
+            pix_funding: None,
             channel_maintenance: channel_maintenance::Supervisor::default(),
             ongoing_disconnections: Vec::new(),
             pending_unregisters: Vec::new(),
@@ -268,6 +341,10 @@ impl Core {
             next_request_id: 0,
             responders: HashMap::new(),
             reconnecting_since: None,
+            pix_hold_failures: PixHoldFailures::default(),
+            connect_retries: None,
+            connect_issue: None,
+            connection_generation: 0,
         };
         Ok((core, incoming_sender))
     }
@@ -286,14 +363,23 @@ impl Core {
     pub async fn start(mut self) {
         let (results_sender, mut results_receiver) = mpsc::channel(32);
         self.spawn_initial_runner(&results_sender, Duration::ZERO);
+        let mut probing_tick = time::interval(PROBING_TICK);
+        probing_tick.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
         loop {
             tokio::select! {
                 // React to an incoming worker events
-                Some(event) = self.incoming_receiver.recv() => {
+                event = self.incoming_receiver.recv() => {
+                    // Matched here, not in the pattern: the never-ending tick would keep `else` from firing.
+                    let Some(event) = event else {
+                        tracing::warn!("event receiver closed");
+                        break;
+                    };
                     if !self.on_event(event, &results_sender).await {
                         break;
                     }
                     self.sync_root_probe_hold().await;
+                    self.sync_network_probing();
+                    self.sync_pix_deposit_hold();
                 }
 
                 // React to internal results from spawned runner tasks
@@ -302,13 +388,37 @@ impl Core {
                         break;
                     }
                     self.sync_root_probe_hold().await;
+                    self.sync_network_probing();
+                    self.sync_pix_deposit_hold();
                 }
 
-                else => {
-                    tracing::warn!("event receiver closed");
-                    break;
-                }
+                _ = probing_tick.tick() => self.sync_network_probing(),
             }
+        }
+    }
+
+    async fn shut_down(&mut self) {
+        self.phase = Phase::ShuttingDown;
+        // no need to recreate cancellation tokens after shutdown
+        self.cancel_on_shutdown.cancel();
+        // Dropping the probe detaches its session close before hopr aborts the listeners.
+        self.probe.take();
+        if let Some(hopr) = self.hopr.clone() {
+            let shutdown_tracker = TaskTracker::new();
+            if let Some(handle) = self.strategy_handle.take() {
+                self.strategy_state = None;
+                self.pix_pool = None;
+                shutdown_tracker.spawn(async move {
+                    tracing::debug!("aborting strategy task");
+                    handle.abort();
+                });
+            }
+            shutdown_tracker.spawn(async move {
+                tracing::debug!("shutting down hopr");
+                hopr.shutdown().await;
+            });
+            shutdown_tracker.close();
+            shutdown_tracker.wait().await;
         }
     }
 
@@ -318,27 +428,7 @@ impl Core {
         match event {
             WorkerToCore::Shutdown => {
                 tracing::debug!("incoming shutdown request");
-                self.phase = Phase::ShuttingDown;
-                // no need to recreate cancellation tokens after shutdown
-                self.cancel_on_shutdown.cancel();
-                // Dropping the probe detaches its session close before hopr aborts the listeners.
-                self.probe.take();
-                if let Some(hopr) = self.hopr.clone() {
-                    let shutdown_tracker = TaskTracker::new();
-                    if let Some(handle) = self.strategy_handle.take() {
-                        self.strategy_state = None;
-                        shutdown_tracker.spawn(async move {
-                            tracing::debug!("aborting strategy task");
-                            handle.abort();
-                        });
-                    }
-                    shutdown_tracker.spawn(async move {
-                        tracing::debug!("shutting down hopr");
-                        hopr.shutdown().await;
-                    });
-                    shutdown_tracker.close();
-                    shutdown_tracker.wait().await;
-                }
+                self.shut_down().await;
                 false
             }
 
@@ -346,6 +436,7 @@ impl Core {
                 tracing::debug!(?resp, "incoming response from root");
                 match resp {
                     ResponseFromRoot::KillswitchLockdown { request_id, res } => {
+                        self.killswitch_armed |= res.is_ok();
                         if let Some(Responder::Unit(tx)) = self.responders.remove(&request_id) {
                             let _ = tx.send(res).map_err(|_| {
                                 tracing::warn!("responder channel closed for killswitch lockdown response");
@@ -389,6 +480,22 @@ impl Core {
                 true
             }
 
+            WorkerToCore::ForceReconnect => {
+                let active_conn = match self.phase.clone() {
+                    Phase::Connected(conn) => Some(conn),
+                    Phase::Connecting(conn) => Some(conn),
+                    _ => None,
+                };
+                if let Some(conn) = active_conn {
+                    tracing::info!(%conn, "force reconnect triggered by WAN change");
+                    self.reconnecting_since = Some(SystemTime::now());
+                    self.reconnect_in_place(conn, false, results_sender).await;
+                } else {
+                    tracing::debug!(?self.phase, "force reconnect requested but not connected or connecting");
+                }
+                true
+            }
+
             WorkerToCore::WorkerCommand { cmd, resp } => {
                 // Status is polled frequently; keep it at trace to avoid log spam.
                 if matches!(&cmd, WorkerCommand::Status) {
@@ -399,170 +506,166 @@ impl Core {
                 match cmd {
                     WorkerCommand::NerdStats => {
                         tracing::debug!("incoming nerd stats request");
-                        let Some(ops) = self.incentive_operations.clone() else {
-                            let _ = resp.send(Response::nerd_stats(command::NerdStatsResponse {
-                                connection: command::NerdStatsConnection::NoInfo(command::TicketStatsStatus::Waiting),
-                            }));
-                            return true;
+                        let tickets = match &self.ticket_params {
+                            Some(watcher) => ticket_stats_status(watcher.current()),
+                            None => ipc::TicketStatsStatus::Waiting,
                         };
-                        let sender = results_sender.clone();
-                        tokio::spawn(async move {
-                            let ticket_stats_status = match ops.ticket_stats().await {
-                                Ok(ts) => command::TicketStatsStatus::Available(ticket_stats::TicketStats {
-                                    ticket_price: ts.ticket_price,
-                                    winning_probability: ts.winning_probability.into(),
-                                }),
-                                Err(e) => command::TicketStatsStatus::Error(e.to_string()),
-                            };
-                            let _ = sender
-                                .send(Results::NerdStatsTicketStats {
-                                    res: ticket_stats_status,
-                                    resp,
-                                })
-                                .await;
-                        });
+                        let _ = resp.send(Response::NerdStats(Box::new(self.nerd_stats(tickets))));
                     }
 
                     WorkerCommand::Status => {
-                        let _ = resp.send(Response::status(self.build_status()));
+                        let _ = resp.send(Response::Status(Box::new(self.build_status())));
                     }
 
                     WorkerCommand::Destinations => {
-                        let _ = resp.send(Response::Destinations(self.config.destinations.connect_ids()));
+                        let ids = self
+                            .config
+                            .destinations
+                            .connect_ids()
+                            .into_iter()
+                            .map(Into::into)
+                            .collect();
+                        let _ = resp.send(Response::Destinations(ids));
                     }
 
-                    WorkerCommand::Connect(token) => match self.config.destinations.resolve(&token).cloned() {
-                        Ok(dest) => {
-                            self.reconnecting_since = None;
-                            self.abandon_resume(results_sender).await;
-                            let is_already_active = match &self.phase {
-                                Phase::Connected(conn) | Phase::Connecting(conn) => conn.destination.same_exit(&dest),
-                                _ => false,
-                            };
-                            if is_already_active {
-                                let _ = resp.send(Response::connect(command::ConnectResponse::already_connected(
-                                    dest.clone(),
-                                )));
-                            } else if let Some(rh) = self.route_healths.get(&dest.key()) {
-                                if rh.is_unrecoverable() {
-                                    let _ = resp.send(Response::connect(command::ConnectResponse::unable(
-                                        dest.clone(),
-                                        rh.state().clone(),
-                                    )));
-                                } else if rh.is_routable() {
-                                    // Opening the probe is part of connecting; act_on_target sequences it.
-                                    let _ = resp
-                                        .send(Response::connect(command::ConnectResponse::connecting(dest.clone())));
-                                    self.target = Some(dest.connect_id.clone());
-                                    self.act_on_target(results_sender);
+                    WorkerCommand::Connect { destination: token } => {
+                        match self.config.destinations.resolve(token.as_str()).cloned() {
+                            Ok(dest) => {
+                                self.reconnecting_since = None;
+                                self.connect_retries = None;
+                                self.connect_issue = None;
+                                self.abandon_resume(results_sender).await;
+                                let is_already_active = match &self.phase {
+                                    Phase::Connected(conn) | Phase::Connecting(conn) => {
+                                        conn.destination.same_exit(&dest)
+                                    }
+                                    _ => false,
+                                };
+                                if is_already_active {
+                                    let _ = resp.send(Response::Connect(ipc::ConnectResponse::AlreadyConnected {
+                                        destination: command::destination(&dest),
+                                    }));
+                                } else if let Some(rh) = self.route_healths.get(&dest.key()) {
+                                    if rh.is_unrecoverable() {
+                                        let _ = resp.send(Response::Connect(ipc::ConnectResponse::UnableToConnect {
+                                            destination: command::destination(&dest),
+                                            route_health: rh.state().clone(),
+                                        }));
+                                    } else if rh.is_routable() {
+                                        // Opening the probe is part of connecting; act_on_target sequences it.
+                                        let _ = resp.send(Response::Connect(ipc::ConnectResponse::Connecting {
+                                            destination: command::destination(&dest),
+                                        }));
+                                        self.target = Some(dest.connect_id.clone());
+                                        self.target_since = Some(SystemTime::now());
+                                        self.act_on_target(results_sender);
+                                    } else {
+                                        let _ = resp.send(Response::Connect(ipc::ConnectResponse::WaitingToConnect {
+                                            destination: command::destination(&dest),
+                                            route_health: rh.state().clone(),
+                                        }));
+                                        self.target = Some(dest.connect_id.clone());
+                                        self.target_since = Some(SystemTime::now());
+                                    }
                                 } else {
-                                    let _ = resp.send(Response::connect(command::ConnectResponse::waiting(
-                                        dest.clone(),
-                                        rh.state().clone(),
-                                    )));
-                                    self.target = Some(dest.connect_id.clone());
+                                    tracing::warn!(key = %dest.key(), "no route health found for destination - this should not happen");
+                                    let _ = resp.send(Response::Connect(ipc::ConnectResponse::DestinationNotFound));
                                 }
-                            } else {
-                                tracing::warn!(key = %dest.key(), "no route health found for destination - this should not happen");
-                                let _ = resp.send(Response::connect(command::ConnectResponse::destination_not_found()));
+                            }
+                            Err(destination::Unresolved::Ambiguous(ids)) => {
+                                tracing::info!(%token, ?ids, "connect names one exit reached by several paths");
+                                let _ = resp.send(Response::Connect(ipc::ConnectResponse::DestinationAmbiguous {
+                                    candidates: ids.into_iter().map(Into::into).collect(),
+                                }));
+                            }
+                            Err(destination::Unresolved::NotFound) => {
+                                tracing::info!(%token, "cannot connect to destination - not known");
+                                let _ = resp.send(Response::Connect(ipc::ConnectResponse::DestinationNotFound));
                             }
                         }
-                        Err(destination::Unresolved::Ambiguous(ids)) => {
-                            tracing::info!(%token, ?ids, "connect names one exit reached by several paths");
-                            let _ = resp.send(Response::connect(command::ConnectResponse::ambiguous(ids)));
-                        }
-                        Err(destination::Unresolved::NotFound) => {
-                            tracing::info!(%token, "cannot connect to destination - not known");
-                            let _ = resp.send(Response::connect(command::ConnectResponse::destination_not_found()));
-                        }
-                    },
+                    }
 
                     WorkerCommand::Disconnect => {
+                        // Root lifts the killswitch on every disconnect.
+                        self.killswitch_armed = false;
                         self.target = None;
+                        self.target_since = None;
                         self.reconnecting_since = None;
+                        self.connect_retries = None;
+                        self.connect_issue = None;
+                        self.pix_hold_failures = PixHoldFailures::default();
                         self.abandon_resume(results_sender).await;
                         match self.phase.clone() {
                             Phase::Connected(conn) | Phase::Connecting(conn) => {
                                 tracing::info!(current = %conn.destination, "disconnecting");
-                                let _ = resp.send(Response::disconnect(command::DisconnectResponse::new(
-                                    conn.destination.clone(),
-                                )));
+                                let _ = resp.send(Response::Disconnect(ipc::DisconnectResponse::Disconnecting {
+                                    destination: command::destination(&conn.destination),
+                                }));
                             }
                             _ => {
                                 tracing::debug!("no active connection to disconnect");
-                                let _ = resp.send(Response::disconnect(command::DisconnectResponse::not_connected()));
+                                let _ = resp.send(Response::Disconnect(ipc::DisconnectResponse::NotConnected));
                             }
                         }
                         self.act_on_target(results_sender);
                     }
 
-                    WorkerCommand::Probe(token) => {
-                        let response = match self.config.destinations.resolve(&token).cloned() {
+                    WorkerCommand::Probe { destination: token } => {
+                        let response = match self.config.destinations.resolve(token.as_str()).cloned() {
                             Ok(dest) => self.probe_destination(dest, results_sender),
-                            Err(destination::Unresolved::Ambiguous(ids)) => {
-                                command::ProbeResponse::DestinationAmbiguous { connect_ids: ids }
-                            }
-                            Err(destination::Unresolved::NotFound) => command::ProbeResponse::DestinationNotFound,
+                            Err(destination::Unresolved::Ambiguous(ids)) => ipc::ProbeResponse::DestinationAmbiguous {
+                                candidates: ids.into_iter().map(Into::into).collect(),
+                            },
+                            Err(destination::Unresolved::NotFound) => ipc::ProbeResponse::DestinationNotFound,
                         };
                         let _ = resp.send(Response::Probe(response));
                     }
 
-                    WorkerCommand::QuickProbe(token) => match self.config.destinations.resolve(&token).cloned() {
-                        Ok(dest) => self.spawn_quick_probe(dest, resp, results_sender),
-                        Err(destination::Unresolved::Ambiguous(ids)) => {
-                            let _ = resp.send(Response::QuickProbe(
-                                command::QuickProbeResponse::DestinationAmbiguous { connect_ids: ids },
-                            ));
+                    WorkerCommand::QuickProbe { destination: token } => {
+                        match self.config.destinations.resolve(token.as_str()).cloned() {
+                            Ok(dest) => self.spawn_quick_probe(dest, resp, results_sender),
+                            Err(destination::Unresolved::Ambiguous(ids)) => {
+                                let _ =
+                                    resp.send(Response::QuickProbe(ipc::QuickProbeResponse::DestinationAmbiguous {
+                                        candidates: ids.into_iter().map(Into::into).collect(),
+                                    }));
+                            }
+                            Err(destination::Unresolved::NotFound) => {
+                                let _ = resp.send(Response::QuickProbe(ipc::QuickProbeResponse::DestinationNotFound));
+                            }
                         }
-                        Err(destination::Unresolved::NotFound) => {
-                            let _ = resp.send(Response::QuickProbe(command::QuickProbeResponse::DestinationNotFound));
-                        }
-                    },
+                    }
 
                     WorkerCommand::Unprobe => {
                         let response = match self.probe.as_ref() {
                             None => {
                                 self.root_probe_hold = false;
-                                command::UnprobeResponse::NotProbing
+                                ipc::UnprobeResponse::NotProbing
                             }
-                            Some(p) if self.probe_in_use(p.destination()) => {
-                                command::UnprobeResponse::in_use(p.destination().clone())
-                            }
+                            Some(p) if self.probe_in_use(p.destination()) => ipc::UnprobeResponse::InUse {
+                                destination: command::destination(p.destination()),
+                            },
                             Some(p) => {
                                 let destination = p.destination().clone();
                                 self.stop_probe();
                                 self.root_probe_hold = false;
-                                command::UnprobeResponse::closing(destination)
+                                ipc::UnprobeResponse::Closing {
+                                    destination: command::destination(&destination),
+                                }
                             }
                         };
                         let _ = resp.send(Response::Unprobe(response));
                     }
 
+                    WorkerCommand::ProbingBoost => {
+                        self.network_probing.boost(Instant::now());
+                        let _ = resp.send(Response::ProbingBoost);
+                    }
+
+                    WorkerCommand::FundPixPool { amount } => self.spawn_fund_pix_pool(amount, resp),
+
                     WorkerCommand::Balance => {
-                        let result = match (&self.hopr, &self.balances) {
-                            (Some(hopr), Some(balances)) => {
-                                let funding_status =
-                                    match (&self.ideal_balance_recommendation, &self.capacity_allocations) {
-                                        (Some(ideal), Some(allocs)) => Some(balance::to_funding_status(
-                                            *ideal,
-                                            allocs,
-                                            balances.node_xdai,
-                                            balances.safe_wxhopr,
-                                        )),
-                                        _ => None,
-                                    };
-                                Ok(command::BalanceResponse::build(
-                                    &hopr.info(),
-                                    balances,
-                                    &self.config.destinations,
-                                    self.capacity_allocations.as_ref(),
-                                    self.ideal_balance_recommendation,
-                                    funding_status,
-                                ))
-                            }
-                            _ => Err("balance data not yet available".to_string()),
-                        };
-                        let _ = resp.send(Response::Balance(result));
+                        let _ = resp.send(Response::Balance(self.balance_response()));
                     }
 
                     WorkerCommand::Telemetry => {
@@ -574,51 +677,6 @@ impl Core {
                             }
                         };
                         let _ = resp.send(Response::Telemetry(res));
-                    }
-
-                    WorkerCommand::ForceReconnect => {
-                        let active_conn = match self.phase.clone() {
-                            Phase::Connected(conn) => Some(conn),
-                            Phase::Connecting(conn) => Some(conn),
-                            _ => None,
-                        };
-                        if let Some(conn) = active_conn {
-                            tracing::info!(%conn, "force reconnect triggered by WAN change");
-                            self.reconnecting_since = Some(SystemTime::now());
-                            self.reconnect_in_place(conn, false, results_sender).await;
-                        } else {
-                            tracing::debug!(?self.phase, "force reconnect requested but not connected or connecting");
-                        }
-                        let _ = resp.send(Response::ForceReconnectAcknowledged);
-                    }
-
-                    WorkerCommand::FundingTool(secret) => {
-                        let in_presafe_phase = matches!(self.phase, Phase::CheckingSafe { .. });
-                        let rerun_allowed = self.worker_params.allow_funding_tool_rerun();
-                        // cooldown only gates reruns; without the flag, a completed run stays Done forever
-                        let cooldown_remaining =
-                            rerun_allowed.then(|| self.funding_tool.cooldown_remaining()).flatten();
-
-                        let response = if !(in_presafe_phase || rerun_allowed) {
-                            command::FundingToolResponse::WrongPhase
-                        } else if let Some(remaining) = cooldown_remaining {
-                            command::FundingToolResponse::Cooldown(remaining)
-                        } else {
-                            match &self.funding_tool {
-                                balance::FundingTool::InProgress => command::FundingToolResponse::InProgress,
-                                balance::FundingTool::CompletedSuccess(_) if !rerun_allowed => {
-                                    command::FundingToolResponse::Done
-                                }
-                                balance::FundingTool::NotStarted
-                                | balance::FundingTool::CompletedError(_)
-                                | balance::FundingTool::CompletedSuccess(_) => {
-                                    self.funding_tool = balance::FundingTool::InProgress;
-                                    self.spawn_funding_runner(secret, results_sender);
-                                    command::FundingToolResponse::Started
-                                }
-                            }
-                        };
-                        let _ = resp.send(Response::funding_tool(response));
                     }
                 }
                 true
@@ -632,14 +690,13 @@ impl Core {
         tracing::debug!(%results, phase = ?self.phase, "on runner results");
         match results {
             Results::IncentiveOperations { res } => {
-                if !self.on_results_incentive_operations(res, results_sender).await {
-                    return false;
-                }
+                self.on_results_incentive_operations(res, results_sender).await;
             }
-            Results::IncentiveOperationsRetry { error } => {
-                if matches!(self.phase, Phase::Initial { .. }) {
+            Results::IncentiveOperationsRetry { kind, message } => {
+                if let Phase::Initial { issue } = &self.phase {
+                    let since = issue.as_ref().map_or_else(SystemTime::now, |issue| issue.since);
                     self.phase = Phase::Initial {
-                        last_error: Some(error),
+                        issue: Some(ipc::StartupIssue { kind, message, since }),
                     };
                 }
             }
@@ -650,11 +707,20 @@ impl Core {
                 tracing::warn!(%error, "exit node discovery failed - retrying");
                 self.spawn_exit_node_discovery_runner(results_sender, Duration::from_secs(30));
             }
+            Results::TicketParams { res } => match res {
+                Ok(watcher) => self.ticket_params = Some(watcher),
+                Err(err) => {
+                    tracing::warn!(%err, "ticket parameter watch failed - retrying");
+                    self.spawn_ticket_params_runner(results_sender, Duration::from_secs(30));
+                }
+            },
             Results::HoprConstruction(edgli_state) => {
-                if matches!(self.phase, Phase::Starting { .. }) {
+                if let Phase::Starting { safe_module, issue, .. } = &self.phase {
+                    // Progress within an attempt isn't recovery; only a started node clears the issue.
                     self.phase = Phase::Starting {
+                        safe_module: safe_module.clone(),
                         edgli_init_state: Some(edgli_state),
-                        last_error: None,
+                        issue: issue.clone(),
                     };
                 } else {
                     tracing::warn!(?self.phase, "hopr construction result received in unexpected phase");
@@ -664,11 +730,16 @@ impl Core {
                 Ok(rec) => {
                     tracing::info!(?rec, "received minimum balance recommendation");
                     self.minimum_balance_recommendation = Some(rec);
+                    self.minimum_balance_recommendation_issue = None;
                     // safe deployment may be waiting on this recommendation
                     self.trigger_deploy_safe(results_sender);
                 }
                 Err(err) => {
                     tracing::error!(?err, "failed to fetch minimum balance recommendation - retrying");
+                    self.minimum_balance_recommendation_issue = Some(startup_issue::failed(
+                        self.minimum_balance_recommendation_issue.as_ref(),
+                        &err,
+                    ));
                     self.spawn_minimum_balance_recommendation_runner(results_sender, Duration::from_secs(10));
                 }
             },
@@ -685,10 +756,24 @@ impl Core {
             },
             Results::CapacityAllocations { res } => match res {
                 Ok(caps) => {
+                    let now = Instant::now();
+                    let channels = caps.channels();
+                    let count = channels.len();
+                    let was_settled = self.channel_settle.is_settled(now);
+                    self.channel_settle.observe(channels);
+                    let settled = self.channel_settle.is_settled(now);
+                    if settled && !was_settled {
+                        tracing::info!(channels = count, "channel list loaded - publishing balances");
+                    }
                     let caps = self.capacity_reconciler.reconcile(caps);
                     tracing::info!(%caps, "received capacity allocations");
                     self.capacity_allocations = Some(caps);
-                    self.spawn_capacity_allocations_runner(results_sender, Duration::from_secs(60));
+                    let next_read = if settled {
+                        Duration::from_secs(60)
+                    } else {
+                        CHANNEL_SETTLE_POLL
+                    };
+                    self.spawn_capacity_allocations_runner(results_sender, next_read);
                 }
                 Err(err) => {
                     tracing::warn!(?err, "failed to fetch capacity allocations - retrying");
@@ -700,18 +785,33 @@ impl Core {
                     tracing::info!(%balances, "received balances from hopr");
                     self.trigger_refuel(balances.node_xdai, results_sender);
                     self.balances = Some(balances);
-                    self.spawn_balances_runner(results_sender, Duration::from_secs(60));
+                    // Re-read while the channel list loads, so the first released balances see it.
+                    let next_read = if self.channel_settle.is_settled(Instant::now()) {
+                        Duration::from_secs(60)
+                    } else {
+                        CHANNEL_SETTLE_POLL
+                    };
+                    self.spawn_balances_runner(results_sender, next_read);
                 }
                 Err(err) => {
                     tracing::error!(?err, "failed to fetch balances from hopr - retrying");
                     self.spawn_balances_runner(results_sender, Duration::from_secs(10));
                 }
             },
+            Results::PixPoolFunds { res } => {
+                match res {
+                    Ok(funds) => self.pix_pool_read = Some(funds),
+                    Err(err) => tracing::debug!(%err, "failed to read the PIX pool between balance polls"),
+                }
+                self.spawn_pix_pool_runner(results_sender, PIX_POOL_POLL);
+            }
 
             Results::NodeBalance { res } => self.on_results_node_balance(res, results_sender).await,
             Results::QuerySafe { res } => self.on_results_query_safe(res, results_sender).await,
+            Results::CachedSafeChecked { chain_safe } => {
+                self.on_results_cached_safe_checked(chain_safe, results_sender).await
+            }
             Results::DeploySafe { res } => self.on_results_deploy_safe(res, results_sender).await,
-            Results::FundingTool { res } => self.on_results_funding_tool(res),
             Results::Refuel { res } => self.on_results_refuel(res),
 
             Results::PersistSafe { res, safe_module } => match res {
@@ -724,21 +824,28 @@ impl Core {
                 }
             },
 
-            Results::Hopr { res, safe_module } => match res {
-                Ok(hopr) => {
-                    tracing::info!("hopr runner started successfully");
-                    self.phase = Phase::HoprSyncing;
-                    self.hopr = Some(Arc::new(hopr));
-                    self.spawn_node_wxhopr_withdraw_runner(results_sender, Duration::ZERO);
-                    self.try_start_reactor(results_sender).await;
-                    self.spawn_strategy_sample_runner(results_sender, Duration::ZERO);
-                    self.spawn_wait_for_running(results_sender, Duration::from_secs(1));
+            Results::Hopr { res } => {
+                self.hopr_runner = None;
+                self.cancel_cached_safe_check.cancel();
+                self.cancel_cached_safe_check = self.cancel_on_shutdown.child_token();
+                match res {
+                    Ok(hopr) => {
+                        tracing::info!("hopr runner started successfully");
+                        self.phase = Phase::HoprSyncing;
+                        self.hopr = Some(Arc::new(hopr));
+                        self.spawn_node_wxhopr_withdraw_runner(results_sender, Duration::ZERO);
+                        self.try_start_reactor(results_sender).await;
+                        self.spawn_strategy_sample_runner(results_sender, Duration::ZERO);
+                        self.spawn_wait_for_running(results_sender, Duration::from_secs(1));
+                    }
+                    Err(err) => {
+                        // Safety net when the cached safe check never got an answer.
+                        tracing::error!(?err, "hopr runner failed to start - re-checking safe on chain");
+                        self.set_aside_cached_safe().await;
+                        self.check_safe_on_chain(results_sender);
+                    }
                 }
-                Err(err) => {
-                    tracing::error!(?err, "hopr runner failed to start - trying again in 10 seconds");
-                    self.retry_hopr_runner(err.to_string(), safe_module, results_sender, Duration::from_secs(10));
-                }
-            },
+            }
 
             // The runner retries indefinitely so res is always Ok; log just in case.
             Results::NodeWxhoprWithdraw { res } => {
@@ -771,6 +878,7 @@ impl Core {
             },
 
             Results::Routability { map } => {
+                let was_any_routable = self.route_healths.values().any(|rh| rh.is_routable());
                 let mut became_routable = false;
                 for (key, walked) in map {
                     if let Some(rh) = self.route_healths.get_mut(&key) {
@@ -780,6 +888,12 @@ impl Core {
                         }
                     }
                 }
+                let is_any_routable = self.route_healths.values().any(|rh| rh.is_routable());
+                if is_any_routable && !was_any_routable {
+                    tracing::info!("exit routable - probing allowed");
+                } else if was_any_routable && !is_any_routable {
+                    tracing::info!("no exit routable - probing paused");
+                }
                 if became_routable && self.target.is_some() {
                     self.act_on_target(results_sender);
                 }
@@ -788,10 +902,16 @@ impl Core {
                     .values()
                     .any(|rh| !rh.is_routable() && !rh.is_unrecoverable());
                 let target_pending = self.target.is_some() && !matches!(self.phase, Phase::Connected(_));
+                // Before the first plan edgli probes at its default, High.
+                let level = self
+                    .probing_plan
+                    .as_ref()
+                    .map_or(ipc::ProbingLevel::High, |plan| plan.level);
+                let paced = network_probing::walk_interval(level);
                 let delay = if settling || target_pending {
-                    ROUTABILITY_EAGER_INTERVAL
+                    paced.min(ROUTABILITY_EAGER_INTERVAL)
                 } else {
-                    ROUTABILITY_LAZY_INTERVAL
+                    paced
                 };
                 self.spawn_routability_runner(results_sender, delay);
             }
@@ -801,13 +921,14 @@ impl Core {
                 match self.phase.clone() {
                     Phase::Connecting(mut conn) => match evt {
                         connection::up::Event::Progress(e) => {
+                            if self.connect_issue.as_ref().is_some_and(|issue| e.resolves(issue.kind)) {
+                                self.connect_issue = None;
+                            }
                             conn.connect_progress(*e);
                             self.phase = Phase::Connecting(conn);
                         }
                         connection::up::Event::Setback(e) => {
-                            if let Some(rh) = self.route_healths.get_mut(&conn.destination.key()) {
-                                rh.with_error(e.to_string());
-                            }
+                            self.note_connect_issue(e.issue(), e.message());
                         }
                     },
                     phase => {
@@ -833,16 +954,19 @@ impl Core {
                 }
             }
 
-            Results::ConnectionResult { res } => match (res, self.phase.clone()) {
+            Results::ConnectionResult { res } => match (fail_on_pump_exit(res, &self.phase), self.phase.clone()) {
                 (Ok(_session), Phase::Connecting(mut conn)) => {
                     tracing::info!(%conn, "connection established successfully");
                     self.reconnecting_since = None;
+                    self.connect_retries = None;
+                    self.connect_issue = None;
                     conn.connected();
                     self.phase = Phase::Connected(conn.clone());
+                    self.remember_connected(conn.destination.key()).await;
                     let route = format!(
                         "{}({})",
                         conn.destination.pretty_print_path(),
-                        log_output::address(&conn.destination.address)
+                        wire::address(&conn.destination.address).short()
                     );
                     log_output::print_session_established(route.as_str());
                     // A spliced session has no local listener to poll; the pump task
@@ -855,18 +979,52 @@ impl Core {
                 (Ok(_), phase) => {
                     tracing::warn!(?phase, "unawaited connection established successfully");
                 }
-                (Err(err), Phase::Connecting(conn)) => {
+                (Err(connection::up::Error::GvpnClient(err)), Phase::Connecting(conn)) if err.is_listener_gone() => {
+                    tracing::warn!(error = ?err, %conn, "probe session listener gone during registration - replacing the probe and restarting the attempt");
+                    self.note_connect_issue(
+                        ipc::ConnectIssueKind::RegistrationFailed { reason: err.failure() },
+                        connection::up::root_cause(&err),
+                    );
+                    // Replaced even if a disconnect still unregisters over it: that session is dead for everyone.
+                    let requested = self
+                        .probe
+                        .as_ref()
+                        .is_some_and(|p| p.key() == conn.destination.key() && p.is_requested());
+                    self.start_probe(&conn.destination, requested, results_sender);
+                    self.reconnect_in_place(conn, true, results_sender).await;
+                }
+                (Err(err), Phase::Connecting(mut conn)) => {
                     tracing::error!(?err, %conn, "connection failed");
-                    self.reconnecting_since = None;
-                    if let Some(rh) = self.route_healths.get_mut(&conn.destination.key()) {
-                        rh.with_error(err.to_string());
-                    }
+                    // Holds deposits through the retry delay: the failed attempt's session no longer needs paying.
+                    self.close_relayer_sidecar(&conn);
+                    conn.relayer_sidecar = None;
+                    self.phase = Phase::Connecting(conn.clone());
+                    let (error, issue) = match &conn.pump_exit {
+                        Some(exit) => (
+                            format!("wg pump exited: {}", exit.reason),
+                            pump_exit_issue(&conn.phase.1),
+                        ),
+                        None => (err.message(), err.issue()),
+                    };
+                    self.note_connect_issue(issue, error);
                     // By identity: a dropped target must still restart the worker, not stick in Connecting.
                     let failed_the_target = self.target.as_deref() == Some(conn.destination.connect_id.as_str());
-                    if failed_the_target {
-                        tracing::info!(id = %conn.destination.connect_id, "restarting connection worker process due to final connection error");
-                        return false;
+                    if !failed_the_target {
+                        self.reconnecting_since = None;
+                        return true;
                     }
+                    let delay = self
+                        .connect_retries
+                        .get_or_insert_with(|| CONNECT_RETRY_BACKOFF.build())
+                        .next();
+                    let Some(delay) = delay else {
+                        tracing::info!(id = %conn.destination.connect_id, "restarting connection worker process due to final connection error");
+                        self.reconnecting_since = None;
+                        return false;
+                    };
+                    // Stays Connecting until the retry fires, so act_on_target leaves it alone and a switch cancels the timer.
+                    tracing::warn!(id = %conn.destination.connect_id, ?delay, "connection failed - retrying in place");
+                    self.spawn_connect_retry(results_sender, delay);
                 }
                 (Err(err), phase) => {
                     tracing::warn!(%err, ?phase, "connection failed in unexpecting state");
@@ -903,17 +1061,27 @@ impl Core {
                 self.act_on_target(results_sender);
             }
 
-            Results::WgPumpExited { reason, device_lost } => match self.phase.clone() {
+            Results::WgPumpExited {
+                reason,
+                device_lost,
+                generation,
+            } => match self.phase.clone() {
+                _ if generation != self.connection_generation => {
+                    tracing::warn!(generation, current = self.connection_generation, %reason, "dropping pump exit of a replaced attempt");
+                }
                 Phase::Connected(conn) => {
                     tracing::warn!(%conn, %reason, device_lost, "wg pump exited - reconnecting");
                     self.reconnecting_since = Some(SystemTime::now());
                     self.reconnect_in_place(conn, !device_lost, results_sender).await;
                 }
+                Phase::Connecting(mut conn) => {
+                    // The runner reports next; its ConnectionResult fails the attempt on this.
+                    tracing::warn!(%conn, %reason, device_lost, "wg pump exited while connecting");
+                    conn.pump_exit = Some(connection::up::PumpExit { reason, device_lost });
+                    self.phase = Phase::Connecting(conn);
+                }
                 phase => {
-                    // During Connecting the runner's own tunnel ping verification
-                    // surfaces the failure; in any other phase the connection is
-                    // already being torn down.
-                    tracing::debug!(?phase, %reason, "wg pump exited outside an established connection");
+                    tracing::debug!(?phase, %reason, "wg pump exited outside a connection - already torn down");
                 }
             },
 
@@ -923,7 +1091,8 @@ impl Core {
                     let failures = conn.tunnel_ping_result(rtt, max_rtt);
                     self.phase = Phase::Connected(conn.clone());
                     let max = self.config.connection.health_check_intervals.tunnel_ping_max_failures;
-                    if failures >= max {
+                    // The exit's PIX gate swallows in-tunnel pings too; the stall verdict decides during a hold.
+                    if failures >= max && !conn.payment_held() {
                         tracing::warn!(%conn, failures, "tunnel ping exceeded max failures - reconnecting");
                         self.reconnecting_since = Some(SystemTime::now());
                         self.reconnect_in_place(conn, true, results_sender).await;
@@ -938,11 +1107,69 @@ impl Core {
                 }
                 Phase::Connected(mut conn) => {
                     let stall = conn.record_wg_stats(sample);
+                    let main_session_id = conn
+                        .ping_session
+                        .as_ref()
+                        .and_then(|(_, session)| session.active_clients.first().cloned());
+                    let pix_chunks = self.hopr.as_ref().map(|hopr| hopr.pix_chunks().clone());
+                    let awaiting_payment = match (&pix_chunks, &main_session_id) {
+                        (Some(chunks), Some(id)) => chunks.awaiting_payment(id),
+                        _ => false,
+                    };
+                    // A scrape per sample, but only during a stall that a payment might explain.
+                    let surbs_consumed = match (&pix_chunks, &main_session_id) {
+                        (Some(chunks), Some(id)) if awaiting_payment && !stall.is_zero() => chunks.surbs_consumed(id),
+                        _ => None,
+                    };
+                    let (unpaid, has_refused) = match (&pix_chunks, &main_session_id) {
+                        (Some(chunks), Some(id)) => chunks.payment_outcome(id),
+                        _ => (None, false),
+                    };
+                    let end_hold_for =
+                        self.pix_hold_failures
+                            .end_hold_for(&conn.destination.key(), unpaid, has_refused);
+                    let verdict =
+                        conn.judge_stall(stall, awaiting_payment, surbs_consumed, end_hold_for, SystemTime::now());
                     self.phase = Phase::Connected(conn.clone());
-                    if stall >= connection::up::COUNTER_STALL_RECONNECT {
-                        tracing::warn!(%conn, ?stall, "inbound counters stalled - reconnecting");
-                        self.reconnecting_since = Some(SystemTime::now());
-                        self.reconnect_in_place(conn, true, results_sender).await;
+                    let session_id = main_session_id.unwrap_or_default();
+                    if verdict == StallVerdict::HoldStarted {
+                        self.pix_hold_failures.hold_started();
+                    }
+                    if matches!(verdict, StallVerdict::HoldStarted | StallVerdict::Held)
+                        && let Some(reason) = unpaid
+                        && end_hold_for.is_none()
+                        && self.pix_hold_failures.note_retained_failure()
+                    {
+                        tracing::warn!(%conn, %session_id, %reason, "PIX deposit will not be paid - keeping the hold until the exit closes the session");
+                    }
+                    match verdict {
+                        StallVerdict::Fine | StallVerdict::Held => {}
+                        StallVerdict::HoldStarted => {
+                            tracing::info!(%conn, %session_id, ?stall, ?surbs_consumed, "inbound stalled while the exit awaits PIX payment - holding");
+                        }
+                        StallVerdict::HoldResumed { held_for } => {
+                            self.pix_hold_failures.hold_resumed(conn.destination.key());
+                            if let Some(chunks) = &pix_chunks {
+                                chunks.confirm(&session_id);
+                            }
+                            tracing::info!(%conn, %session_id, ?held_for, "inbound resumed after PIX payment hold");
+                        }
+                        StallVerdict::HoldBroken { held_for } => {
+                            tracing::warn!(%conn, %session_id, ?held_for, ?stall, "exit went silent during PIX payment hold - reconnecting");
+                            self.reconnecting_since = Some(SystemTime::now());
+                            self.reconnect_in_place(conn, true, results_sender).await;
+                        }
+                        StallVerdict::HoldFailed { held_for, reason } => {
+                            self.pix_hold_failures.record_failed(conn.destination.key());
+                            tracing::warn!(%conn, %session_id, ?held_for, %reason, "PIX deposit failed during payment hold - reconnecting");
+                            self.reconnecting_since = Some(SystemTime::now());
+                            self.reconnect_in_place(conn, true, results_sender).await;
+                        }
+                        StallVerdict::Reconnect => {
+                            tracing::warn!(%conn, ?stall, "inbound counters stalled - reconnecting");
+                            self.reconnecting_since = Some(SystemTime::now());
+                            self.reconnect_in_place(conn, true, results_sender).await;
+                        }
                     }
                 }
                 phase => {
@@ -963,17 +1190,21 @@ impl Core {
             },
 
             Results::ConnectionRequestToRoot(respondable_request) => match respondable_request {
-                RunnerToRoot::KillswitchLockdown {
-                    peer_ips,
-                    interface,
-                    resp,
-                } => {
+                RunnerToRoot::KillswitchLockdown { peer_ips, tunnel, resp } => {
+                    // Last chance before DNS closes: edgli keeps its spawn-time address, so only a new worker follows a move.
+                    let resolve_timeout = self.config.blokli.resolve_timeout;
+                    if !self.killswitch_armed && self.worker_params.blokli_moved(resolve_timeout).await {
+                        tracing::info!("blokli moved - exiting so root restarts the worker on the new address");
+                        self.shut_down().await;
+                        return false;
+                    }
                     let request_id = self.next_request_id();
                     self.responders.insert(request_id, Responder::Unit(resp));
                     let request = RequestToRoot::KillswitchLockdown {
                         request_id,
                         peer_ips,
-                        interface,
+                        blokli_ip: self.worker_params.blokli_ip(),
+                        tunnel,
                     };
                     let _ = self.outgoing_sender.send(CoreToWorker::RequestToRoot(request)).await;
                 }
@@ -993,6 +1224,7 @@ impl Core {
                         mtu,
                         dns,
                         peer_ips,
+                        blokli_ip: self.worker_params.blokli_ip(),
                     };
                     let _ = self.outgoing_sender.send(CoreToWorker::RequestToRoot(request)).await;
                 }
@@ -1033,14 +1265,25 @@ impl Core {
                 let key = probe.key();
                 let was_ready = probe.ready_session().is_some();
                 let reopening = matches!(event, probe::Event::Reopening { .. });
+                let failed = matches!(event, probe::Event::OpenFailed { .. } | probe::Event::Failed { .. });
                 if let probe::Event::Version { versions, .. } = &event
                     && let Some(rh) = self.route_healths.get_mut(&key)
                 {
-                    rh.apply_api_versions(&versions.versions);
+                    rh.apply_api_versions(&versions.api);
                 }
                 probe.apply(event);
                 let is_ready = probe.ready_session().is_some();
+                let failure = probe.last_error().filter(|_| failed).map(str::to_owned);
+                let target_waits = self.target_key() == Some(key) && self.checking_exit();
+                if let Some(error) = failure
+                    && target_waits
+                {
+                    self.note_connect_issue(ipc::ConnectIssueKind::ExitUnreachable, error);
+                }
                 if !was_ready && is_ready {
+                    if target_waits {
+                        self.connect_issue = None;
+                    }
                     self.act_on_target(results_sender);
                 }
                 // A connection still registering holds a bound_host that just died; restart in place so its key and device survive.
@@ -1056,6 +1299,22 @@ impl Core {
 
             Results::RetryReactor => {
                 self.try_start_reactor(results_sender).await;
+            }
+
+            Results::RetryConnect { generation } => {
+                if generation != self.connection_generation {
+                    tracing::warn!(generation, current = self.connection_generation, phase = ?self.phase, "dropping connect retry of a replaced attempt");
+                    return true;
+                }
+                match self.phase.clone() {
+                    Phase::Connecting(conn) if self.target.as_deref() == Some(conn.destination.connect_id.as_str()) => {
+                        let device_lost = conn.pump_exit.as_ref().is_some_and(|exit| exit.device_lost);
+                        self.reconnect_in_place(conn, !device_lost, results_sender).await;
+                    }
+                    phase => {
+                        tracing::debug!(?phase, target = ?self.target, "dropping connect retry - target moved on");
+                    }
+                }
             }
 
             Results::StrategySampleTick => {
@@ -1090,59 +1349,34 @@ impl Core {
                     None => drop(session),
                 }
             }
-
-            Results::NerdStatsTicketStats {
-                res: ticket_stats_status,
-                resp,
-            } => match &self.phase {
-                Phase::Connecting(conn) => {
-                    let bridge = self.probe_session_for(conn);
-                    let telemetry = nerd_stats_telemetry(conn, bridge);
-                    let conn_stats =
-                        command::ConnStats::from_conn(conn, self.node_address, telemetry.as_deref(), bridge);
-                    let _ = resp.send(Response::nerd_stats(command::NerdStatsResponse {
-                        connection: command::NerdStatsConnection::Connecting(ticket_stats_status, conn_stats),
-                    }));
-                }
-                Phase::Connected(conn) => {
-                    let bridge = self.probe_session_for(conn);
-                    let telemetry = nerd_stats_telemetry(conn, bridge);
-                    let conn_stats =
-                        command::ConnStats::from_conn(conn, self.node_address, telemetry.as_deref(), bridge);
-                    let _ = resp.send(Response::nerd_stats(command::NerdStatsResponse {
-                        connection: command::NerdStatsConnection::Connected(ticket_stats_status, conn_stats),
-                    }));
-                }
-                _ => {
-                    let _ = resp.send(Response::nerd_stats(command::NerdStatsResponse {
-                        connection: command::NerdStatsConnection::NoInfo(ticket_stats_status),
-                    }));
-                }
-            },
         };
         return true;
     }
 
-    // Returns false to signal core exit, which lets root restart the worker.
     async fn on_results_incentive_operations(
         &mut self,
         res: Result<Arc<dyn IncentiveOperations>, runner::Error>,
         results_sender: &mpsc::Sender<Results>,
-    ) -> bool {
+    ) {
         match res {
             Ok(incentive_operations) => {
                 tracing::info!("incentive operations handle created successfully");
                 self.incentive_operations = Some(incentive_operations);
                 self.spawn_minimum_balance_recommendation_runner(results_sender, Duration::ZERO);
                 self.determine_next_phase_from_safe_disk_query(results_sender).await;
-                true
             }
             Err(err) => {
+                // Retrying in place keeps the issue's `since`; a worker restart would reset it.
                 tracing::error!(
                     ?err,
-                    "failed to create incentive operations handle after all retries - restarting core"
+                    "failed to create incentive operations handle after all retries - trying again in 10 seconds"
                 );
-                false
+                if let Phase::Initial { issue } = &self.phase {
+                    self.phase = Phase::Initial {
+                        issue: Some(startup_issue::failed(issue.as_ref(), &err)),
+                    };
+                }
+                self.spawn_initial_runner(results_sender, Duration::from_secs(10));
             }
         }
     }
@@ -1158,14 +1392,14 @@ impl Core {
                 Phase::CheckingSafe {
                     node_balance: _,
                     query_safe,
-                    deploy_safe_error,
+                    deploy_safe_issue,
                 },
             ) => {
                 tracing::info!(%presafe, "on presafe node balance");
                 self.phase = Phase::CheckingSafe {
                     node_balance: Querying::Success(presafe.clone()),
                     query_safe,
-                    deploy_safe_error,
+                    deploy_safe_issue,
                 };
                 // trigger retry - will be canceled if safe deployment starts
                 self.spawn_node_balance_runner(results_sender, Duration::from_secs(10));
@@ -1174,16 +1408,16 @@ impl Core {
             (
                 Err(err),
                 Phase::CheckingSafe {
-                    node_balance: _,
+                    node_balance: previous_balance,
                     query_safe,
-                    deploy_safe_error,
+                    deploy_safe_issue,
                 },
             ) => {
                 tracing::error!(?err, "failed to fetch presafe node balance - retrying");
                 self.phase = Phase::CheckingSafe {
-                    node_balance: Querying::Error(err.to_string()),
+                    node_balance: Querying::Error(startup_issue::failed(previous_balance.issue(), &err)),
                     query_safe,
-                    deploy_safe_error,
+                    deploy_safe_issue,
                 };
                 self.spawn_node_balance_runner(results_sender, Duration::from_secs(10));
             }
@@ -1224,14 +1458,14 @@ impl Core {
                 Phase::CheckingSafe {
                     node_balance,
                     query_safe: _,
-                    deploy_safe_error,
+                    deploy_safe_issue,
                 },
             ) => {
                 tracing::info!("found no deployed safe module");
                 self.phase = Phase::CheckingSafe {
                     node_balance,
                     query_safe: Querying::Success(None),
-                    deploy_safe_error,
+                    deploy_safe_issue,
                 };
                 // trigger retry - will be canceled if safe deployment starts
                 self.spawn_query_safe_runner(results_sender, Duration::from_secs(10));
@@ -1241,15 +1475,15 @@ impl Core {
                 Err(err),
                 Phase::CheckingSafe {
                     node_balance,
-                    query_safe: _,
-                    deploy_safe_error,
+                    query_safe: previous_query,
+                    deploy_safe_issue,
                 },
             ) => {
                 tracing::error!(?err, "failed to query safe module - retrying");
                 self.phase = Phase::CheckingSafe {
                     node_balance,
-                    query_safe: Querying::Error(err.to_string()),
-                    deploy_safe_error,
+                    query_safe: Querying::Error(startup_issue::failed(previous_query.issue(), &err)),
+                    deploy_safe_issue,
                 };
                 self.spawn_query_safe_runner(results_sender, Duration::from_secs(10));
             }
@@ -1277,13 +1511,14 @@ impl Core {
                 Phase::DeployingSafe {
                     node_balance,
                     query_safe,
+                    previous_issue,
                 },
             ) => {
                 tracing::error!(?err, "failed to deploy safe module - retrying from balance check");
                 self.phase = Phase::CheckingSafe {
                     node_balance,
                     query_safe,
-                    deploy_safe_error: Some(err.to_string()),
+                    deploy_safe_issue: Some(startup_issue::failed(previous_issue.as_ref(), &err)),
                 };
                 self.spawn_node_balance_runner(results_sender, Duration::from_secs(10));
                 self.spawn_query_safe_runner(results_sender, Duration::from_secs(10));
@@ -1292,14 +1527,6 @@ impl Core {
                 tracing::warn!(?res, ?phase, "ignoring deploy safe result in unexpected phase");
             }
         }
-    }
-
-    fn on_results_funding_tool(&mut self, res: Result<Option<String>, runner::Error>) {
-        self.funding_tool = match res {
-            Ok(None) => balance::FundingTool::CompletedSuccess(SystemTime::now()),
-            Ok(Some(reason)) => balance::FundingTool::CompletedError(reason),
-            Err(err) => balance::FundingTool::CompletedError(err.to_string()),
-        };
     }
 
     fn on_results_refuel(&mut self, res: Result<cowswap::Outcome, cowswap::Error>) {
@@ -1376,7 +1603,7 @@ impl Core {
         if let Phase::CheckingSafe {
             node_balance: Querying::Success(presafe),
             query_safe: Querying::Success(None),
-            deploy_safe_error: _,
+            deploy_safe_issue,
         } = self.phase.clone()
         {
             let Some(recommendation) = self.minimum_balance_recommendation else {
@@ -1394,6 +1621,7 @@ impl Core {
                 self.phase = Phase::DeployingSafe {
                     node_balance: Querying::Success(presafe.clone()),
                     query_safe: Querying::Success(None),
+                    previous_issue: deploy_safe_issue,
                 };
                 self.cancel_presafe_queries.cancel();
                 self.cancel_presafe_queries = self.cancel_on_shutdown.child_token();
@@ -1421,6 +1649,10 @@ impl Core {
     /// config with no `[destinations]` has none until then. The guard also stops the
     /// `ExitNodesRetry` re-spawn from resurrecting discovery outside that window.
     fn spawn_exit_node_discovery_runner(&self, results_sender: &mpsc::Sender<Results>, delay: Duration) {
+        // Bootstrap exits are not registered, and discovered ones must not join them.
+        if self.config.mode == ipc::Mode::Bootstrap {
+            return;
+        }
         let Some(hopr) = self.hopr.clone() else { return };
         let cancel = self.cancel_on_shutdown.clone();
         let worker_params = self.worker_params.clone();
@@ -1503,12 +1735,13 @@ impl Core {
     }
 
     async fn determine_next_phase_from_safe_disk_query(&mut self, results_sender: &mpsc::Sender<Results>) {
-        let res = hopr_config::read_safe(self.worker_params.state_home()).await;
+        let res = hopr_config::read_safe(&self.worker_params.network_cache_dir()).await;
         match res {
             Ok(safe_module) => {
                 tracing::debug!(?safe_module, "found existing safe module - starting hopr runner");
-                // start edge client with existing safe module
+                // The cache may belong to another network or identity, so the chain gets asked meanwhile.
                 self.start_hopr_runner(safe_module, results_sender, Duration::ZERO);
+                self.spawn_cached_safe_check_runner(results_sender);
             }
             Err(err) => {
                 if matches!(err, hopr_config::Error::NoFile) {
@@ -1519,15 +1752,24 @@ impl Core {
                         "error deserializing existing safe module - querying incentive operations"
                     );
                 }
-                self.phase = Phase::CheckingSafe {
-                    node_balance: Querying::Init,
-                    query_safe: Querying::Init,
-                    deploy_safe_error: None,
-                };
-                self.spawn_query_safe_runner(results_sender, Duration::ZERO);
-                self.spawn_node_balance_runner(results_sender, Duration::ZERO);
+                self.check_safe_on_chain(results_sender);
             }
         }
+    }
+
+    fn check_safe_on_chain(&mut self, results_sender: &mpsc::Sender<Results>) {
+        self.phase = Phase::CheckingSafe {
+            node_balance: Querying::Init,
+            query_safe: Querying::Init,
+            deploy_safe_issue: None,
+        };
+        // Released once the node ran; its creation result comes back here via the persisted-safe check.
+        if self.incentive_operations.is_none() {
+            self.spawn_initial_runner(results_sender, Duration::ZERO);
+            return;
+        }
+        self.spawn_query_safe_runner(results_sender, Duration::ZERO);
+        self.spawn_node_balance_runner(results_sender, Duration::ZERO);
     }
 
     fn spawn_query_safe_runner(&mut self, results_sender: &mpsc::Sender<Results>, delay: Duration) {
@@ -1560,17 +1802,6 @@ impl Core {
         }
     }
 
-    fn spawn_funding_runner(&self, secret: String, results_sender: &mpsc::Sender<Results>) {
-        let cancel = self.cancel_on_shutdown.clone();
-        let worker_params = self.worker_params.clone();
-        let results_sender = results_sender.clone();
-        tokio::spawn(async move {
-            cancel
-                .run_until_cancelled(async move { runner::funding_tool(worker_params, secret, results_sender).await })
-                .await;
-        });
-    }
-
     fn spawn_safe_deployment_runner(&self, presafe: &balance::PreSafe, results_sender: &mpsc::Sender<Results>) {
         let cancel = self.cancel_on_shutdown.clone();
         let presafe = presafe.clone();
@@ -1588,13 +1819,13 @@ impl Core {
 
     fn spawn_store_safe(&mut self, safe_module: SafeModule, results_sender: &mpsc::Sender<Results>, delay: Duration) {
         let cancel = self.cancel_on_shutdown.clone();
-        let state_home = self.worker_params.state_home();
+        let network_cache_dir = self.worker_params.network_cache_dir();
         let results_sender = results_sender.clone();
         tokio::spawn(async move {
             cancel
                 .run_until_cancelled(async move {
                     time::sleep(delay).await;
-                    runner::persist_safe(state_home, safe_module, results_sender).await;
+                    runner::persist_safe(network_cache_dir, safe_module, results_sender).await;
                 })
                 .await
         });
@@ -1607,7 +1838,7 @@ impl Core {
         let hopr_config_options = self.config.connection.hopr_config();
         let probe_local_addresses = self.config.connection.probe_local_addresses;
         let results_sender = results_sender.clone();
-        tokio::spawn(async move {
+        self.hopr_runner = Some(tokio::spawn(async move {
             cancel
                 .run_until_cancelled(async move {
                     time::sleep(delay).await;
@@ -1621,14 +1852,15 @@ impl Core {
                     )
                     .await;
                 })
-                .await
-        });
+                .await;
+        }));
     }
 
     fn start_hopr_runner(&mut self, safe_module: SafeModule, results_sender: &mpsc::Sender<Results>, delay: Duration) {
         self.phase = Phase::Starting {
+            safe_module: safe_module.clone(),
             edgli_init_state: None,
-            last_error: None,
+            issue: None,
         };
         // An unparsable address fails the node start itself; the pre-Safe poll keeps watching the gas until it runs.
         self.refuel_safe = safe_module.safe_address.parse().ok();
@@ -1640,46 +1872,122 @@ impl Core {
         self.spawn_hopr_runner(safe_module, results_sender, delay);
     }
 
-    fn retry_hopr_runner(
-        &mut self,
-        error: String,
-        safe_module: SafeModule,
-        results_sender: &mpsc::Sender<Results>,
-        delay: Duration,
-    ) {
-        self.phase = Phase::Starting {
-            edgli_init_state: None,
-            last_error: Some(error),
+    fn spawn_cached_safe_check_runner(&self, results_sender: &mpsc::Sender<Results>) {
+        let cancel = self.cancel_cached_safe_check.clone();
+        let results_sender = results_sender.clone();
+        if let Some(incentive_operations) = self.incentive_operations.clone() {
+            tokio::spawn(async move {
+                cancel
+                    .run_until_cancelled(runner::check_cached_safe(incentive_operations, results_sender))
+                    .await
+            });
+        }
+    }
+
+    /// Returns false when the runner already finished: its result is queued and decides instead.
+    async fn abort_hopr_runner(&mut self) -> bool {
+        let Some(handle) = self.hopr_runner.take() else {
+            return false;
         };
-        self.spawn_hopr_runner(safe_module, results_sender, delay);
+        handle.abort();
+        // Transport tasks may outlive this await; a still-open store fails the new start into the regular failure path.
+        let outcome = handle.await;
+        outcome.is_err_and(|err| err.is_cancelled())
+    }
+
+    async fn set_aside_cached_safe(&self) {
+        if let Err(err) = hopr_config::set_aside_safe(&self.worker_params.network_cache_dir()).await {
+            tracing::warn!(?err, "failed to set aside cached safe module");
+        }
+    }
+
+    async fn on_results_cached_safe_checked(
+        &mut self,
+        chain_safe: Option<SafeModule>,
+        results_sender: &mpsc::Sender<Results>,
+    ) {
+        let Phase::Starting {
+            safe_module: cached_safe,
+            ..
+        } = &self.phase
+        else {
+            tracing::warn!(?chain_safe, phase = ?self.phase, "ignoring cached safe check in unexpected phase");
+            return;
+        };
+        let cache_confirmed = chain_safe.as_ref().is_some_and(|chain| chain.matches(cached_safe));
+        if cache_confirmed {
+            tracing::info!("cached safe module confirmed on chain");
+            return;
+        }
+        if !self.abort_hopr_runner().await {
+            tracing::warn!(
+                ?chain_safe,
+                "cached safe differs from chain but the hopr runner already finished"
+            );
+            return;
+        }
+        self.set_aside_cached_safe().await;
+        match chain_safe {
+            Some(chain_safe) => {
+                tracing::warn!(
+                    ?chain_safe,
+                    "cached safe module differs from chain - restarting hopr runner"
+                );
+                self.start_hopr_runner(chain_safe.clone(), results_sender, Duration::ZERO);
+                self.spawn_store_safe(chain_safe, results_sender, Duration::ZERO);
+            }
+            None => {
+                tracing::warn!("no safe module on chain for cached one - checking safe on chain");
+                self.check_safe_on_chain(results_sender);
+            }
+        }
     }
 
     fn spawn_minimum_balance_recommendation_runner(&self, results_sender: &mpsc::Sender<Results>, delay: Duration) {
         let cancel = self.cancel_on_shutdown.clone();
         let results_sender = results_sender.clone();
         let cfg = self.config.strategy.clone().into();
+        let pix_pool = self.config.pix_strategy.pool_top_up();
         if let Some(incentive_operations) = self.incentive_operations.clone() {
             tokio::spawn(async move {
                 cancel
                     .run_until_cancelled(async move {
                         time::sleep(delay).await;
-                        runner::minimum_balance_recommendation(incentive_operations, cfg, results_sender).await;
+                        runner::minimum_balance_recommendation(incentive_operations, cfg, pix_pool, results_sender)
+                            .await;
                     })
                     .await
             });
         }
     }
 
+    fn spawn_ticket_params_runner(&self, results_sender: &mpsc::Sender<Results>, delay: Duration) {
+        let Some(hopr) = self.hopr.clone() else { return };
+        let cancel = self.cancel_on_shutdown.clone();
+        let results_sender = results_sender.clone();
+        tokio::spawn(async move {
+            cancel
+                .run_until_cancelled(async move {
+                    time::sleep(delay).await;
+                    runner::watch_ticket_params(hopr, results_sender).await;
+                })
+                .await
+        });
+    }
+
     fn spawn_ideal_balance_recommendation_runner(&self, results_sender: &mpsc::Sender<Results>, delay: Duration) {
         if let Some(hopr) = self.hopr.clone() {
             let cancel = self.cancel_on_shutdown.clone();
             let cfg = self.config.strategy.clone().into();
+            let pix_top_up = self.config.pix_strategy.pool_top_up();
+            let pix_min_available = self.config.pix_strategy.pool_min_available();
             let results_sender = results_sender.clone();
             tokio::spawn(async move {
                 cancel
                     .run_until_cancelled(async move {
                         time::sleep(delay).await;
-                        runner::ideal_balance_recommendation(hopr, cfg, results_sender).await;
+                        runner::ideal_balance_recommendation(hopr, cfg, pix_top_up, pix_min_available, results_sender)
+                            .await;
                     })
                     .await
             });
@@ -1688,13 +1996,15 @@ impl Core {
 
     fn spawn_capacity_allocations_runner(&self, results_sender: &mpsc::Sender<Results>, delay: Duration) {
         if let Some(hopr) = self.hopr.clone() {
+            let pix_pool = self.pix_pool.clone();
+            let price_per_byte = self.config.pix_strategy.price_per_byte;
             let cancel = self.cancel_on_shutdown.clone();
             let results_sender = results_sender.clone();
             tokio::spawn(async move {
                 cancel
                     .run_until_cancelled(async move {
                         time::sleep(delay).await;
-                        runner::capacity_allocations(hopr, results_sender).await;
+                        runner::capacity_allocations(hopr, pix_pool, price_per_byte, results_sender).await;
                     })
                     .await
             });
@@ -1703,29 +2013,89 @@ impl Core {
 
     fn spawn_balances_runner(&self, results_sender: &mpsc::Sender<Results>, delay: Duration) {
         if let Some(hopr) = self.hopr.clone() {
+            let pix_pool = self.pix_pool.clone();
             let cancel = self.cancel_balances.clone();
             let results_sender = results_sender.clone();
             tokio::spawn(async move {
                 cancel
                     .run_until_cancelled(async move {
                         time::sleep(delay).await;
-                        runner::balances(hopr, results_sender).await;
+                        runner::balances(hopr, pix_pool, results_sender).await;
                     })
                     .await
             });
         }
     }
 
+    fn spawn_pix_pool_runner(&self, results_sender: &mpsc::Sender<Results>, delay: Duration) {
+        if let Some(pool) = self.pix_pool.clone() {
+            let cancel = self.cancel_on_shutdown.clone();
+            let results_sender = results_sender.clone();
+            tokio::spawn(async move {
+                cancel
+                    .run_until_cancelled(async move {
+                        time::sleep(delay).await;
+                        runner::pix_pool_funds(pool, results_sender).await;
+                    })
+                    .await
+            });
+        }
+    }
+
+    /// The last snapshots with a later PIX pool drop applied; cached snapshots stay untouched, so an older one can't undo it.
+    fn balance_response(&self) -> ipc::BalanceResponse {
+        let (Some(hopr), Some(balances)) = (&self.hopr, &self.balances) else {
+            return ipc::BalanceResponse::Unavailable {
+                reason: "balance data not yet available".to_string(),
+            };
+        };
+        if !self.channel_settle.is_settled(Instant::now()) {
+            return ipc::BalanceResponse::Unavailable {
+                reason: "channel list still loading".to_string(),
+            };
+        }
+        let mut balances = balances.clone();
+        let mut allocs = self.capacity_allocations.clone();
+        if let Some(funds) = self.pix_pool_read {
+            // Only drops: a top-up raises the pool before the Safe read shows it leaving.
+            balances.pix_pool_wxhopr = balances
+                .pix_pool_wxhopr
+                .map(|pool| if funds < pool { funds } else { pool });
+            allocs = allocs.map(|a| self.capacity_reconciler.with_pix_pool(&a, funds));
+        }
+        let funding_status = match (&self.ideal_balance_recommendation, &allocs) {
+            (Some(ideal), Some(allocs)) => balance::to_funding_status(
+                *ideal,
+                allocs,
+                balances.node_xdai,
+                balances.safe_wxhopr,
+                balances.pix_reserved.unwrap_or_default(),
+            )
+            .inspect_err(|err| tracing::error!(%err, "no funding status"))
+            .ok(),
+            _ => None,
+        };
+        ipc::BalanceResponse::Available(Box::new(command::balances(
+            &hopr.info(),
+            &balances,
+            &self.config.destinations,
+            allocs.as_ref(),
+            self.ideal_balance_recommendation,
+            funding_status,
+        )))
+    }
+
     fn spawn_node_wxhopr_withdraw_runner(&self, results_sender: &mpsc::Sender<Results>, delay: Duration) {
-        if let (Some(ops), Some(hopr)) = (self.incentive_operations.clone(), self.hopr.clone()) {
-            let safe_address = hopr.info().safe_address;
+        if let Some(hopr) = self.hopr.clone() {
+            let worker_params = self.worker_params.clone();
+            let blokli_config = self.config.blokli.clone();
             let cancel = self.cancel_node_wxhopr.clone();
             let results_sender = results_sender.clone();
             tokio::spawn(async move {
                 cancel
                     .run_until_cancelled(async move {
                         time::sleep(delay).await;
-                        runner::node_wxhopr_withdraw(ops, safe_address, results_sender).await;
+                        runner::node_wxhopr_withdraw(worker_params, blokli_config, hopr, results_sender).await;
                     })
                     .await
             });
@@ -1786,19 +2156,17 @@ impl Core {
     }
 
     /// Answers `probe <id>`: refuses a latched route, keeps an existing probe of the same exit, else (re)starts.
-    fn probe_destination(
-        &mut self,
-        dest: Destination,
-        results_sender: &mpsc::Sender<Results>,
-    ) -> command::ProbeResponse {
+    fn probe_destination(&mut self, dest: Destination, results_sender: &mpsc::Sender<Results>) -> ipc::ProbeResponse {
         if self.hopr.is_none() {
-            return command::ProbeResponse::NotReady;
+            return ipc::ProbeResponse::NotReady;
         }
-        if let Some(rh) = self.route_healths.get(&dest.key())
-            && rh.is_not_allowed()
-        {
-            return command::ProbeResponse::UnableToProbe {
-                destination: dest,
+        let Some(rh) = self.route_healths.get(&dest.key()) else {
+            return ipc::ProbeResponse::DestinationNotFound;
+        };
+        // Without a walked path every session open fails path selection; the app re-asks until one exists.
+        if !rh.can_probe() {
+            return ipc::ProbeResponse::UnableToProbe {
+                destination: command::destination(&dest),
                 route_health: rh.state().clone(),
             };
         }
@@ -1806,7 +2174,9 @@ impl Core {
         if let Some(probe) = self.probe.as_mut().filter(|p| p.key() == dest.key()) {
             probe.mark_requested();
             self.root_probe_hold = true;
-            return command::ProbeResponse::AlreadyProbing { destination: dest };
+            return ipc::ProbeResponse::AlreadyProbing {
+                destination: command::destination(&dest),
+            };
         }
         if let Some(in_use) = self
             .probe
@@ -1814,18 +2184,60 @@ impl Core {
             .map(Probe::destination)
             .filter(|probed| self.probe_in_use(probed))
         {
-            return command::ProbeResponse::InUse {
-                destination: Box::new(in_use.clone()),
+            return ipc::ProbeResponse::InUse {
+                destination: command::destination(in_use),
             };
         }
         self.root_probe_hold = true;
         match self.start_probe(&dest, true, results_sender) {
-            Some(previous) => command::ProbeResponse::Replaced {
-                destination: dest,
-                previous: Box::new(previous),
+            Some(previous) => ipc::ProbeResponse::Replaced {
+                destination: command::destination(&dest),
+                previous: command::destination(&previous),
             },
-            None => command::ProbeResponse::Probing { destination: dest },
+            None => ipc::ProbeResponse::Probing {
+                destination: command::destination(&dest),
+            },
         }
+    }
+
+    /// Shielding waits for a chain transaction, so it answers from its own task.
+    fn spawn_fund_pix_pool(&mut self, amount: ipc::Balance<ipc::WxHopr>, resp: oneshot::Sender<Response>) {
+        let Some(pool) = self.pix_pool.clone() else {
+            let _ = resp.send(Response::FundPixPool(ipc::FundPixPoolResponse::NotReady));
+            return;
+        };
+        // a ctl retry after its 30 s timeout must not shield the amount twice
+        let is_funding = self.pix_funding.as_ref().is_some_and(|task| !task.is_finished());
+        if is_funding {
+            tracing::info!(%amount, "refused PIX pool funding while one is running");
+            let _ = resp.send(Response::FundPixPool(ipc::FundPixPoolResponse::AlreadyFunding));
+            return;
+        }
+        let cancel = self.cancel_on_shutdown.clone();
+        let task = tokio::spawn(async move {
+            let funding = cancel.run_until_cancelled(pool.fund(wire::from_wxhopr(amount))).await;
+            let response = match funding {
+                Some(Ok(())) => {
+                    tracing::info!(%amount, "funded the PIX pool");
+                    ipc::FundPixPoolResponse::Funded { amount }
+                }
+                // a shield already submitted may still land
+                None => {
+                    tracing::warn!(%amount, "PIX pool funding interrupted by shutdown");
+                    ipc::FundPixPoolResponse::Failed {
+                        reason: "service shut down while shielding".to_string(),
+                    }
+                }
+                Some(Err(err)) => {
+                    tracing::error!(%err, %amount, "failed to fund the PIX pool");
+                    ipc::FundPixPoolResponse::Failed {
+                        reason: err.to_string(),
+                    }
+                }
+            };
+            let _ = resp.send(Response::FundPixPool(response));
+        });
+        self.pix_funding = Some(task);
     }
 
     /// Starts `quickprobe <id>` and answers right away; the result lands in the destination's route health.
@@ -1836,33 +2248,38 @@ impl Core {
         results_sender: &mpsc::Sender<Results>,
     ) {
         let Some(hopr) = self.hopr.clone() else {
-            let _ = resp.send(Response::QuickProbe(command::QuickProbeResponse::NotReady));
+            let _ = resp.send(Response::QuickProbe(ipc::QuickProbeResponse::NotReady));
             return;
         };
         let Some(route_health) = self.route_healths.get_mut(&dest.key()) else {
             tracing::warn!(key = %dest.key(), "no route health found for destination - this should not happen");
-            let _ = resp.send(Response::QuickProbe(command::QuickProbeResponse::DestinationNotFound));
+            let _ = resp.send(Response::QuickProbe(ipc::QuickProbeResponse::DestinationNotFound));
             return;
         };
-        if !route_health.is_routable() && !route_health.is_incompatible_api() {
+        if !route_health.can_probe() {
             let state = route_health.state().clone();
-            let _ = resp.send(Response::QuickProbe(command::QuickProbeResponse::unable(dest, state)));
+            let _ = resp.send(Response::QuickProbe(ipc::QuickProbeResponse::UnableToProbe {
+                destination: command::destination(&dest),
+                route_health: state,
+            }));
             return;
         }
         // The long-lived probe already reports on this exit; a second session would only add load.
         if self.probe.as_ref().is_some_and(|p| p.key() == dest.key()) {
-            let _ = resp.send(Response::QuickProbe(command::QuickProbeResponse::already_probing(dest)));
+            let _ = resp.send(Response::QuickProbe(ipc::QuickProbeResponse::AlreadyProbing {
+                destination: command::destination(&dest),
+            }));
             return;
         }
         if !route_health.start_quick_probe(SystemTime::now()) {
-            let _ = resp.send(Response::QuickProbe(command::QuickProbeResponse::already_checking(
-                dest,
-            )));
+            let _ = resp.send(Response::QuickProbe(ipc::QuickProbeResponse::AlreadyChecking {
+                destination: command::destination(&dest),
+            }));
             return;
         }
-        let _ = resp.send(Response::QuickProbe(command::QuickProbeResponse::checking(
-            dest.clone(),
-        )));
+        let _ = resp.send(Response::QuickProbe(ipc::QuickProbeResponse::Checking {
+            destination: command::destination(&dest),
+        }));
 
         let options = self.config.connection.clone();
         let cancel = self.cancel_on_shutdown.clone();
@@ -1889,6 +2306,23 @@ impl Core {
     fn target_key(&self) -> Option<ExitKey> {
         let target = self.target.as_ref()?;
         self.config.destinations.by_connect_id(target).map(Destination::key)
+    }
+
+    /// A target without a runner yet is still checking its exit: waiting on its route or its probe.
+    fn checking_exit(&self) -> bool {
+        if !matches!(self.phase, Phase::HoprRunning) {
+            return false;
+        }
+        let Some(dest) = self
+            .target
+            .as_deref()
+            .and_then(|id| self.config.destinations.by_connect_id(id))
+        else {
+            return false;
+        };
+        self.route_healths
+            .get(&dest.key())
+            .is_some_and(|rh| connect_step(rh, self.probe.as_ref(), dest) != ConnectStep::Refuse)
     }
 
     /// Whether someone is mid-exchange over the probe's session right now.
@@ -1948,6 +2382,27 @@ impl Core {
         let _ = self.outgoing_sender.send(request).await;
     }
 
+    /// Hopr skips the close once the next attempt has replaced this side-car.
+    fn close_relayer_sidecar(&self, conn: &connection::up::Up) {
+        let (Some(hopr), Some(sidecar)) = (self.hopr.clone(), conn.relayer_sidecar.clone()) else {
+            return;
+        };
+        tokio::spawn(async move { hopr.close_relayer_sidecar(&sidecar).await });
+    }
+
+    /// Run at teardown, past the strategy's batching window, so a late deposit of the closed session waits here too.
+    fn drop_held_deposits(&self) {
+        if let Some(pool) = &self.pix_pool {
+            pool.drop_held_deposits();
+        }
+    }
+
+    fn sync_pix_deposit_hold(&self) {
+        if let Some(pool) = &self.pix_pool {
+            pool.hold_deposits(pix_deposits_held(&self.phase, self.killswitch_armed));
+        }
+    }
+
     /// Closes a probe that only existed for a target that is now gone; a requested one stays.
     fn stop_implicit_probe(&mut self) {
         let orphaned = self
@@ -1980,6 +2435,7 @@ impl Core {
         bridge_session: SessionClientMetadata,
         results_sender: &mpsc::Sender<Results>,
     ) {
+        self.pix_hold_failures.move_to(destination.key());
         // A user-initiated switch already abandoned it; this only guards the invariant.
         let mut resume = self.resume.take();
         if let Some(stale) = resume.take_if(|r| !r.destination.same_exit(&destination)) {
@@ -1993,6 +2449,7 @@ impl Core {
             // Seeded so a disconnect before the runner reports its key still unregisters and tears down.
             if let Some(resume) = &resume {
                 conn.wireguard = Some(resume.wireguard.clone());
+                conn.unoffered_paid_pseudonym = resume.paid_pseudonym;
             }
             let config_connection = self.config.connection.clone();
             let config_wireguard = self.config.wireguard.clone();
@@ -2006,14 +2463,9 @@ impl Core {
             let pump_lifecycle = connection::up::runner::PumpLifecycle {
                 cancel: self.cancel_connection.clone(),
                 tasks: self.wg_pump_tasks.clone(),
+                generation: self.connection_generation,
             };
-            let runner = connection::up::runner::Runner::new(
-                spec,
-                hopr.clone(),
-                self.worker_params.clone(),
-                prev_conn,
-                pump_lifecycle,
-            );
+            let runner = connection::up::runner::Runner::new(spec, hopr.clone(), prev_conn, pump_lifecycle);
             let results_sender = results_sender.clone();
             self.phase = Phase::Connecting(conn);
             tokio::spawn(async move {
@@ -2124,68 +2576,81 @@ impl Core {
         });
     }
 
+    fn nerd_stats(&self, tickets: ipc::TicketStatsStatus) -> ipc::NerdStats {
+        let telemetry = nerd_stats_telemetry();
+        let strategies = self
+            .strategy_state
+            .as_ref()
+            .map(|h| command::strategy_stats(telemetry.as_deref().unwrap_or_default(), h.state()));
+        match &self.phase {
+            Phase::Connecting(conn) => {
+                let bridge = self.probe_session_for(conn);
+                let conn = command::conn_stats(conn, self.node_address, telemetry.as_deref(), bridge);
+                ipc::NerdStats::Connecting {
+                    tickets,
+                    strategies,
+                    conn,
+                }
+            }
+            Phase::Connected(conn) => {
+                let bridge = self.probe_session_for(conn);
+                let conn = command::conn_stats(conn, self.node_address, telemetry.as_deref(), bridge);
+                ipc::NerdStats::Connected {
+                    tickets,
+                    strategies,
+                    conn,
+                }
+            }
+            _ => ipc::NerdStats::NoInfo { tickets, strategies },
+        }
+    }
+
     /// Snapshot of everything `Command::Status` reports.
-    fn build_status(&self) -> command::StatusResponse {
+    fn build_status(&self) -> ipc::Status {
         let runmode = match self.phase.clone() {
-            Phase::Initial { last_error } => RunMode::Init { last_error },
+            Phase::Initial { issue } => RunMode::Init { issue },
             Phase::CheckingSafe {
                 node_balance,
                 query_safe,
-                deploy_safe_error,
+                deploy_safe_issue,
             } => {
                 let balance = match node_balance {
                     Querying::Success(ref b) => Some(b.clone()),
                     _ => None,
                 };
-                let mut errors = "".to_string();
-                if let Querying::Error(err) = node_balance {
-                    errors = err
-                };
-                if let Querying::Error(err) = query_safe {
-                    errors = format!("{} {}", errors, err);
-                }
-                if let Some(deploy_err) = deploy_safe_error {
-                    errors = format!("{} {}", errors, deploy_err);
-                }
-                let funding_tool = match self.funding_tool.clone() {
-                    balance::FundingTool::NotStarted => None,
-                    balance::FundingTool::InProgress => Some("Funding tool running".to_string()),
-                    balance::FundingTool::CompletedSuccess(_) => Some("Funding tool ran successfully".to_string()),
-                    balance::FundingTool::CompletedError(error) => Some(format!("Funding tool error: {error}")),
-                };
-                let error = if errors.is_empty() { None } else { Some(errors) };
-                RunMode::preparing_safe(
-                    self.node_address,
-                    &balance,
-                    funding_tool,
-                    error,
-                    self.minimum_balance_recommendation,
-                )
+                let issue = startup_issue::longest([
+                    node_balance.issue(),
+                    query_safe.issue(),
+                    deploy_safe_issue.as_ref(),
+                    self.minimum_balance_recommendation_issue.as_ref(),
+                ]);
+                command::preparing_safe(self.node_address, &balance, issue, self.minimum_balance_recommendation)
             }
-            Phase::DeployingSafe {
-                node_balance: _,
-                query_safe: _,
-            } => RunMode::deploying_safe(self.node_address),
+            Phase::DeployingSafe { .. } => command::deploying_safe(self.node_address),
             Phase::Starting {
                 edgli_init_state,
-                last_error,
-            } => RunMode::warmup(edgli_init_state, None, last_error),
-            Phase::HoprSyncing => RunMode::warmup(None, self.hopr.as_ref().map(|h| h.status()), None),
+                issue,
+                ..
+            } => command::warmup(edgli_init_state, None, issue),
+            Phase::HoprSyncing => command::warmup(None, self.hopr.as_ref().map(|h| h.status()), None),
             Phase::HoprRunning | Phase::Connecting(_) | Phase::Connected(_) => {
                 let funding_status = match (
                     &self.ideal_balance_recommendation,
                     &self.capacity_allocations,
                     &self.balances,
                 ) {
-                    (Some(ideal), Some(allocs), Some(bals)) => Some(balance::to_funding_status(
+                    (Some(ideal), Some(allocs), Some(bals)) => balance::to_funding_status(
                         *ideal,
                         allocs,
                         bals.node_xdai,
                         bals.safe_wxhopr,
-                    )),
+                        bals.pix_reserved.unwrap_or_default(),
+                    )
+                    .inspect_err(|err| tracing::error!(%err, "no funding status"))
+                    .ok(),
                     _ => None,
                 };
-                RunMode::running(
+                command::running(
                     self.hopr.as_ref().map(|h| h.status()),
                     funding_status,
                     self.channel_maintenance.health(),
@@ -2194,48 +2659,152 @@ impl Core {
             Phase::ShuttingDown => RunMode::Shutdown,
         };
 
-        let (connecting, reconnecting) = connection_infos(&self.phase, self.reconnecting_since, self.target.as_deref());
-        let connected = match &self.phase {
-            Phase::Connected(conn) => Some(command::ConnectedInfo {
-                destination_id: conn.destination.connect_id.clone(),
-                since: conn.phase.0,
-                tunnel_ping_rtt: conn.tunnel_ping.rtt,
-                stall: conn.tunnel_ping.failing_since.map(|since| command::TunnelStall {
-                    since,
-                    failed_pings: conn.tunnel_ping.failures,
-                    reconnect_at: self.config.connection.health_check_intervals.tunnel_ping_max_failures,
-                }),
-            }),
-            _ => None,
-        };
+        let reconnect_at = self.config.connection.health_check_intervals.tunnel_ping_max_failures;
+        let pix = self.main_session_pix();
+        let checking_exit_since = self.target_since.filter(|_| self.checking_exit());
+        let connection = connection_view(
+            &self.phase,
+            self.reconnecting_since,
+            self.target.as_deref(),
+            checking_exit_since,
+            reconnect_at,
+            self.connect_issue.clone(),
+            pix,
+        );
         let disconnecting = self
             .ongoing_disconnections
             .iter()
-            .map(|d| command::DisconnectingInfo {
-                destination_id: d.destination.connect_id.clone(),
+            .map(|d| ipc::Disconnecting {
+                destination: d.destination.connect_id.as_str().into(),
                 since: d.phase.0,
                 phase: d.phase.1.clone(),
             })
             .collect();
         let mut vals = self.config.destinations.values().collect::<Vec<&Destination>>();
         vals.sort_unstable_by(|a, b| a.connect_id.cmp(&b.connect_id));
+        // A connection keeps its tracker past discovery dropping the exit; it must not set the best.
+        let reported = vals.iter().filter_map(|v| self.route_healths.get(&v.key()));
+        let percents_of_best = route_health::percents_of_best(reported);
         let destinations = vals
             .into_iter()
-            .map(|v| command::DestinationState {
-                destination: v.clone(),
-                route_health: self.route_healths.get(&v.key()).map(command::RouteHealthView::from),
+            .map(|v| ipc::DestinationStatus {
+                destination: v.into(),
+                route_health: self
+                    .route_healths
+                    .get(&v.key())
+                    .map(|rh| rh.view(percents_of_best.get(&v.key()).copied())),
             })
             .collect();
-        command::StatusResponse {
+        ipc::Status {
             run_mode: runmode,
             destinations,
-            target_destination: self.target.clone(),
-            connecting,
-            reconnecting,
-            connected,
+            target: self.target.as_deref().map(Into::into),
+            connection,
             disconnecting,
             probe: self.probe.as_ref().map(Probe::view),
+            pix_chunk_bytes: self.hopr.as_ref().map(|h| h.pix_chunk_bytes()),
+            pix_price_per_byte: wire::wxhopr(self.config.pix_strategy.price_per_byte),
+            probing: self.probing_plan.as_ref().map(|plan| self.probing_view(plan)),
+            recent: self
+                .network_probing
+                .history()
+                .iter()
+                .filter_map(|key| self.destination_id(key))
+                .collect(),
+            mode: self.config.mode,
+            bootstrap_available: self.config.bootstrap.is_some(),
         }
+    }
+
+    fn probing_view(&self, plan: &Plan) -> ipc::ProbingView {
+        ipc::ProbingView {
+            level: plan.level,
+            reason: plan.reason.clone(),
+            focus: plan.focus.iter().filter_map(|key| self.destination_id(key)).collect(),
+        }
+    }
+
+    /// A key that discovery no longer reports has no connect id, so it is left out.
+    fn destination_id(&self, key: &ExitKey) -> Option<ipc::DestinationId> {
+        self.config.destinations.get(key).map(|d| d.connect_id.as_str().into())
+    }
+
+    /// Re-decides network probing and hands the plan to edgli.
+    fn sync_network_probing(&mut self) {
+        let Some(hopr) = self.hopr.clone() else {
+            return;
+        };
+        let now = Instant::now();
+        let plan = match Plan::from_override(self.config.probing) {
+            Some(plan) => plan,
+            None => {
+                let inputs = self.probing_inputs();
+                self.network_probing.decide(&inputs, now)
+            }
+        };
+        // edgli ignores an unchanged level or focus, and re-applying retries exits whose key was unresolvable.
+        let exits: Vec<Address> = plan.focus.iter().map(|key| key.address).collect();
+        hopr.apply_probing(plan.level, &exits);
+        let previous = self.probing_plan.replace(plan.clone());
+        let level_changed = previous.as_ref().is_none_or(|p| p.level != plan.level);
+        let focus_changed = previous.as_ref().is_none_or(|p| p.focus != plan.focus);
+        let focus: Vec<String> = plan.focus.iter().map(ToString::to_string).collect();
+        // The focus rotates every 5 min; only a level change is worth an info line.
+        if level_changed {
+            tracing::info!(level = %plan.level, reason = %plan.reason, ?focus, "network probing applied");
+        } else if focus_changed {
+            tracing::debug!(level = %plan.level, reason = %plan.reason, ?focus, "network probing focus moved");
+        }
+    }
+
+    fn probing_inputs(&self) -> network_probing::Inputs {
+        let activity = match &self.phase {
+            Phase::Connecting(conn) => Activity::Connecting(conn.destination.key()),
+            Phase::Connected(conn) => Activity::Connected(conn.destination.key()),
+            _ => Activity::Idle,
+        };
+        let selectable = self
+            .route_healths
+            .iter()
+            .filter(|(_, health)| network_probing::is_selectable(health))
+            .map(|(key, _)| *key)
+            .collect();
+        let wall_now = SystemTime::now();
+        let any_ready = self
+            .route_healths
+            .values()
+            .any(|health| network_probing::is_ready(health, wall_now));
+        network_probing::Inputs {
+            activity,
+            selectable,
+            any_ready,
+        }
+    }
+
+    /// Recorded on Connected, not on connect, so an attempt that never came up stays out of the history.
+    async fn remember_connected(&mut self, key: ExitKey) {
+        let history = self.network_probing.remember_connected(key).to_vec();
+        let dir = self.worker_params.network_data_dir();
+        if let Err(error) = network_probing::save_history(&dir, &history).await {
+            tracing::warn!(dir = %dir.display(), %error, "cannot save recent exits");
+        }
+    }
+
+    fn note_connect_issue(&mut self, kind: ipc::ConnectIssueKind, message: String) {
+        self.connect_issue = Some(next_connect_issue(self.connect_issue.take(), kind, message));
+    }
+
+    /// The ping session becomes the main one, so it is the session that pays the exit.
+    fn main_session_pix(&self) -> Option<ipc::PixChunkStats> {
+        let conn = match &self.phase {
+            Phase::Connecting(conn) | Phase::Connected(conn) => conn,
+            _ => return None,
+        };
+        let hopr = self.hopr.as_ref()?;
+        let (_, session) = conn.ping_session.as_ref()?;
+        let session_id = session.active_clients.first()?;
+        let price_per_byte = self.config.pix_strategy.price_per_byte;
+        Some(hopr.pix_chunks().stats(session_id, price_per_byte))
     }
 
     #[tracing::instrument(skip(self, results_sender), level = "debug", ret)]
@@ -2322,7 +2891,12 @@ impl Core {
     }
 
     fn disconnect_from_connection(&mut self, conn: &connection::up::Up, results_sender: &mpsc::Sender<Results>) {
+        self.close_relayer_sidecar(conn);
+        self.drop_held_deposits();
         self.cancel_connection.cancel();
+        self.connect_retries = None;
+        self.connect_issue = None;
+        self.connection_generation += 1;
         self.cancel_connection = self.cancel_on_shutdown.child_token();
         let pump_tasks = std::mem::replace(&mut self.wg_pump_tasks, TaskTracker::new());
         self.responders.clear();
@@ -2346,11 +2920,16 @@ impl Core {
         keep_device: bool,
         results_sender: &mpsc::Sender<Results>,
     ) {
+        // Hold before the side-car closes: the pump-stop wait below runs before the event loop syncs the hold.
+        self.phase = Phase::HoprRunning;
+        self.sync_pix_deposit_hold();
+        self.close_relayer_sidecar(&conn);
+        self.drop_held_deposits();
         self.cancel_connection.cancel();
+        self.connection_generation += 1;
         self.cancel_connection = self.cancel_on_shutdown.child_token();
         let pump_tasks = std::mem::replace(&mut self.wg_pump_tasks, TaskTracker::new());
         self.responders.clear();
-        self.phase = Phase::HoprRunning;
         // Discovery may have dropped this exit mid-connection; its tracker was kept only for the tunnel pings.
         let configured = &self.config.destinations;
         self.route_healths.retain(|key, _| configured.contains_key(key));
@@ -2366,13 +2945,28 @@ impl Core {
         }
 
         match connection::up::Resume::try_from(&conn) {
-            Ok(resume) => {
+            Ok(mut resume) => {
+                if let Some(pseudonym) = self.paid_pseudonym(&conn) {
+                    resume.paid_pseudonym = Some(pseudonym);
+                }
                 tracing::info!(%resume, keep_device, "reconnecting in place");
                 self.resume = Some(resume);
             }
             Err(reason) => tracing::debug!(reason, "reconnecting with a fresh key"),
         }
         self.act_on_target(results_sender);
+    }
+
+    fn paid_pseudonym(&self, conn: &connection::up::Up) -> Option<HoprPseudonym> {
+        let (_, session) = conn.ping_session.as_ref()?;
+        let session_id = session.active_clients.first()?;
+        let has_paid = self.hopr.as_ref()?.pix_chunks().has_paid(session_id);
+        if !has_paid {
+            return None;
+        }
+        HoprPseudonym::from_hex(session_id)
+            .inspect_err(|err| tracing::warn!(%err, %session_id, "paid session id is not a pseudonym"))
+            .ok()
     }
 
     /// A user action rotates the key: the kept registration is removed at the exit and the device torn down.
@@ -2394,7 +2988,11 @@ impl Core {
         self.phase = Phase::HoprRunning;
         // The balances tick takes the gas watch over from the pre-Safe poll.
         self.cancel_presafe_queries.cancel();
+        // Its chain graph duplicates the node's; in-flight runners hold their own clone.
+        self.incentive_operations = None;
+        self.channel_settle = balance::ChannelSettle::new(Instant::now());
         self.spawn_exit_node_discovery_runner(results_sender, Duration::ZERO);
+        self.spawn_ticket_params_runner(results_sender, Duration::ZERO);
         self.spawn_ideal_balance_recommendation_runner(results_sender, Duration::ZERO);
         self.spawn_capacity_allocations_runner(results_sender, Duration::ZERO);
         self.spawn_balances_runner(results_sender, Duration::ZERO);
@@ -2407,20 +3005,29 @@ impl Core {
         if self.strategy_handle.is_some() {
             return;
         }
-        let Some(edgli) = self.hopr.as_ref() else { return };
+        let Some(edgli) = self.hopr.clone() else { return };
+        let identity_pass = match self.worker_params.identity_pass().await {
+            Ok(pass) => pass,
+            Err(err) => {
+                tracing::error!(?err, "no identity pass to seal the PIX state - retrying reactor in 10s");
+                self.spawn_retry_reactor(results_sender, Duration::from_secs(10));
+                return;
+            }
+        };
+        let pix = self
+            .config
+            .pix_strategy
+            .to_entry_config(self.worker_params.pix_state_dir(), identity_pass.into());
         match edgli
-            .start_telemetry_reactor(
-                self.config.strategy.clone().into(),
-                self.config
-                    .pix_strategy
-                    .to_entry_config(self.worker_params.state_home()),
-            )
+            .start_telemetry_reactor(self.config.strategy.clone().into(), pix)
             .await
         {
             Ok(reactor) => {
                 tracing::info!("started edge node telemetry reactor");
+                self.pix_pool = hopr::PixPool::of(&reactor);
                 self.strategy_handle = Some(reactor.abort_handle);
                 self.strategy_state = Some(reactor.strategy_state);
+                self.spawn_pix_pool_runner(results_sender, PIX_POOL_POLL);
             }
             Err(err) => {
                 tracing::error!(?err, "failed to start edge node telemetry reactor - retrying in 10s");
@@ -2442,6 +3049,20 @@ impl Core {
         });
     }
 
+    fn spawn_connect_retry(&self, results_sender: &mpsc::Sender<Results>, delay: Duration) {
+        let cancel = self.cancel_connection.clone();
+        let generation = self.connection_generation;
+        let results_sender = results_sender.clone();
+        tokio::spawn(async move {
+            cancel
+                .run_until_cancelled(async move {
+                    time::sleep(delay).await;
+                    let _ = results_sender.send(Results::RetryConnect { generation }).await;
+                })
+                .await
+        });
+    }
+
     fn spawn_retry_reactor(&self, results_sender: &mpsc::Sender<Results>, delay: Duration) {
         let cancel = self.cancel_on_shutdown.clone();
         let results_sender = results_sender.clone();
@@ -2456,48 +3077,142 @@ impl Core {
     }
 }
 
-/// Connecting and reconnecting views of the phase; between attempts a reconnect has no phase.
-fn connection_infos(
+/// Under strict prepay the exit closes an unpaid session once its deposit times out.
+fn pump_exit_issue(phase: &connection::up::Phase) -> ipc::ConnectIssueKind {
+    match phase {
+        connection::up::Phase::AwaitingPayment => ipc::ConnectIssueKind::PaymentFailed,
+        _ => ipc::ConnectIssueKind::ExitUnreachable,
+    }
+}
+
+/// Another kind starts over, as the earlier step was got past; another reason keeps counting.
+fn next_connect_issue(
+    current: Option<ipc::ConnectIssue>,
+    kind: ipc::ConnectIssueKind,
+    message: String,
+) -> ipc::ConnectIssue {
+    let same_kind = current
+        .as_ref()
+        .is_some_and(|issue| std::mem::discriminant(&issue.kind) == std::mem::discriminant(&kind));
+    let attempts = match current {
+        Some(issue) if same_kind => issue.attempts + 1,
+        _ => 1,
+    };
+    ipc::ConnectIssue {
+        kind,
+        attempts,
+        message,
+    }
+}
+
+/// The one connection the phase describes; between attempts a reconnect has no phase.
+fn connection_view(
     phase: &Phase,
     reconnecting_since: Option<SystemTime>,
     target_dest_id: Option<&str>,
-) -> (Option<command::ConnectingInfo>, Option<command::ReconnectingInfo>) {
-    let reconnecting = reconnecting_since.and_then(|since| {
-        let (destination_id, phase) = match phase {
-            Phase::Connecting(conn) => (conn.destination.connect_id.clone(), Some(conn.phase.1.clone())),
-            // Waiting on route health: the target is the only record of where we are headed.
-            Phase::HoprRunning => (target_dest_id?.to_string(), None),
-            _ => return None,
+    checking_exit_since: Option<SystemTime>,
+    reconnect_at: u32,
+    issue: Option<ipc::ConnectIssue>,
+    pix: Option<ipc::PixChunkStats>,
+) -> ipc::Connection {
+    if let Some(since) = reconnecting_since {
+        let reconnecting = match phase {
+            Phase::Connecting(conn) => Some((
+                conn.destination.connect_id.as_str(),
+                Some(conn.phase.1.clone()),
+                Some(conn.step(pix.as_ref())),
+            )),
+            // Waiting on route health or the probe: the target is the only record of where we are headed.
+            Phase::HoprRunning => {
+                let step = checking_exit_since.map(|_| ipc::ConnectStep::CheckingExit);
+                target_dest_id.map(|id| (id, None, step))
+            }
+            _ => None,
         };
-        Some(command::ReconnectingInfo {
-            destination_id,
+        if let Some((destination, phase, step)) = reconnecting {
+            return ipc::Connection::Reconnecting {
+                destination: destination.into(),
+                since,
+                phase,
+                step,
+                issue,
+            };
+        }
+    }
+    // No runner yet, so no phase of its own: Init is where the runner starts, also at checking the exit.
+    if let (Phase::HoprRunning, Some(destination), Some(since)) = (phase, target_dest_id, checking_exit_since) {
+        return ipc::Connection::Connecting {
+            destination: destination.into(),
             since,
-            phase,
-        })
-    });
-    // A reconnect supersedes the plain connecting view of the same attempt.
-    let connecting = match (&reconnecting, phase) {
-        (None, Phase::Connecting(conn)) => Some(command::ConnectingInfo {
-            destination_id: conn.destination.connect_id.clone(),
+            phase: ipc::ConnectPhase::Init,
+            step: ipc::ConnectStep::CheckingExit,
+            issue,
+            pix: None,
+        };
+    }
+    match phase {
+        Phase::Connecting(conn) => ipc::Connection::Connecting {
+            destination: conn.destination.connect_id.as_str().into(),
             since: conn.phase.0,
             phase: conn.phase.1.clone(),
-        }),
-        _ => None,
-    };
-    (connecting, reconnecting)
+            step: conn.step(pix.as_ref()),
+            issue,
+            pix,
+        },
+        Phase::Connected(conn) => ipc::Connection::Connected {
+            destination: conn.destination.connect_id.as_str().into(),
+            since: conn.phase.0,
+            tunnel_ping_rtt: conn.tunnel_ping.rtt,
+            stall: conn.stall_since().map(|since| ipc::TunnelStall {
+                since,
+                failed_pings: conn.tunnel_ping.failures,
+                reconnect_at,
+                awaiting_payment_since: conn.awaiting_payment_since,
+            }),
+            pix,
+        },
+        _ => ipc::Connection::Disconnected,
+    }
 }
 
-/// Best-effort SURB telemetry for nerd stats; the expensive scrape is skipped when no session uses it.
-fn nerd_stats_telemetry(conn: &connection::up::Up, bridge: Option<&SessionClientMetadata>) -> Option<String> {
-    if bridge.is_none() && conn.ping_session.is_none() {
-        return None;
-    }
+fn ticket_stats_status(ts: edgli::blokli::TicketStats) -> ipc::TicketStatsStatus {
+    ipc::TicketStatsStatus::Available(ipc::TicketStats {
+        ticket_price: wire::wxhopr(ts.ticket_price),
+        winning_probability: ts.winning_probability.into(),
+    })
+}
+
+/// Best-effort telemetry for nerd stats; one scrape feeds both the strategy counters and the SURB gauges.
+fn nerd_stats_telemetry() -> Option<String> {
     match hopr::telemetry() {
         Ok(t) => Some(t),
         Err(err) => {
             tracing::warn!(?err, "failed to collect hopr telemetry for nerd stats");
             None
         }
+    }
+}
+
+/// The armed killswitch blocks every relayer route but the attempt's side-car, so deposits wait for it.
+fn pix_deposits_held(phase: &Phase, killswitch_armed: bool) -> bool {
+    let sidecar_open = match phase {
+        Phase::Connecting(conn) | Phase::Connected(conn) => conn.relayer_sidecar.is_some(),
+        _ => false,
+    };
+    killswitch_armed && !sidecar_open
+}
+
+/// The pump can die after the runner's last ping, so the runner's Ok would describe a dead tunnel.
+fn fail_on_pump_exit(
+    res: Result<SessionClientMetadata, connection::up::Error>,
+    phase: &Phase,
+) -> Result<SessionClientMetadata, connection::up::Error> {
+    let pump_exited = matches!(phase, Phase::Connecting(conn) if conn.pump_exit.is_some());
+    match res {
+        Ok(_) if pump_exited => Err(connection::up::Error::Runtime(
+            "wg pump exited before the connection was established".to_string(),
+        )),
+        res => res,
     }
 }
 
@@ -2608,6 +3323,59 @@ mod tests {
     use super::*;
     use crate::connection::destination::{DestinationSource, HopRouting, Meta};
     use crate::connection::up::{Phase as UpPhase, Up};
+    use crate::hopr::pix_chunks::Deposit;
+    use crate::wg_tunnel::TunnelStatsSample;
+
+    #[test]
+    fn refused_and_repeated_deposit_failures_keep_the_hold_until_the_exit_goes_silent() {
+        for (reason, previously_failed, has_refused) in [
+            (Deposit::Refused, false, true),
+            (Deposit::Failed, false, true),
+            (Deposit::Deferred, false, true),
+            (Deposit::Failed, true, false),
+            (Deposit::Deferred, true, false),
+        ] {
+            let mut conn = attempt("exit", UpPhase::ConnectionEstablished);
+            let mut failures = PixHoldFailures::default();
+            if previously_failed {
+                failures.record_failed(conn.destination.key());
+            }
+            let unpaid = failures.end_hold_for(&conn.destination.key(), Some(reason), has_refused);
+            assert_eq!(unpaid, None);
+            conn.record_wg_stats(TunnelStatsSample {
+                at: SystemTime::UNIX_EPOCH,
+                tx_bytes: 1_000,
+                rx_bytes: 1_000,
+                ..Default::default()
+            });
+            for sample in 1..=40 {
+                let now = SystemTime::UNIX_EPOCH + Duration::from_secs(sample * 4);
+                let stall = conn.record_wg_stats(TunnelStatsSample {
+                    at: now,
+                    tx_bytes: 1_000 + sample * 1_000,
+                    rx_bytes: 1_000,
+                    ..Default::default()
+                });
+                let consumed = sample.min(35) * 3;
+                let verdict = conn.judge_stall(stall, true, Some(consumed), unpaid, now);
+                match sample {
+                    1..=4 => assert_eq!(verdict, StallVerdict::Fine),
+                    5 => assert_eq!(verdict, StallVerdict::HoldStarted),
+                    6..=39 => assert_eq!(verdict, StallVerdict::Held),
+                    _ => assert!(matches!(verdict, StallVerdict::HoldBroken { .. })),
+                }
+            }
+            assert!(!conn.payment_held());
+        }
+    }
+
+    #[test]
+    fn connect_retry_backoff_gives_up_after_three_short_retries() {
+        let delays: Vec<Duration> = CONNECT_RETRY_BACKOFF.build().collect();
+        assert_eq!(delays.len(), 3);
+        // Jitter adds up to one more delay on top of the 10 s cap.
+        assert!(delays.iter().all(|d| *d <= Duration::from_secs(20)));
+    }
 
     fn destination(id: &str) -> Destination {
         Destination::new(
@@ -2652,27 +3420,24 @@ mod tests {
 
     async fn fresh_core() -> TestCore {
         let state_home = tempfile::tempdir().expect("temp dir");
-        // Service start creates this; the generated pass file lands in it.
-        let pass_dir = identity::pass_file(state_home.path().to_path_buf())
-            .parent()
-            .expect("pass file dir")
-            .to_path_buf();
-        tokio::fs::create_dir_all(pass_dir).await.expect("state home layout");
         let path = state_home.path().join("config.toml");
-        let geoip_db = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/geoip-country.mmdb");
-        let toml = format!("version = 7\ngeoip_db = {:?}\n", geoip_db);
+        let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        let geoip_db = fixtures.join("geoip-country.mmdb");
+        let toml = format!("version = 7\ngeoip_db = {geoip_db:?}\ncurvy_zk_dir = {fixtures:?}\n");
         tokio::fs::write(&path, toml).await.expect("write config");
         let config = crate::config::read(&path).await.expect("valid config");
-        let worker_params = crate::worker_params::WorkerParams::new(
-            None,
-            None,
-            crate::worker_params::ConfigFileMode::Manual(path),
+        let spawn = crate::worker_params::SpawnParams::new(
             crate::worker_params::AllowFlags::default(),
             "https://blokli.invalid".parse().expect("valid url"),
-            net::Ipv4Addr::new(203, 0, 113, 7),
+            None,
             cowswap::DEFAULT_API_URL.parse().expect("valid url"),
-            state_home.path().to_path_buf(),
+            crate::dirs::user_dirs(state_home.path()),
         );
+        let blokli_ip = net::Ipv4Addr::new(203, 0, 113, 7);
+        let worker_params =
+            crate::worker_params::WorkerParams::new(spawn, blokli_ip, "test-net".to_string()).expect("valid network");
+        // The worker creates this before Core::init; the generated pass file lands in it.
+        worker_params.ensure_dirs().expect("state home layout");
         let (outgoing, from_core) = mpsc::channel(32);
         let (core, _) = Core::init(config, worker_params, None, outgoing)
             .await
@@ -2698,11 +3463,242 @@ mod tests {
         up
     }
 
+    fn session_metadata() -> SessionClientMetadata {
+        SessionClientMetadata {
+            target: "172.30.0.1:8000".to_string(),
+            destination: Address::from([1u8; 20]),
+            forward_path: HopRouting::try_from(1).expect("conversion cannot fail"),
+            return_path: HopRouting::try_from(1).expect("conversion cannot fail"),
+            protocol: edgli::hopr_lib::exports::network::types::types::IpProtocol::UDP,
+            bound_host: "127.0.0.1:4000".parse().expect("valid address"),
+            hopr_mtu: 1000,
+            surb_len: 200,
+            active_clients: vec![],
+            max_client_sessions: 1,
+            max_surb_upstream: None,
+            response_buffer: None,
+            session_pool: None,
+        }
+    }
+
     fn teardown_requested(from_core: &mut mpsc::Receiver<CoreToWorker>) -> bool {
         matches!(
             from_core.try_recv(),
             Ok(CoreToWorker::RequestToRoot(RequestToRoot::TearDownWg))
         )
+    }
+
+    fn cached_safe() -> SafeModule {
+        SafeModule {
+            safe_address: "0xfd7c0a50b9f0bac4967040c03219e2d452786cd4".to_string(),
+            module_address: "0xD9c11f07BfBC1914877d7395459223aFF9Dc2739".to_string(),
+        }
+    }
+
+    async fn core_starting_with_cached_safe() -> TestCore {
+        let mut test = fresh_core().await;
+        hopr_config::store_safe(&test.core.worker_params.network_cache_dir(), &cached_safe())
+            .await
+            .expect("store cached safe");
+        test.core.phase = Phase::Starting {
+            safe_module: cached_safe(),
+            edgli_init_state: None,
+            issue: None,
+        };
+        test.core.hopr_runner = Some(tokio::spawn(std::future::pending()));
+        test
+    }
+
+    fn chain_safe() -> SafeModule {
+        SafeModule {
+            safe_address: "0x1111111111111111111111111111111111111111".to_string(),
+            module_address: "0x2222222222222222222222222222222222222222".to_string(),
+        }
+    }
+
+    fn starting_safe(phase: &Phase) -> Option<SafeModule> {
+        match phase {
+            Phase::Starting { safe_module, .. } => Some(safe_module.clone()),
+            _ => None,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cached_safe_confirmed_on_chain_keeps_the_start_going() {
+        let TestCore {
+            mut core,
+            results,
+            _state_home,
+            ..
+        } = core_starting_with_cached_safe().await;
+        let mut confirmed = cached_safe();
+        confirmed.module_address = confirmed.module_address.to_lowercase();
+
+        core.on_results(
+            Results::CachedSafeChecked {
+                chain_safe: Some(confirmed),
+            },
+            &results,
+        )
+        .await;
+        core.cancel_on_shutdown.cancel();
+
+        let runner = core.hopr_runner.as_ref().expect("runner kept");
+        assert!(!runner.is_finished());
+        assert!(hopr_config::safe_file(&core.worker_params.network_cache_dir()).exists());
+    }
+
+    #[tokio::test]
+    async fn a_different_safe_on_chain_restarts_the_node_with_it() {
+        let TestCore {
+            mut core,
+            results,
+            _state_home,
+            ..
+        } = core_starting_with_cached_safe().await;
+        let old_runner = core.hopr_runner.as_ref().expect("runner").abort_handle();
+
+        core.on_results(
+            Results::CachedSafeChecked {
+                chain_safe: Some(chain_safe()),
+            },
+            &results,
+        )
+        .await;
+        core.cancel_on_shutdown.cancel();
+
+        assert!(old_runner.is_finished());
+        assert!(core.hopr_runner.is_some());
+        let restarted_with = starting_safe(&core.phase).expect("still starting");
+        assert!(restarted_with.matches(&chain_safe()));
+        let cache_dir = core.worker_params.network_cache_dir();
+        assert!(cache_dir.join("hopr.safe.stale").exists());
+    }
+
+    #[tokio::test]
+    async fn no_safe_on_chain_sets_the_cached_safe_aside_and_checks_the_chain() {
+        let TestCore {
+            mut core,
+            results,
+            _state_home,
+            ..
+        } = core_starting_with_cached_safe().await;
+        let cache_dir = core.worker_params.network_cache_dir();
+
+        core.on_results(Results::CachedSafeChecked { chain_safe: None }, &results)
+            .await;
+        core.cancel_on_shutdown.cancel();
+
+        assert!(matches!(core.phase, Phase::CheckingSafe { .. }));
+        assert!(core.hopr_runner.is_none());
+        assert!(!hopr_config::safe_file(&cache_dir).exists());
+        assert!(cache_dir.join("hopr.safe.stale").exists());
+    }
+
+    #[tokio::test]
+    async fn a_finished_runner_leaves_the_decision_to_its_queued_result() {
+        let TestCore {
+            mut core,
+            results,
+            _state_home,
+            ..
+        } = core_starting_with_cached_safe().await;
+        let finished = tokio::spawn(async {});
+        while !finished.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        core.hopr_runner = Some(finished);
+
+        core.on_results(
+            Results::CachedSafeChecked {
+                chain_safe: Some(chain_safe()),
+            },
+            &results,
+        )
+        .await;
+        core.cancel_on_shutdown.cancel();
+
+        let still_cached = starting_safe(&core.phase).expect("still starting");
+        assert!(still_cached.matches(&cached_safe()));
+        assert!(hopr_config::safe_file(&core.worker_params.network_cache_dir()).exists());
+    }
+
+    #[tokio::test]
+    async fn a_finished_start_stops_the_cached_safe_check() {
+        let TestCore {
+            mut core,
+            results,
+            _state_home,
+            ..
+        } = core_starting_with_cached_safe().await;
+        let check = core.cancel_cached_safe_check.clone();
+
+        core.on_results(
+            Results::Hopr {
+                res: Err(runner::Error::Chain(edgli::errors::EdgliError::OsError(
+                    "safe does not exist".to_string(),
+                ))),
+            },
+            &results,
+        )
+        .await;
+        core.cancel_on_shutdown.cancel();
+
+        assert!(check.is_cancelled());
+        assert!(core.hopr_runner.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_failed_start_sets_the_cached_safe_aside_and_checks_the_chain() {
+        let TestCore {
+            mut core,
+            results,
+            _state_home,
+            ..
+        } = core_starting_with_cached_safe().await;
+        let cache_dir = core.worker_params.network_cache_dir();
+
+        core.on_results(
+            Results::Hopr {
+                res: Err(runner::Error::Chain(edgli::errors::EdgliError::OsError(
+                    "safe does not exist".to_string(),
+                ))),
+            },
+            &results,
+        )
+        .await;
+        core.cancel_on_shutdown.cancel();
+
+        assert!(matches!(core.phase, Phase::CheckingSafe { .. }));
+        assert!(!hopr_config::safe_file(&cache_dir).exists());
+        assert!(cache_dir.join("hopr.safe.stale").exists());
+    }
+
+    #[tokio::test]
+    async fn nerd_stats_waits_until_ticket_params_are_watched() {
+        let TestCore { mut core, results, .. } = fresh_core().await;
+
+        let (resp, response) = tokio::sync::oneshot::channel();
+        core.on_event(
+            WorkerToCore::WorkerCommand {
+                cmd: WorkerCommand::NerdStats,
+                resp,
+            },
+            &results,
+        )
+        .await;
+        core.cancel_on_shutdown.cancel();
+
+        let Response::NerdStats(stats) = response.await.unwrap() else {
+            panic!("expected nerd stats");
+        };
+        assert!(matches!(
+            *stats,
+            ipc::NerdStats::NoInfo {
+                tickets: ipc::TicketStatsStatus::Waiting,
+                ..
+            }
+        ));
     }
 
     #[tokio::test]
@@ -2722,6 +3718,41 @@ mod tests {
         assert!(matches!(core.phase, Phase::HoprRunning));
         let resume = core.resume.as_ref().expect("key kept");
         assert_eq!(resume.wireguard.key_pair.public_key, "pub");
+    }
+
+    #[tokio::test]
+    async fn automatic_reconnect_preserves_pix_failures_but_user_disconnect_resets_them() {
+        let TestCore { mut core, results, .. } = fresh_core().await;
+        let conn = connected_with_key("exit");
+        let destination = conn.destination.key();
+        core.phase = Phase::Connected(conn.clone());
+        core.pix_hold_failures.record_failed(destination);
+
+        core.reconnect_in_place(conn, true, &results).await;
+        assert_eq!(
+            core.pix_hold_failures
+                .end_hold_for(&destination, Some(Deposit::Failed), false),
+            None
+        );
+
+        // Also cover a user disconnect between attempts, when there is no active connection.
+        let (resp, response) = tokio::sync::oneshot::channel();
+        core.on_event(
+            WorkerToCore::WorkerCommand {
+                cmd: WorkerCommand::Disconnect,
+                resp,
+            },
+            &results,
+        )
+        .await;
+        assert!(matches!(response.await.unwrap(), Response::Disconnect(_)));
+        core.pix_hold_failures.move_to(destination);
+        assert_eq!(
+            core.pix_hold_failures
+                .end_hold_for(&destination, Some(Deposit::Failed), false),
+            Some(Deposit::Failed)
+        );
+        core.cancel_on_shutdown.cancel();
     }
 
     #[tokio::test]
@@ -2763,6 +3794,131 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_dead_probe_listener_restarts_the_attempt_instead_of_the_worker() {
+        let TestCore { mut core, results, .. } = fresh_core().await;
+        let conn = connected_with_key("exit");
+        core.target = Some(conn.destination.connect_id.clone());
+        core.phase = Phase::Connecting(conn);
+        let err = crate::gvpn_client::tests::closed_listener_error().await;
+
+        let keep_worker = core
+            .on_results(
+                Results::ConnectionResult {
+                    res: Err(connection::up::Error::GvpnClient(err)),
+                },
+                &results,
+            )
+            .await;
+
+        assert!(keep_worker);
+        assert!(matches!(core.phase, Phase::HoprRunning));
+        assert!(core.resume.is_some(), "key kept");
+        let issue = core.connect_issue.as_ref().expect("connect issue noted");
+        assert_eq!(
+            issue.kind,
+            ipc::ConnectIssueKind::RegistrationFailed {
+                reason: ipc::RegistrationFailure::LocalListenerUnreachable
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn a_pump_exit_before_the_connect_result_fails_the_attempt() {
+        let TestCore { mut core, results, .. } = fresh_core().await;
+        let conn = attempt("exit", UpPhase::ConnectionEstablished);
+        let key = conn.destination.key();
+        core.route_healths.insert(key, tracker(&conn.destination));
+        core.target = Some(conn.destination.connect_id.clone());
+        core.phase = Phase::Connecting(conn);
+
+        core.on_results(
+            Results::WgPumpExited {
+                reason: "SessionClosed".to_string(),
+                device_lost: false,
+                generation: core.connection_generation,
+            },
+            &results,
+        )
+        .await;
+        let keep_worker = core
+            .on_results(
+                Results::ConnectionResult {
+                    res: Ok(session_metadata()),
+                },
+                &results,
+            )
+            .await;
+
+        assert!(keep_worker);
+        assert!(matches!(core.phase, Phase::Connecting(_)), "retrying in place");
+        let issue = core.connect_issue.as_ref().expect("connect issue noted");
+        assert_eq!(issue.message, "wg pump exited: SessionClosed");
+        // Graph walks clear route health errors, so the connect error must live only on the issue.
+        let route_error = core.route_healths.get(&key).and_then(|rh| rh.last_error());
+        assert_eq!(route_error, None);
+        core.cancel_on_shutdown.cancel();
+    }
+
+    #[tokio::test]
+    async fn a_pump_exit_of_a_replaced_attempt_is_ignored() {
+        let TestCore { mut core, results, .. } = fresh_core().await;
+        let conn = attempt("exit", UpPhase::ConnectionEstablished);
+        core.route_healths
+            .insert(conn.destination.key(), tracker(&conn.destination));
+        core.target = Some(conn.destination.connect_id.clone());
+        core.phase = Phase::Connecting(conn);
+        core.connection_generation = 1;
+
+        core.on_results(
+            Results::WgPumpExited {
+                reason: "SessionClosed".to_string(),
+                device_lost: true,
+                generation: 0,
+            },
+            &results,
+        )
+        .await;
+        core.on_results(
+            Results::ConnectionResult {
+                res: Ok(session_metadata()),
+            },
+            &results,
+        )
+        .await;
+
+        assert!(matches!(core.phase, Phase::Connected(_)));
+        core.cancel_on_shutdown.cancel();
+    }
+
+    #[tokio::test]
+    async fn a_lost_device_while_connecting_is_rebuilt_on_retry() {
+        let TestCore {
+            mut core,
+            mut from_core,
+            results,
+            ..
+        } = fresh_core().await;
+        let mut conn = connected_with_key("exit");
+        conn.pump_exit = Some(connection::up::PumpExit {
+            reason: "TunClosed".to_string(),
+            device_lost: true,
+        });
+        core.target = Some(conn.destination.connect_id.clone());
+        core.phase = Phase::Connecting(conn);
+
+        core.on_results(
+            Results::RetryConnect {
+                generation: core.connection_generation,
+            },
+            &results,
+        )
+        .await;
+
+        assert!(teardown_requested(&mut from_core));
+        assert!(core.resume.is_some(), "key kept");
+    }
+
+    #[tokio::test]
     async fn a_connection_without_a_key_reconnects_fresh() {
         let TestCore { mut core, results, .. } = fresh_core().await;
 
@@ -2794,6 +3950,45 @@ mod tests {
         let down: connection::down::Down = resume.into();
         assert_eq!(down.wg_public_key, "pub");
         assert_eq!(down.destination.connect_id, destination("exit").connect_id);
+    }
+
+    #[tokio::test]
+    async fn a_reconnect_keeps_the_paid_pseudonym_until_it_was_offered() {
+        use edgli::hopr_lib::api::types::crypto_random::Randomizable;
+        let TestCore { mut core, results, .. } = fresh_core().await;
+        let pseudonym = HoprPseudonym::random();
+        let mut never_offered = connected_with_key("exit");
+        never_offered.unoffered_paid_pseudonym = Some(pseudonym);
+        never_offered.connect_progress(connection::up::Progress::RegisterWg);
+
+        core.reconnect_in_place(never_offered, true, &results).await;
+
+        let resume = core.resume.take().expect("key kept");
+        assert_eq!(resume.paid_pseudonym, Some(pseudonym));
+
+        let mut offered = connected_with_key("exit");
+        offered.unoffered_paid_pseudonym = Some(pseudonym);
+        let registration = serde_json::from_value(serde_json::json!({
+            "public_key": "pub",
+            "ip": "10.128.0.5",
+            "newly_registered": false,
+            "server_public_key": "srv",
+            "preshared_key": "psk",
+        }))
+        .expect("valid registration");
+        offered.connect_progress(connection::up::Progress::OpenPing(registration));
+
+        core.reconnect_in_place(offered, true, &results).await;
+
+        let resume = core.resume.take().expect("key kept");
+        assert_eq!(resume.paid_pseudonym, None);
+    }
+
+    #[test]
+    fn a_session_id_parses_back_into_its_pseudonym() {
+        use edgli::hopr_lib::api::types::crypto_random::Randomizable;
+        let pseudonym = HoprPseudonym::random();
+        assert_eq!(HoprPseudonym::from_hex(pseudonym.as_ref()).ok(), Some(pseudonym));
     }
 
     #[tokio::test(start_paused = true)]
@@ -2975,67 +4170,233 @@ mod tests {
         assert!(keys.is_empty());
     }
 
+    fn with_sidecar(mut conn: connection::up::Up) -> connection::up::Up {
+        conn.relayer_sidecar = Some(hopr::RelayerSidecarHandle {
+            number: 1,
+            session: session_metadata(),
+        });
+        conn
+    }
+
+    #[test]
+    fn pix_deposits_wait_while_the_armed_killswitch_has_no_sidecar() {
+        assert!(pix_deposits_held(
+            &Phase::Connecting(attempt("exit", UpPhase::KillswitchLockdown)),
+            true
+        ));
+        // Without its side-car a connected session's relayer calls would ride the tunnel they pay for.
+        assert!(pix_deposits_held(
+            &Phase::Connected(attempt("exit", UpPhase::AdjustToMain)),
+            true
+        ));
+        // Waiting on route health between reconnect attempts.
+        assert!(pix_deposits_held(&Phase::HoprRunning, true));
+    }
+
+    #[test]
+    fn pix_deposits_flow_once_the_sidecar_is_open_or_the_killswitch_is_lifted() {
+        assert!(!pix_deposits_held(
+            &Phase::Connecting(with_sidecar(attempt("exit", UpPhase::KillswitchLockdown))),
+            true
+        ));
+        assert!(!pix_deposits_held(
+            &Phase::Connected(with_sidecar(attempt("exit", UpPhase::AdjustToMain))),
+            true
+        ));
+        assert!(!pix_deposits_held(
+            &Phase::Connecting(attempt("exit", UpPhase::OpeningPing)),
+            false
+        ));
+        assert!(!pix_deposits_held(&Phase::HoprRunning, false));
+    }
+
+    fn view(phase: &Phase, reconnecting_since: Option<SystemTime>, target: Option<&str>) -> ipc::Connection {
+        connection_view(phase, reconnecting_since, target, None, 3, None, None)
+    }
+
     #[test]
     fn waiting_on_route_health_reports_a_reconnect_without_a_phase() {
         let since = SystemTime::UNIX_EPOCH;
-        let (connecting, reconnecting) = connection_infos(&Phase::HoprRunning, Some(since), Some("exit"));
-        assert!(connecting.is_none());
-        let info = reconnecting.expect("the reconnect intent must be reported");
-        assert_eq!(info.destination_id, "exit");
-        assert_eq!(info.since, since);
-        assert!(info.phase.is_none());
+        assert_eq!(
+            view(&Phase::HoprRunning, Some(since), Some("exit")),
+            ipc::Connection::Reconnecting {
+                destination: "exit".into(),
+                since,
+                phase: None,
+                step: None,
+                issue: None,
+            }
+        );
     }
 
     #[test]
     fn a_first_connect_waiting_on_route_health_is_not_a_reconnect() {
-        let (connecting, reconnecting) = connection_infos(&Phase::HoprRunning, None, Some("exit"));
-        assert!(connecting.is_none());
-        assert!(reconnecting.is_none());
+        assert_eq!(
+            view(&Phase::HoprRunning, None, Some("exit")),
+            ipc::Connection::Disconnected
+        );
+    }
+
+    #[test]
+    fn a_connect_waiting_on_the_probe_is_checking_the_exit() {
+        let since = SystemTime::UNIX_EPOCH;
+        let issue = ipc::ConnectIssue {
+            kind: ipc::ConnectIssueKind::ExitUnreachable,
+            attempts: 3,
+            message: "no path".to_string(),
+        };
+        let connection = connection_view(
+            &Phase::HoprRunning,
+            None,
+            Some("exit"),
+            Some(since),
+            3,
+            Some(issue.clone()),
+            None,
+        );
+        assert_eq!(
+            connection,
+            ipc::Connection::Connecting {
+                destination: "exit".into(),
+                since,
+                phase: UpPhase::Init,
+                step: ipc::ConnectStep::CheckingExit,
+                issue: Some(issue),
+                pix: None,
+            }
+        );
+    }
+
+    #[test]
+    fn a_reconnect_waiting_on_the_probe_is_checking_the_exit() {
+        let since = SystemTime::UNIX_EPOCH;
+        let connection = connection_view(
+            &Phase::HoprRunning,
+            Some(since),
+            Some("exit"),
+            Some(since),
+            3,
+            None,
+            None,
+        );
+        assert!(
+            matches!(
+                connection,
+                ipc::Connection::Reconnecting {
+                    phase: None,
+                    step: Some(ipc::ConnectStep::CheckingExit),
+                    ..
+                }
+            ),
+            "{connection:?}"
+        );
     }
 
     // After a worker restart the target can name a discovered exit the config has never seen.
     #[test]
     fn a_target_not_yet_published_by_discovery_is_still_reported() {
-        let since = SystemTime::UNIX_EPOCH;
-        let (connecting, reconnecting) = connection_infos(&Phase::HoprRunning, Some(since), Some("0xdiscovered"));
-        assert!(connecting.is_none());
-        let info = reconnecting.expect("the reconnect intent must survive an unresolved target");
-        assert_eq!(info.destination_id, "0xdiscovered");
+        let connection = view(&Phase::HoprRunning, Some(SystemTime::UNIX_EPOCH), Some("0xdiscovered"));
+        assert!(matches!(connection, ipc::Connection::Reconnecting { .. }));
+        assert_eq!(connection.destination(), Some(&"0xdiscovered".into()));
     }
 
     #[test]
     fn a_cleared_target_reports_nothing() {
-        let (connecting, reconnecting) = connection_infos(&Phase::HoprRunning, Some(SystemTime::UNIX_EPOCH), None);
-        assert!(connecting.is_none());
-        assert!(reconnecting.is_none());
+        assert_eq!(
+            view(&Phase::HoprRunning, Some(SystemTime::UNIX_EPOCH), None),
+            ipc::Connection::Disconnected
+        );
     }
 
     #[test]
     fn an_attempt_in_flight_reports_its_phase() {
         let phase = Phase::Connecting(attempt("exit", UpPhase::VerifyPing));
-        let (connecting, reconnecting) = connection_infos(&phase, Some(SystemTime::UNIX_EPOCH), Some("exit"));
-        assert!(connecting.is_none());
-        let info = reconnecting.expect("the reconnect must be reported");
-        assert_eq!(info.destination_id, "exit");
-        assert_eq!(info.phase, Some(UpPhase::VerifyPing));
+        assert_eq!(
+            view(&phase, Some(SystemTime::UNIX_EPOCH), Some("exit")),
+            ipc::Connection::Reconnecting {
+                destination: "exit".into(),
+                since: SystemTime::UNIX_EPOCH,
+                phase: Some(UpPhase::VerifyPing),
+                step: Some(ipc::ConnectStep::Verifying),
+                issue: None,
+            }
+        );
     }
 
-    // Guards the system tests, which poll `connecting` to follow a fresh connection.
+    #[test]
+    fn a_session_closed_while_awaiting_payment_is_a_failed_payment() {
+        assert_eq!(
+            pump_exit_issue(&UpPhase::AwaitingPayment),
+            ipc::ConnectIssueKind::PaymentFailed
+        );
+        assert_eq!(
+            pump_exit_issue(&UpPhase::EstablishWgTunnel),
+            ipc::ConnectIssueKind::ExitUnreachable
+        );
+    }
+
+    #[test]
+    fn a_repeated_issue_counts_up_and_another_starts_over() {
+        let route = ipc::ConnectIssueKind::PaymentRouteUnavailable;
+        let first = next_connect_issue(None, route, "first".to_string());
+        let again = next_connect_issue(Some(first.clone()), route, "again".to_string());
+        let other = next_connect_issue(
+            Some(again.clone()),
+            ipc::ConnectIssueKind::ExitUnreachable,
+            "other".to_string(),
+        );
+        assert_eq!((first.attempts, again.attempts, other.attempts), (1, 2, 1));
+        assert_eq!(again.message, "again", "the latest failure wins");
+    }
+
+    #[test]
+    fn another_registration_reason_keeps_counting() {
+        let timeout = ipc::ConnectIssueKind::RegistrationFailed {
+            reason: ipc::RegistrationFailure::Timeout,
+        };
+        let reset = ipc::ConnectIssueKind::RegistrationFailed {
+            reason: ipc::RegistrationFailure::ConnectionReset,
+        };
+        let first = next_connect_issue(None, timeout, "timed out".to_string());
+        let again = next_connect_issue(Some(first), reset, "reset".to_string());
+        assert_eq!(again.attempts, 2);
+        assert_eq!(again.kind, reset, "the latest reason wins");
+    }
+
+    #[test]
+    fn an_attempt_reports_its_issue() {
+        let phase = Phase::Connecting(attempt("exit", UpPhase::KillswitchLockdown));
+        let issue = ipc::ConnectIssue {
+            kind: ipc::ConnectIssueKind::PaymentRouteUnavailable,
+            attempts: 2,
+            message: "no relayer route".to_string(),
+        };
+        let connection = connection_view(&phase, None, None, None, 3, Some(issue.clone()), None);
+        assert!(
+            matches!(connection, ipc::Connection::Connecting { step: ipc::ConnectStep::Securing, issue: Some(ref i), .. } if *i == issue),
+            "{connection:?}"
+        );
+    }
+
+    // Guards the system tests, which poll for `connecting` to follow a fresh connection.
     #[test]
     fn a_fresh_connection_still_reports_connecting() {
         let phase = Phase::Connecting(attempt("exit", UpPhase::VerifyPing));
-        let (connecting, reconnecting) = connection_infos(&phase, None, None);
-        assert!(reconnecting.is_none());
-        let info = connecting.expect("connecting must be reported");
-        assert_eq!(info.destination_id, "exit");
-        assert_eq!(info.phase, UpPhase::VerifyPing);
+        let connection = view(&phase, None, None);
+        assert!(
+            matches!(connection, ipc::Connection::Connecting { ref phase, .. } if *phase == UpPhase::VerifyPing),
+            "{connection:?}"
+        );
+        assert_eq!(connection.destination(), Some(&"exit".into()));
     }
 
     #[test]
     fn a_live_connection_never_reports_a_reconnect() {
         let phase = Phase::Connected(attempt("exit", UpPhase::ConnectionEstablished));
-        let (connecting, reconnecting) = connection_infos(&phase, Some(SystemTime::UNIX_EPOCH), Some("exit"));
-        assert!(connecting.is_none());
-        assert!(reconnecting.is_none());
+        let connection = view(&phase, Some(SystemTime::UNIX_EPOCH), Some("exit"));
+        assert!(
+            matches!(connection, ipc::Connection::Connected { .. }),
+            "{connection:?}"
+        );
     }
 }

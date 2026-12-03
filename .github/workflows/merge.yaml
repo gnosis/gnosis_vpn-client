@@ -6,7 +6,6 @@ on:
       # - synchronize
     branches:
       - main
-      - 'release/**'
 concurrency:
   group: merge-${{ github.event.pull_request.base.ref }}
   cancel-in-progress: false
@@ -29,12 +28,13 @@ jobs:
           - architecture: aarch64-darwin
             runner: ${{ vars.MACOS_RUNNER }} # Posible values are: `macos-26-xlarge` or `depot-macos-26`
             build_command: nix build -L .#binary-gnosis_vpn-aarch64-darwin
-    uses: hoprnet/hopr-workflows/.github/workflows/build-binaries.yaml@45221eb1aadfc5c46751306c5c7d6d291c8a24b3 # build-binaries-v3.1.2
+    uses: hoprnet/hopr-workflows/.github/workflows/build-binaries.yaml@f15435652c572ad5688af679f0e2b153c98c9773 # build-binaries-v4.0.2
     permissions:
       contents: read
+      pull-requests: read
       id-token: write
     with:
-      source_branch: ${{ github.event.pull_request.base.ref }}
+      repo_sha: ${{ github.event.pull_request.merge_commit_sha }}
       version_type: pr
       architecture: ${{ matrix.architecture }}
       cachix_cache_name: gnosis-vpn-client
@@ -63,7 +63,7 @@ jobs:
     steps:
       - name: Generate GitHub App token
         id: bot-token
-        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
         with:
           client-id: ${{ secrets.GH_APP_GNOSISVPN_CLIENT_ID }}
           private-key: ${{ secrets.GH_APP_GNOSISVPN_BOT_PRIVATE_KEY }}
@@ -73,5 +73,4 @@ jobs:
         with:
           token: ${{ steps.bot-token.outputs.token }}
           repository: gnosis/gnosis_vpn
-          # installer lines split at 0.100.0: main feeds the experimental line, release/** the standard one
-          event-type: ${{ github.event.pull_request.base.ref == 'main' && 'experimental_build' || 'snapshot_build' }}
+          event-type: snapshot_build

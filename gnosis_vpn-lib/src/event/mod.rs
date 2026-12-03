@@ -6,10 +6,13 @@ use tokio::sync::oneshot;
 use std::net::Ipv4Addr;
 use std::time::Duration;
 
-use crate::command::{Response, WorkerCommand};
+use gnosis_vpn_ipc::{Response, ServiceError};
+
+use crate::command::WorkerCommand;
 use crate::config::Config;
+use crate::killswitch::TunnelAccess;
 use crate::ping;
-use crate::worker_params::WorkerParams;
+use crate::worker_params::SpawnParams;
 
 /// Messages sent from worker to core application logic
 #[derive(Debug)]
@@ -19,6 +22,8 @@ pub enum WorkerToCore {
         cmd: WorkerCommand,
         resp: oneshot::Sender<Response>,
     },
+    /// Root saw the network change; nobody waits for an answer.
+    ForceReconnect,
     Shutdown,
     /// Result of a request to root
     ResponseFromRoot(ResponseFromRoot),
@@ -36,16 +41,16 @@ pub enum CoreToWorker {
 pub enum RootToWorker {
     /// Wrap up and tear down any resources before worker process exits
     Shutdown,
-    /// Rotate logs
-    RotateLogs,
     /// Startup parameters
     StartupParams {
         config: Box<Config>,
-        worker_params: Box<WorkerParams>,
+        spawn_params: Box<SpawnParams>,
         target_dest_id: Option<String>,
     },
     /// Socket command received by root
     WorkerCommand { cmd: WorkerCommand, id: u64 },
+    /// The network changed; re-establish the connection, fire-and-forget
+    ForceReconnect,
     /// Result of a request to root
     ResponseFromRoot(ResponseFromRoot),
 }
@@ -55,6 +60,8 @@ pub enum RootToWorker {
 pub enum WorkerToRoot {
     /// Response to a socket command
     Response { resp: Box<Response>, id: u64 },
+    /// A socket command the worker cannot answer yet
+    Refused { error: ServiceError, id: u64 },
     /// Request to root execution
     RequestToRoot(RequestToRoot),
 }
@@ -64,8 +71,7 @@ pub enum WorkerToRoot {
 pub(crate) enum RunnerToRoot {
     KillswitchLockdown {
         peer_ips: Vec<Ipv4Addr>,
-        /// None arms the killswitch before the tunnel exists.
-        interface: Option<String>,
+        tunnel: TunnelAccess,
         resp: oneshot::Sender<Result<(), String>>,
     },
     /// Ask root to provision the TUN device and split-tunnel routing for the
@@ -97,7 +103,9 @@ pub enum RequestToRoot {
     KillswitchLockdown {
         request_id: u64,
         peer_ips: Vec<Ipv4Addr>,
-        interface: Option<String>,
+        /// Exempt like the peers, or the worker loses chain access once armed.
+        blokli_ip: Ipv4Addr,
+        tunnel: TunnelAccess,
     },
     SetupTunnel {
         request_id: u64,
@@ -105,6 +113,7 @@ pub enum RequestToRoot {
         mtu: u32,
         dns: Option<String>,
         peer_ips: Vec<Ipv4Addr>,
+        blokli_ip: Ipv4Addr,
     },
     TearDownWg,
     Ping {
@@ -165,7 +174,7 @@ mod tests {
             value,
             serde_json::json!({
                 "Response": {
-                    "resp": "Pong",
+                    "resp": {"type": "pong"},
                     "id": 42
                 }
             })
@@ -180,6 +189,7 @@ mod tests {
             mtu: 1420,
             dns: Some("1.1.1.1,8.8.8.8".to_string()),
             peer_ips: vec![Ipv4Addr::new(192, 0, 2, 1), Ipv4Addr::new(198, 51, 100, 42)],
+            blokli_ip: Ipv4Addr::new(203, 0, 113, 7),
         };
         let json = serde_json::to_string(&request).expect("serialize");
         let decoded: RequestToRoot = serde_json::from_str(&json).expect("deserialize");
@@ -190,8 +200,10 @@ mod tests {
                 mtu,
                 dns,
                 peer_ips,
+                blokli_ip,
             } => {
                 assert_eq!(request_id, 7);
+                assert_eq!(blokli_ip, Ipv4Addr::new(203, 0, 113, 7));
                 assert_eq!(interface_address, "10.128.0.5/9");
                 assert_eq!(mtu, 1420);
                 assert_eq!(dns.as_deref(), Some("1.1.1.1,8.8.8.8"));

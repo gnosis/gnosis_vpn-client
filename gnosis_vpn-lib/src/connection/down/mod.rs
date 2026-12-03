@@ -1,13 +1,11 @@
-use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use std::fmt::{self, Display};
 use std::time::{Duration, SystemTime};
 
 use crate::connection::destination::Destination;
-use crate::connection::options::SurbConfigError;
 use crate::hopr::HoprError;
-use crate::{connection, gvpn_client, log_output, ping};
+use crate::{connection, gvpn_client, ping};
 
 pub(crate) mod runner;
 
@@ -22,13 +20,7 @@ pub struct Down {
     pub wg_public_key: String,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-pub enum Phase {
-    Disconnecting,
-    OpeningBridge,
-    UnregisterWg,
-    ClosingBridge,
-}
+pub use gnosis_vpn_ipc::DisconnectPhase as Phase;
 
 #[derive(Debug, Error)]
 pub(crate) enum Error {
@@ -38,8 +30,6 @@ pub(crate) enum Error {
     GvpnClient(#[from] gvpn_client::Error),
     #[error(transparent)]
     Ping(#[from] ping::Error),
-    #[error("Surb config error: {0}")]
-    SurbConfig(#[from] SurbConfigError),
     #[error("unregister exceeded its {0:?} budget")]
     Timeout(Duration),
 }
@@ -99,19 +89,7 @@ impl Display for Down {
             "Disconnection from {} ({:?} since {})",
             self.destination,
             self.phase.1,
-            log_output::elapsed(&self.phase.0)
+            gnosis_vpn_ipc::elapsed(&self.phase.0)
         )
-    }
-}
-
-impl Display for Phase {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let phase_str = match self {
-            Phase::Disconnecting => "Disconnecting",
-            Phase::OpeningBridge => "Opening bridge connection",
-            Phase::UnregisterWg => "Unregistering WireGuard public key",
-            Phase::ClosingBridge => "Closing bridge connection",
-        };
-        write!(f, "{}", phase_str)
     }
 }

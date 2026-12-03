@@ -1,5 +1,8 @@
+use edgli::hopr_lib::api::types::internal::protocol::HoprPseudonym;
 use edgli::hopr_lib::exports::transport::{HoprSessionConfigurator, SurbBalancerConfig};
-use serde::{Deserialize, Serialize};
+use gnosis_vpn_ipc::{
+    ConnectIssueKind, ConnectStep, InternalFailure, PaymentProgress, PixChunkStats, PixPhase, RegistrationFailure,
+};
 use thiserror::Error;
 
 use std::collections::VecDeque;
@@ -9,11 +12,12 @@ use std::time::{Duration, SystemTime};
 use crate::connection::destination::Destination;
 use crate::connection::options::{SurbConfigError, SurbRampOptions};
 use crate::gvpn_client::Registration;
-use crate::hopr::HoprError;
+use crate::hopr::pix_chunks::Deposit;
 use crate::hopr::types::SessionClientMetadata;
+use crate::hopr::{HoprError, RelayerSidecarHandle};
 use crate::wg_tunnel::{self, TunnelStatsSample};
 use crate::wireguard::WireGuard;
-use crate::{gvpn_client, log_output, remote_data, wireguard};
+use crate::{gvpn_client, remote_data, wireguard};
 
 pub(crate) mod runner;
 
@@ -32,6 +36,8 @@ pub enum SessionKind {
 #[derive(Clone, Debug)]
 pub enum Progress {
     PeerIps,
+    /// Relayer calls now reach the Curvy relayer through this exit, outside the tunnel.
+    RelayerSidecar(RelayerSidecarHandle),
     KillswitchLockdown,
     GenerateWg,
     WgGenerated(WireGuard),
@@ -41,6 +47,8 @@ pub enum Progress {
     /// Handle to adjust the active session's SURB balancer, retained on `Up`
     /// so `core` can reconfigure it from live telemetry, not just once here.
     SessionConfigurator(HoprSessionConfigurator),
+    /// The exit has asked for this session's deposit and not served it yet; user traffic waits.
+    AwaitingPayment,
     Ping,
     AdjustToMain(Duration),
     /// Sets the SURB balancer's desired target; `core` slews toward it at the given ramp pacing.
@@ -92,7 +100,7 @@ fn step_towards(current: u64, target: u64, rate_per_sec: u64, elapsed: Duration)
     }
 }
 
-/// Moves `applied`'s capacity fields toward `target` by at most `rate`, never overshooting; decay/sustain flags come from `target` as-is.
+/// Moves `applied`'s capacity fields toward `target` by at most `rate`, never overshooting; every other field comes from `target` as-is.
 pub(crate) fn slew_towards(
     applied: SurbBalancerConfig,
     target: SurbBalancerConfig,
@@ -112,8 +120,7 @@ pub(crate) fn slew_towards(
             rate.rate_per_sec,
             elapsed,
         ),
-        surb_decay: target.surb_decay,
-        sustain_on_return_path_loss: target.sustain_on_return_path_loss,
+        ..target
     }
 }
 
@@ -125,15 +132,18 @@ fn ramp_position(ramp: SurbRamp, target: SurbBalancerConfig, now: SystemTime) ->
 
 #[derive(Debug)]
 pub enum Setback {
-    RegisterWg(String),
+    RegisterWg { reason: RegistrationFailure, error: String },
     OpenPing(String),
     Ping(String),
+    RelayerSidecar(String),
 }
 
 #[derive(Debug, Error)]
 pub(crate) enum Error {
     #[error("Hopr error: {0}")]
     Hopr(#[from] HoprError),
+    #[error("Relayer side-car error: {0}")]
+    RelayerSidecar(#[source] HoprError),
     #[error("Gvpn client error: {0}")]
     GvpnClient(#[from] gvpn_client::Error),
     #[error("Ping error: {0}")]
@@ -148,6 +158,8 @@ pub(crate) enum Error {
     WireGuard(#[from] wireguard::Error),
     #[error("Remote data error: {0}")]
     RemoteData(#[from] remote_data::Error),
+    #[error("PIX deposit for the session {0}, so the exit will not serve it")]
+    Payment(Deposit),
 }
 
 /// Contains stateful data of establishing a VPN connection to a destination.
@@ -176,6 +188,53 @@ pub struct Up {
     /// SURB balancer setpoint actually pushed to the session so far.
     pub surb_applied: Option<SurbBalancerConfig>,
     surb_ramp: Option<SurbRamp>,
+    /// Exit packets on the main session seen during the current stall; they tell a PIX gate block from a dead path.
+    exit_replies: Option<ExitReplies>,
+    /// Set while a stall is held because the exit awaits this session's PIX payment.
+    pub payment_hold_since: Option<SystemTime>,
+    /// Set once the exit's PIX gate explains the stall; status only, the hold decides reconnects.
+    pub awaiting_payment_since: Option<SystemTime>,
+    /// Carried over from the previous attempt until this one offers it to the exit.
+    pub unoffered_paid_pseudonym: Option<HoprPseudonym>,
+    /// Set when the pump exits before the attempt is Connected; it fails the attempt whatever the runner reports.
+    pub pump_exit: Option<PumpExit>,
+    /// Carries the PIX relayer calls; closed with the attempt.
+    pub relayer_sidecar: Option<RelayerSidecarHandle>,
+}
+
+#[derive(Clone, Debug)]
+pub struct PumpExit {
+    pub reason: String,
+    /// The TUN fd is gone, so the retry must rebuild the device.
+    pub device_lost: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ExitReplies {
+    surbs_consumed: u64,
+    grew_at: Option<SystemTime>,
+}
+
+/// What core does about the inbound stall after a WireGuard sample.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum StallVerdict {
+    Fine,
+    HoldStarted,
+    Held,
+    /// Inbound came back during the hold: the exit got its payment.
+    HoldResumed {
+        held_for: Duration,
+    },
+    /// The exit went quiet on the session during the hold, so the gate no longer explains the stall.
+    HoldBroken {
+        held_for: Duration,
+    },
+    /// The deposit for an unconfirmed chunk will not be paid, so the gate will not open.
+    HoldFailed {
+        held_for: Duration,
+        reason: Deposit,
+    },
+    Reconnect,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -194,6 +253,9 @@ pub struct TunnelPing {
 /// Inbound flat this long after outbound grew is a stalled path, whatever a late reply says.
 const INBOUND_STALL: Duration = Duration::from_secs(8);
 
+/// rx growth over a ping's window that counts as flow; 148 B handshake retries on a dead uplink stay below it.
+const MIN_INBOUND_FLOW_BYTES: u64 = 1024;
+
 /// Stall runs past this are logged when they end: the false positives a lower trigger would have produced.
 const COUNTER_STALL_MARKER: Duration = Duration::from_secs(16);
 
@@ -205,29 +267,88 @@ pub(crate) const COUNTER_STALL_RECONNECT: Duration = Duration::from_secs(20);
 enum Inbound {
     /// rx flat for at least `INBOUND_STALL` since tx grew.
     Stalled,
-    /// rx grew between every pair of samples.
+    /// rx grew between every pair of samples, by at least [`MIN_INBOUND_FLOW_BYTES`] over the window.
     Flowing,
     /// Too few samples, or an idle tunnel: the ping result stands on its own.
     Unclear,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-pub enum Phase {
-    Init,
-    GatherPeerIps,
-    KillswitchLockdown,
-    GeneratingWg,
-    RegisterWg,
-    OpeningPing,
-    EstablishWgTunnel,
-    VerifyPing,
-    AdjustToMain,
-    ConnectionEstablished,
-}
+pub use gnosis_vpn_ipc::ConnectPhase as Phase;
 
 impl Error {
     pub fn is_ping_error(&self) -> bool {
         matches!(self, Error::Ping(_))
+    }
+
+    pub fn issue(&self) -> ConnectIssueKind {
+        match self {
+            Error::Hopr(_) => ConnectIssueKind::ExitUnreachable,
+            Error::RelayerSidecar(_) => ConnectIssueKind::PaymentRouteUnavailable,
+            Error::GvpnClient(err) => ConnectIssueKind::RegistrationFailed { reason: err.failure() },
+            Error::Ping(_) => ConnectIssueKind::TunnelUnverified,
+            Error::Payment(Deposit::Refused) => ConnectIssueKind::InsufficientFunds,
+            Error::Payment(_) => ConnectIssueKind::PaymentFailed,
+            Error::Runtime(_) => internal(InternalFailure::Runtime),
+            Error::SurbConfig(_) => internal(InternalFailure::SurbConfig),
+            Error::Routing(_) => internal(InternalFailure::Routing),
+            Error::WireGuard(_) => internal(InternalFailure::WireGuard),
+            Error::RemoteData(_) => internal(InternalFailure::RemoteData),
+        }
+    }
+
+    /// The kind already names the step, so only the cause is left for the status line.
+    pub fn message(&self) -> String {
+        match self {
+            Error::Ping(text) | Error::Runtime(text) | Error::Routing(text) => text.clone(),
+            other => root_cause(other),
+        }
+    }
+}
+
+/// The innermost error in the chain, for the status line; logs keep the full chain.
+pub(crate) fn root_cause(err: &dyn std::error::Error) -> String {
+    let mut current = err;
+    while let Some(source) = current.source() {
+        current = source;
+    }
+    current.to_string()
+}
+
+fn internal(reason: InternalFailure) -> ConnectIssueKind {
+    ConnectIssueKind::Internal { reason }
+}
+
+impl Setback {
+    pub fn issue(&self) -> ConnectIssueKind {
+        match self {
+            Setback::RegisterWg { reason, .. } => ConnectIssueKind::RegistrationFailed { reason: *reason },
+            Setback::OpenPing(_) => ConnectIssueKind::ExitUnreachable,
+            Setback::Ping(_) => ConnectIssueKind::TunnelUnverified,
+            Setback::RelayerSidecar(_) => ConnectIssueKind::PaymentRouteUnavailable,
+        }
+    }
+
+    pub fn message(&self) -> String {
+        match self {
+            Setback::RegisterWg { error, .. }
+            | Setback::OpenPing(error)
+            | Setback::Ping(error)
+            | Setback::RelayerSidecar(error) => error.clone(),
+        }
+    }
+}
+
+impl Progress {
+    /// Reaching this step means the issue no longer holds the attempt up.
+    pub fn resolves(&self, issue: ConnectIssueKind) -> bool {
+        match self {
+            Progress::RelayerSidecar(_) => issue == ConnectIssueKind::PaymentRouteUnavailable,
+            Progress::OpenPing(_) => matches!(issue, ConnectIssueKind::RegistrationFailed { .. }),
+            Progress::StaticWgTunnel(_) => issue == ConnectIssueKind::ExitUnreachable,
+            // The exit answers on the session, so failing pings are the payment wait.
+            Progress::AwaitingPayment => issue == ConnectIssueKind::TunnelUnverified,
+            _ => false,
+        }
     }
 }
 
@@ -245,6 +366,12 @@ impl Up {
             surb_target: None,
             surb_applied: None,
             surb_ramp: None,
+            exit_replies: None,
+            payment_hold_since: None,
+            awaiting_payment_since: None,
+            unoffered_paid_pseudonym: None,
+            pump_exit: None,
+            relayer_sidecar: None,
         }
     }
 
@@ -302,6 +429,7 @@ impl Up {
                 }
             }
             Err(err) => {
+                self.tunnel_ping.rtt = None;
                 self.tunnel_ping.last_error = Some(err);
                 // Under heavy download the ping times out while data keeps arriving; that is load, not an outage.
                 if inbound == Inbound::Flowing {
@@ -334,12 +462,14 @@ impl Up {
         let mut longest_stall = Duration::ZERO;
         let mut current_stall = Duration::ZERO;
         let mut rx_grew_every_step = true;
+        let mut rx_growth: u64 = 0;
         let mut awaiting_rx = false;
         for pair in window.windows(2) {
             let (before, after) = (pair[0], pair[1]);
             let rx_grew = after.rx_bytes > before.rx_bytes;
             let tx_grew = after.tx_bytes > before.tx_bytes;
             rx_grew_every_step &= rx_grew;
+            rx_growth += after.rx_bytes.saturating_sub(before.rx_bytes);
             // A lone ping sends once and then waits, so the stall runs until rx answers.
             awaiting_rx = !rx_grew && (tx_grew || awaiting_rx);
             if awaiting_rx {
@@ -350,9 +480,10 @@ impl Up {
                 current_stall = Duration::ZERO;
             }
         }
+        let rx_flowing = rx_grew_every_step && rx_growth >= MIN_INBOUND_FLOW_BYTES;
         if longest_stall >= INBOUND_STALL {
             Inbound::Stalled
-        } else if rx_grew_every_step {
+        } else if rx_flowing {
             Inbound::Flowing
         } else {
             Inbound::Unclear
@@ -378,6 +509,20 @@ impl Up {
         stall
     }
 
+    /// When the current stall began, by counted ping failures or by a counter stall; the counter path is the one that reconnects.
+    pub fn stall_since(&self) -> Option<SystemTime> {
+        let ping_since = self.tunnel_ping.failing_since;
+        let counter_stalled = self.tunnel_ping.counter_stall >= INBOUND_STALL;
+        let counter_since = match self.wg_stats.back() {
+            Some(newest) if counter_stalled => newest.at.checked_sub(self.tunnel_ping.counter_stall),
+            _ => None,
+        };
+        match (ping_since, counter_since) {
+            (Some(ping), Some(counter)) => Some(ping.min(counter)),
+            (ping, counter) => ping.or(counter),
+        }
+    }
+
     /// Records a WireGuard telemetry sample (evicting the oldest at the retention bound) and returns how long inbound has been stalled as of it.
     pub fn record_wg_stats(&mut self, sample: TunnelStatsSample) -> Duration {
         if self.wg_stats.len() >= wg_tunnel::HISTORY_CAPACITY {
@@ -395,6 +540,97 @@ impl Up {
         stall
     }
 
+    /// The PIX gate parks data but not keep-alives, so a payment-pending stall the exit still talks through is held.
+    pub fn judge_stall(
+        &mut self,
+        stall: Duration,
+        awaiting_payment: bool,
+        surbs_consumed: Option<u64>,
+        unpaid: Option<Deposit>,
+        now: SystemTime,
+    ) -> StallVerdict {
+        if stall.is_zero() {
+            self.exit_replies = None;
+            self.awaiting_payment_since = None;
+            let Some(since) = self.payment_hold_since.take() else {
+                return StallVerdict::Fine;
+            };
+            // The gate explains the failed pings too; they must not outlive the hold.
+            self.tunnel_ping.failures = 0;
+            self.tunnel_ping.failing_since = None;
+            let held_for = now.duration_since(since).unwrap_or(Duration::ZERO);
+            return StallVerdict::HoldResumed { held_for };
+        }
+
+        self.note_exit_replies(surbs_consumed, now);
+        // Silence as long as a data stall we'd reconnect on means the exit can't reach us either.
+        let exit_talking = self
+            .exit_replies
+            .and_then(|replies| replies.grew_at)
+            .is_some_and(|at| now.duration_since(at).unwrap_or(Duration::ZERO) < COUNTER_STALL_RECONNECT);
+        let gate_block = awaiting_payment && exit_talking;
+        // Reported well before the hold, which waits for the reconnect threshold so recovery stays unchanged.
+        if gate_block && stall >= INBOUND_STALL {
+            self.awaiting_payment_since.get_or_insert(now);
+        } else {
+            self.awaiting_payment_since = None;
+        }
+        if stall < COUNTER_STALL_RECONNECT {
+            return StallVerdict::Fine;
+        }
+
+        if let (Some(since), Some(reason)) = (self.payment_hold_since, unpaid) {
+            self.payment_hold_since = None;
+            self.awaiting_payment_since = None;
+            let held_for = now.duration_since(since).unwrap_or(Duration::ZERO);
+            return StallVerdict::HoldFailed { held_for, reason };
+        }
+
+        match (gate_block, self.payment_hold_since) {
+            (true, None) => {
+                if let Some(reason) = unpaid {
+                    self.awaiting_payment_since = None;
+                    return StallVerdict::HoldFailed {
+                        held_for: Duration::ZERO,
+                        reason,
+                    };
+                }
+                self.payment_hold_since = Some(now);
+                StallVerdict::HoldStarted
+            }
+            (true, Some(_)) => StallVerdict::Held,
+            (false, Some(since)) => {
+                self.payment_hold_since = None;
+                let held_for = now.duration_since(since).unwrap_or(Duration::ZERO);
+                StallVerdict::HoldBroken { held_for }
+            }
+            (false, None) => StallVerdict::Reconnect,
+        }
+    }
+
+    pub fn payment_held(&self) -> bool {
+        self.payment_hold_since.is_some()
+    }
+
+    fn note_exit_replies(&mut self, surbs_consumed: Option<u64>, now: SystemTime) {
+        let Some(surbs_consumed) = surbs_consumed else {
+            return;
+        };
+        match &mut self.exit_replies {
+            None => {
+                self.exit_replies = Some(ExitReplies {
+                    surbs_consumed,
+                    grew_at: None,
+                })
+            }
+            Some(replies) if surbs_consumed > replies.surbs_consumed => {
+                replies.surbs_consumed = surbs_consumed;
+                replies.grew_at = Some(now);
+            }
+            Some(_) => {}
+        }
+    }
+
     pub fn connect_progress(&mut self, evt: Progress) {
         let now = SystemTime::now();
         match evt {
@@ -404,8 +640,11 @@ impl Up {
             Progress::OpenPing(reg) => {
                 self.phase = (now, Phase::OpeningPing);
                 self.registration = Some(reg);
+                // The runner offers the pseudonym next; refused or not, it gets only this one try.
+                self.unoffered_paid_pseudonym = None;
             }
             Progress::PeerIps => self.phase = (now, Phase::GatherPeerIps),
+            Progress::RelayerSidecar(sidecar) => self.relayer_sidecar = Some(sidecar),
             Progress::KillswitchLockdown => self.phase = (now, Phase::KillswitchLockdown),
             Progress::StaticWgTunnel(session) => {
                 self.phase = (now, Phase::EstablishWgTunnel);
@@ -414,6 +653,7 @@ impl Up {
             Progress::SessionConfigurator(configurator) => {
                 self.session_configurator = Some(configurator);
             }
+            Progress::AwaitingPayment => self.phase = (now, Phase::AwaitingPayment),
             Progress::Ping => self.phase = (now, Phase::VerifyPing),
             Progress::AdjustToMain(_round_trip_time) => self.phase = (now, Phase::AdjustToMain),
             Progress::SetSurbTarget { applied, target, ramp } => {
@@ -425,6 +665,27 @@ impl Up {
                 self.surb_applied = Some(applied);
                 self.surb_target = Some(target);
             }
+        }
+    }
+
+    /// The deposit the exit asked for turns the tunnel steps into paying.
+    pub fn step(&self, pix: Option<&PixChunkStats>) -> ConnectStep {
+        let payment = match pix.map(|stats| stats.phase) {
+            Some(PixPhase::PaymentPending | PixPhase::PaymentFailed) => Some(PaymentProgress::Requested),
+            Some(PixPhase::Funded) => Some(PaymentProgress::Sent),
+            Some(PixPhase::Free) | None => None,
+        };
+        match (&self.phase.1, payment) {
+            (Phase::Init | Phase::GatherPeerIps, _) => ConnectStep::CheckingExit,
+            (Phase::KillswitchLockdown | Phase::GeneratingWg | Phase::RegisterWg, _) => ConnectStep::Securing,
+            (Phase::AwaitingPayment, payment) => ConnectStep::Paying {
+                payment: payment.unwrap_or(PaymentProgress::Requested),
+            },
+            (Phase::OpeningPing | Phase::EstablishWgTunnel | Phase::VerifyPing, Some(payment)) => {
+                ConnectStep::Paying { payment }
+            }
+            (Phase::OpeningPing | Phase::EstablishWgTunnel, None) => ConnectStep::OpeningTunnel,
+            (Phase::VerifyPing | Phase::AdjustToMain | Phase::ConnectionEstablished, _) => ConnectStep::Verifying,
         }
     }
 
@@ -441,6 +702,8 @@ impl Up {
 pub struct Resume {
     pub destination: Destination,
     pub wireguard: WireGuard,
+    /// Reused so the exit can go on serving the paid chunk instead of asking for a new one.
+    pub paid_pseudonym: Option<HoprPseudonym>,
 }
 
 impl TryFrom<&Up> for Resume {
@@ -453,13 +716,18 @@ impl TryFrom<&Up> for Resume {
         Ok(Self {
             destination: up.destination.clone(),
             wireguard,
+            paid_pseudonym: up.unoffered_paid_pseudonym,
         })
     }
 }
 
 impl Display for Resume {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "Resume of {} ({})", self.destination, self.wireguard)
+        write!(f, "Resume of {} ({})", self.destination, self.wireguard)?;
+        if let Some(pseudonym) = &self.paid_pseudonym {
+            write!(f, " paid session {pseudonym}")?;
+        }
+        Ok(())
     }
 }
 
@@ -470,26 +738,8 @@ impl Display for Up {
             "Connection to {} ({:?} since {})",
             self.destination,
             self.phase.1,
-            log_output::elapsed(&self.phase.0)
+            gnosis_vpn_ipc::elapsed(&self.phase.0)
         )
-    }
-}
-
-impl Display for Phase {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let phase_str = match self {
-            Phase::Init => "Init",
-            Phase::GatherPeerIps => "Retrieving peer IPs",
-            Phase::KillswitchLockdown => "Activating killswitch",
-            Phase::GeneratingWg => "Generating WireGuard keypairs",
-            Phase::RegisterWg => "Registering WireGuard public key",
-            Phase::OpeningPing => "Opening main connection",
-            Phase::EstablishWgTunnel => "Establishing WireGuard tunnel",
-            Phase::VerifyPing => "Verifying established connection",
-            Phase::AdjustToMain => "Upgrading for general traffic",
-            Phase::ConnectionEstablished => "Connection established",
-        };
-        write!(f, "{}", phase_str)
     }
 }
 
@@ -510,9 +760,11 @@ impl Display for Progress {
             Progress::RegisterWg => write!(f, "Registering WireGuard public key"),
             Progress::OpenPing(_) => write!(f, "Opening main connection"),
             Progress::PeerIps => write!(f, "Retrieving peer IPs"),
+            Progress::RelayerSidecar(sidecar) => write!(f, "Relayer side-car {} open", sidecar.number),
             Progress::KillswitchLockdown => write!(f, "Activating killswitch"),
             Progress::StaticWgTunnel(_) => write!(f, "Establishing static WireGuard tunnel"),
             Progress::SessionConfigurator(_) => write!(f, "Session configurator retained"),
+            Progress::AwaitingPayment => write!(f, "Waiting for the exit to confirm payment"),
             Progress::Ping => write!(f, "Verifying established connection"),
             Progress::AdjustToMain(round_trip_time) => {
                 write!(f, "Adjusting to main connection with RTT of {:?}", round_trip_time)
@@ -525,9 +777,10 @@ impl Display for Progress {
 impl Display for Setback {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Setback::RegisterWg(err) => write!(f, "Failed to register WireGuard key: {err}"),
+            Setback::RegisterWg { error, .. } => write!(f, "Failed to register WireGuard key: {error}"),
             Setback::OpenPing(err) => write!(f, "Failed to open main connection: {err}"),
             Setback::Ping(err) => write!(f, "Ping verification failed: {err}"),
+            Setback::RelayerSidecar(err) => write!(f, "Failed to open the payment relayer route: {err}"),
         }
     }
 }
@@ -569,11 +822,10 @@ mod surb_ramp_tests {
     }
 
     #[test]
-    fn slew_towards_keeps_target_decay_and_sustain_flags() {
+    fn slew_towards_keeps_target_decay() {
         let applied = config(0, 0);
         let target = SurbBalancerConfig {
             surb_decay: Some((Duration::from_secs(60), 0.05)),
-            sustain_on_return_path_loss: true,
             ..config(1000, 100)
         };
         let rate = SurbSlewRate::to_cover(applied, target, Duration::from_secs(10));
@@ -753,12 +1005,17 @@ mod tunnel_ping_tests {
 
     /// Records `count` samples one gap apart; tx always grows, rx grows only when `rx_flowing`.
     fn record_samples(up: &mut Up, count: usize, rx_flowing: bool) {
+        record_samples_step(up, count, if rx_flowing { 100_000 } else { 0 });
+    }
+
+    /// Records `count` samples one gap apart; tx always grows, rx grows by `rx_step` each sample.
+    fn record_samples_step(up: &mut Up, count: usize, rx_step: u64) {
         for _ in 0..count {
             let previous = up.wg_stats.back().cloned().unwrap_or_default();
             up.record_wg_stats(TunnelStatsSample {
                 at: previous.at + SAMPLE_GAP,
                 tx_bytes: previous.tx_bytes + 1_000,
-                rx_bytes: previous.rx_bytes + if rx_flowing { 100_000 } else { 0 },
+                rx_bytes: previous.rx_bytes + rx_step,
                 ..Default::default()
             });
         }
@@ -774,6 +1031,249 @@ mod tunnel_ping_tests {
             .collect()
     }
 
+    /// Records `count` stalled samples, the exit's packet count growing by `exit_step` each, and judges each.
+    fn judge_stalled(
+        up: &mut Up,
+        count: usize,
+        awaiting: bool,
+        consumed: &mut u64,
+        exit_step: u64,
+        unpaid: Option<Deposit>,
+    ) -> Vec<StallVerdict> {
+        (0..count)
+            .map(|_| {
+                record_samples(up, 1, false);
+                *consumed += exit_step;
+                let now = up.wg_stats.back().expect("sample").at;
+                up.judge_stall(up.tunnel_ping.counter_stall, awaiting, Some(*consumed), unpaid, now)
+            })
+            .collect()
+    }
+
+    /// Flowing first, then stalled until the hold starts at the reconnect threshold.
+    fn held_up(consumed: &mut u64) -> Up {
+        let mut up = up();
+        record_samples(&mut up, 2, true);
+        let verdicts = judge_stalled(&mut up, 5, true, consumed, 3, None);
+        assert_eq!(verdicts.last(), Some(&StallVerdict::HoldStarted), "{verdicts:?}");
+        up
+    }
+
+    #[test]
+    fn a_stall_awaiting_payment_while_the_exit_talks_is_held() {
+        let mut consumed = 0;
+        let mut up = held_up(&mut consumed);
+        // ~2 min of gate block, as on piz-palu-prod.
+        let verdicts = judge_stalled(&mut up, 30, true, &mut consumed, 3, None);
+        assert!(verdicts.iter().all(|v| *v == StallVerdict::Held), "{verdicts:?}");
+        assert!(up.payment_held());
+    }
+
+    #[test]
+    fn a_failed_deposit_ends_the_hold() {
+        for reason in [Deposit::Failed, Deposit::Deferred, Deposit::Refused] {
+            let mut consumed = 0;
+            let mut up = held_up(&mut consumed);
+            let verdicts = judge_stalled(&mut up, 1, true, &mut consumed, 3, Some(reason));
+            assert_eq!(
+                verdicts,
+                vec![StallVerdict::HoldFailed {
+                    held_for: SAMPLE_GAP,
+                    reason,
+                }]
+            );
+            assert!(!up.payment_held());
+            assert!(up.awaiting_payment_since.is_none());
+        }
+    }
+
+    #[test]
+    fn a_failed_deposit_before_the_hold_reconnects_without_holding() {
+        for reason in [Deposit::Failed, Deposit::Deferred, Deposit::Refused] {
+            let mut up = up();
+            record_samples(&mut up, 2, true);
+            let verdicts = judge_stalled(&mut up, 5, true, &mut 0, 3, Some(reason));
+            assert!(verdicts[..4].iter().all(|verdict| *verdict == StallVerdict::Fine));
+            assert_eq!(
+                verdicts.last(),
+                Some(&StallVerdict::HoldFailed {
+                    held_for: Duration::ZERO,
+                    reason,
+                })
+            );
+            assert!(!up.payment_held());
+            assert!(up.awaiting_payment_since.is_none());
+        }
+    }
+
+    #[test]
+    fn a_pending_deposit_keeps_the_hold() {
+        let mut consumed = 0;
+        let mut up = held_up(&mut consumed);
+        let held_since = up.payment_hold_since;
+        let awaiting_since = up.awaiting_payment_since;
+        assert_eq!(
+            judge_stalled(&mut up, 1, true, &mut consumed, 3, None),
+            vec![StallVerdict::Held]
+        );
+        assert_eq!(up.payment_hold_since, held_since);
+        assert_eq!(up.awaiting_payment_since, awaiting_since);
+    }
+
+    #[test]
+    fn a_resumed_inbound_still_wins_over_an_unpaid_chunk() {
+        let mut consumed = 0;
+        let mut up = held_up(&mut consumed);
+        up.tunnel_ping.failures = 3;
+        up.tunnel_ping.failing_since = Some(UNIX_EPOCH);
+        record_samples(&mut up, 1, true);
+        let now = up.wg_stats.back().expect("sample").at;
+        assert_eq!(
+            up.judge_stall(up.tunnel_ping.counter_stall, true, None, Some(Deposit::Failed), now),
+            StallVerdict::HoldResumed { held_for: SAMPLE_GAP }
+        );
+        assert!(!up.payment_held());
+        assert!(up.awaiting_payment_since.is_none());
+        assert_eq!(up.tunnel_ping.failures, 0);
+        assert!(up.tunnel_ping.failing_since.is_none());
+    }
+
+    #[test]
+    fn a_failed_deposit_while_inbound_flows_does_not_reconnect() {
+        let mut up = up();
+        record_samples(&mut up, 2, true);
+        let now = up.wg_stats.back().expect("sample").at;
+        assert_eq!(
+            up.judge_stall(up.tunnel_ping.counter_stall, true, Some(3), Some(Deposit::Failed), now),
+            StallVerdict::Fine
+        );
+        assert!(!up.payment_held());
+        assert!(up.awaiting_payment_since.is_none());
+    }
+
+    #[test]
+    fn a_failed_deposit_with_a_short_stall_does_not_reconnect() {
+        let mut up = up();
+        record_samples(&mut up, 2, true);
+        let verdicts = judge_stalled(&mut up, 4, true, &mut 0, 3, Some(Deposit::Failed));
+        assert!(up.tunnel_ping.counter_stall < COUNTER_STALL_RECONNECT);
+        assert_eq!(verdicts, vec![StallVerdict::Fine; 4]);
+        assert!(!up.payment_held());
+    }
+
+    #[test]
+    fn a_silent_exit_reconnects_even_while_awaiting_payment() {
+        let mut up = up();
+        record_samples(&mut up, 2, true);
+        let verdicts = judge_stalled(&mut up, 5, true, &mut 0, 0, None);
+        assert_eq!(verdicts.last(), Some(&StallVerdict::Reconnect), "{verdicts:?}");
+    }
+
+    #[test]
+    fn a_stall_without_a_pending_payment_reconnects() {
+        let mut up = up();
+        record_samples(&mut up, 2, true);
+        let verdicts = judge_stalled(&mut up, 5, false, &mut 0, 3, None);
+        assert_eq!(verdicts.last(), Some(&StallVerdict::Reconnect), "{verdicts:?}");
+    }
+
+    #[test]
+    fn the_hold_breaks_once_the_exit_goes_silent() {
+        let mut consumed = 0;
+        let mut up = held_up(&mut consumed);
+        let verdicts = judge_stalled(&mut up, 5, true, &mut consumed, 0, None);
+        assert!(
+            matches!(verdicts.last(), Some(StallVerdict::HoldBroken { .. })),
+            "{verdicts:?}"
+        );
+        assert!(!up.payment_held());
+    }
+
+    #[test]
+    fn inbound_resuming_ends_the_hold_and_forgives_the_gated_pings() {
+        let mut consumed = 0;
+        let mut up = held_up(&mut consumed);
+        judge_stalled(&mut up, 10, true, &mut consumed, 3, None);
+        up.tunnel_ping.failures = 3;
+        up.tunnel_ping.failing_since = Some(UNIX_EPOCH);
+
+        record_samples(&mut up, 1, true);
+        let now = up.wg_stats.back().expect("sample").at;
+        let verdict = up.judge_stall(up.tunnel_ping.counter_stall, true, None, None, now);
+        assert_eq!(
+            verdict,
+            StallVerdict::HoldResumed {
+                held_for: SAMPLE_GAP * 11
+            }
+        );
+        assert_eq!(up.tunnel_ping.failures, 0);
+        assert!(up.stall_since().is_none());
+    }
+
+    #[test]
+    fn the_payment_wait_shows_once_the_stall_reaches_eight_seconds() {
+        let mut up = up();
+        record_samples(&mut up, 2, true);
+        let mut consumed = 0;
+
+        let at_four = judge_stalled(&mut up, 1, true, &mut consumed, 3, None);
+        assert_eq!(at_four, vec![StallVerdict::Fine]);
+        assert!(up.awaiting_payment_since.is_none());
+
+        let at_eight = judge_stalled(&mut up, 1, true, &mut consumed, 3, None);
+        assert_eq!(at_eight, vec![StallVerdict::Fine]);
+        assert_eq!(up.awaiting_payment_since, up.wg_stats.back().map(|s| s.at));
+        assert!(!up.payment_held());
+    }
+
+    #[test]
+    fn the_payment_wait_keeps_its_start_through_the_hold() {
+        let mut up = up();
+        record_samples(&mut up, 2, true);
+        let mut consumed = 0;
+        judge_stalled(&mut up, 2, true, &mut consumed, 3, None);
+        let shown_at = up.awaiting_payment_since;
+
+        let verdicts = judge_stalled(&mut up, 3, true, &mut consumed, 3, None);
+        assert_eq!(verdicts.last(), Some(&StallVerdict::HoldStarted), "{verdicts:?}");
+        assert_eq!(up.awaiting_payment_since, shown_at);
+    }
+
+    #[test]
+    fn no_payment_wait_without_a_pending_chunk() {
+        let mut up = up();
+        record_samples(&mut up, 2, true);
+        for _ in 0..5 {
+            judge_stalled(&mut up, 1, false, &mut 0, 3, None);
+            assert!(up.awaiting_payment_since.is_none());
+        }
+    }
+
+    #[test]
+    fn no_payment_wait_while_the_exit_is_silent() {
+        let mut up = up();
+        record_samples(&mut up, 2, true);
+        for _ in 0..4 {
+            judge_stalled(&mut up, 1, true, &mut 0, 0, None);
+            assert!(up.awaiting_payment_since.is_none());
+        }
+        let verdicts = judge_stalled(&mut up, 1, true, &mut 0, 0, None);
+        assert_eq!(verdicts, vec![StallVerdict::Reconnect]);
+        assert!(up.awaiting_payment_since.is_none());
+    }
+
+    #[test]
+    fn inbound_resuming_clears_the_payment_wait() {
+        let mut consumed = 0;
+        let mut up = held_up(&mut consumed);
+        assert!(up.awaiting_payment_since.is_some());
+
+        record_samples(&mut up, 1, true);
+        let now = up.wg_stats.back().expect("sample").at;
+        up.judge_stall(up.tunnel_ping.counter_stall, true, None, None, now);
+        assert!(up.awaiting_payment_since.is_none());
+    }
+
     #[test]
     fn buffered_drain_no_longer_resets_the_counter_during_a_stall() {
         let mut up = up();
@@ -786,6 +1286,24 @@ mod tunnel_ping_tests {
         let mut up = up();
         let sequence = [TIMEOUT, Ok(Duration::from_secs(8)), TIMEOUT, TIMEOUT];
         assert_eq!(drive(&mut up, &sequence, true), vec![0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn a_handshake_trickle_is_not_inbound_flow() {
+        let mut up = up();
+        // A dead uplink leaves only the Exit's 148 B handshake retries per sample.
+        record_samples_step(&mut up, 3, 148);
+        assert_eq!(up.inbound_over_ping_window(), Inbound::Unclear);
+        assert_eq!(up.tunnel_ping_result(TIMEOUT, MAX_RTT), 1);
+    }
+
+    #[test]
+    fn a_slow_but_real_flow_still_excuses_a_timeout() {
+        let mut up = up();
+        // 1 KiB/s is no download, but a timeout under it is still load, not an outage.
+        record_samples_step(&mut up, 3, 4_096);
+        assert_eq!(up.inbound_over_ping_window(), Inbound::Flowing);
+        assert_eq!(up.tunnel_ping_result(TIMEOUT, MAX_RTT), 0);
     }
 
     #[test]
@@ -966,9 +1484,143 @@ mod tunnel_ping_tests {
     }
 
     #[test]
+    fn counter_stall_reports_a_stall_without_ping_failures() {
+        let mut up = up();
+        record_samples(&mut up, 1, true);
+        record_samples(&mut up, 3, false);
+        assert_eq!(up.tunnel_ping.failures, 0);
+        let newest = up.wg_stats.back().expect("sample").at;
+        assert_eq!(up.stall_since(), Some(newest - SAMPLE_GAP * 3));
+    }
+
+    #[test]
+    fn short_counter_stall_without_ping_failures_is_no_stall() {
+        let mut up = up();
+        record_samples(&mut up, 1, true);
+        record_samples(&mut up, 1, false);
+        assert!(up.stall_since().is_none());
+    }
+
+    #[test]
+    fn the_earlier_stall_start_wins() {
+        let mut up = up();
+        record_samples(&mut up, 1, true);
+        record_samples(&mut up, 3, false);
+        let counter_since = up.wg_stats.back().expect("sample").at - SAMPLE_GAP * 3;
+        up.tunnel_ping.failing_since = Some(counter_since + SAMPLE_GAP);
+        assert_eq!(up.stall_since(), Some(counter_since));
+        up.tunnel_ping.failing_since = Some(UNIX_EPOCH);
+        assert_eq!(up.stall_since(), Some(UNIX_EPOCH));
+    }
+
+    #[test]
+    fn failed_ping_clears_rtt() {
+        let mut up = up();
+        up.tunnel_ping_result(Ok(Duration::from_millis(100)), MAX_RTT);
+        up.tunnel_ping_result(TIMEOUT, MAX_RTT);
+        assert!(up.tunnel_ping.rtt.is_none());
+
+        up.tunnel_ping_result(Ok(Duration::from_millis(100)), MAX_RTT);
+        record_samples(&mut up, 3, true);
+        assert_eq!(up.tunnel_ping_result(TIMEOUT, MAX_RTT), 0, "timeout is excused");
+        assert!(up.tunnel_ping.rtt.is_none());
+    }
+
+    #[test]
     fn excused_results_do_not_start_a_stall() {
         let mut up = up();
         drive(&mut up, &[TIMEOUT, Ok(Duration::from_secs(8))], true);
         assert!(up.tunnel_ping.failing_since.is_none());
+    }
+}
+
+#[cfg(test)]
+mod connect_step_tests {
+    use super::*;
+    use crate::connection::destination::{Address, DestinationSource, HopRouting, Meta};
+    use gnosis_vpn_ipc::Balance;
+
+    fn up_in(phase: Phase) -> Up {
+        let mut up = Up::new(Destination::new(
+            "exit".to_string(),
+            Address::from([7u8; 20]),
+            HopRouting::try_from(1).expect("conversion cannot fail"),
+            Meta::default(),
+            "172.30.0.1:8000".parse().expect("valid socket address"),
+            "172.30.0.1:51820".parse().expect("valid socket address"),
+            DestinationSource::Configured,
+        ));
+        up.phase.1 = phase;
+        up
+    }
+
+    fn pix(phase: PixPhase) -> PixChunkStats {
+        PixChunkStats {
+            phase,
+            chunks_committed: 1,
+            chunks_paid: 0,
+            chunks_failed: 0,
+            chunk_bytes: 900,
+            bytes_bought: 900,
+            cost: Balance::from_wei(900),
+            bytes_spent: None,
+            bytes_left: None,
+            bytes_received: None,
+            empty_in: None,
+        }
+    }
+
+    #[test]
+    fn a_requested_deposit_turns_opening_the_tunnel_into_paying() {
+        let up = up_in(Phase::EstablishWgTunnel);
+        assert_eq!(up.step(None), ConnectStep::OpeningTunnel);
+        assert_eq!(
+            up.step(Some(&pix(PixPhase::PaymentPending))),
+            ConnectStep::Paying {
+                payment: PaymentProgress::Requested
+            }
+        );
+        assert_eq!(
+            up.step(Some(&pix(PixPhase::Funded))),
+            ConnectStep::Paying {
+                payment: PaymentProgress::Sent
+            }
+        );
+    }
+
+    #[test]
+    fn a_free_session_verifies_without_paying() {
+        let up = up_in(Phase::VerifyPing);
+        assert_eq!(up.step(Some(&pix(PixPhase::Free))), ConnectStep::Verifying);
+    }
+
+    #[test]
+    fn a_refused_deposit_reads_as_insufficient_funds() {
+        assert_eq!(
+            Error::Payment(Deposit::Refused).issue(),
+            ConnectIssueKind::InsufficientFunds
+        );
+        assert_eq!(Error::Payment(Deposit::Failed).issue(), ConnectIssueKind::PaymentFailed);
+    }
+
+    #[test]
+    fn the_message_drops_the_wrapper_text() {
+        assert_eq!(Error::Routing("no path".to_string()).message(), "no path");
+    }
+
+    #[test]
+    fn host_side_errors_name_their_internal_reason() {
+        assert_eq!(
+            Error::Routing("no path".to_string()).issue(),
+            ConnectIssueKind::Internal {
+                reason: InternalFailure::Routing
+            }
+        );
+    }
+
+    #[test]
+    fn the_exit_answering_on_the_session_resolves_failing_pings() {
+        assert!(Progress::AwaitingPayment.resolves(ConnectIssueKind::TunnelUnverified));
+        assert!(!Progress::AwaitingPayment.resolves(ConnectIssueKind::PaymentRouteUnavailable));
     }
 }

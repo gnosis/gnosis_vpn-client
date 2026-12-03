@@ -26,10 +26,10 @@ let
   outputHashes = {
     "git+https://github.com/NordSecurity/neptun.git?tag=v3.0.6#ce185155e1639403cc40e01260d0830065a49555" =
       "sha256-3Hjb/OdjLwy2N3QAF+e8XlZ2YPp+k53Xt17jtUUP1XQ=";
-    "git+https://github.com/hoprnet/edge-client.git?rev=b6614471abb975959060e86df1b0c28ce8305d07#b6614471abb975959060e86df1b0c28ce8305d07" =
-      "sha256-24AXVrkfVqK9cakovizQxZuajzve8YCm6sc+JLTHgrE=";
-    "git+https://github.com/hoprnet/hoprnet?branch=master#1462e4a019db9babd14f32f941c3762563d57157" =
-      "sha256-obKTF/PUNrkM74oFSwOxaUZMs7ty2KJOaFc0I2Mrgy4=";
+    "git+https://github.com/hoprnet/edge-client.git?branch=main#a5c2e1a55d9fa83226baab7ba8ea6af9d7cb826e" =
+      "sha256-cTL5IsLmw9CjwuKYuiJZd/Ldq64nqx2/e3MwlcxiFvg=";
+    "git+https://github.com/hoprnet/hoprnet?branch=master#470809c2e8a232feb9a3006f970e92e4cdcd8148" =
+      "sha256-pWKpc7WFTM8QjxBhLuXe2eWXm40ZbONYPoLP+hntWKY=";
   };
 
   builders = nixLib.mkRustBuilders {
@@ -184,7 +184,8 @@ let
         lib.optionalString (prev ? postInstall && prev.postInstall != null) prev.postInstall
         + ''
           for bin in $(find "$out/bin" -type f); do
-            linked_iconv=$(otool -L "$bin" | grep "/nix/store/.*libiconv.*dylib" | awk '{print $1}')
+            # awk, not grep: no match must not fail the build under pipefail
+            linked_iconv=$(otool -L "$bin" | awk '/\/nix\/store\/.*libiconv.*dylib/ {print $1}')
 
             if [ -n "$linked_iconv" ]; then
               echo "Rewriting $bin - found nix libiconv reference: $linked_iconv"
@@ -197,8 +198,8 @@ let
         '';
     });
 
-  # Selects the `pix-test` deposit pool on every binary crate; `pix-curvy` is the default.
-  pixTestCargoArgs = "--no-default-features --features gnosis_vpn-root/pix-test,gnosis_vpn-worker/pix-test,gnosis_vpn-ctl/pix-test";
+  # Selects the `pix-test` deposit pool on the root and worker crates; `pix-curvy` is the default.
+  pixTestCargoArgs = "--no-default-features --features gnosis_vpn-root/pix-test,gnosis_vpn-worker/pix-test";
 
   mkGnosisvpnBuildArgs =
     {
@@ -350,15 +351,19 @@ in
   # binary-gnosis_vpn-x86_64-linux and runs system tests against that release
   # artifact directly, instead of recompiling root/worker/ctl a second time
   # here just to have a worker binary to test against.
-  binary-gnosis_vpn-system_tests = withTokioUnstable (
-    builders.local.callPackage nixLib.mkRustPackage (
-      (mkGnosisvpnBuildArgs {
-        src = sources.main;
-        depsSrc = sources.deps;
-      })
-      // {
-        cargoExtraArgs = "--bin gnosis_vpn-system_tests";
-      }
+  # Static musl like the release binaries, so it also runs on hosts without Nix.
+  binary-gnosis_vpn-system_tests = withX86_64LinuxStaticEnv (
+    withTokioUnstable (
+      builders.x86_64-linux.callPackage nixLib.mkRustPackage (
+        (mkGnosisvpnBuildArgs {
+          src = sources.main;
+          depsSrc = sources.deps;
+        })
+        // {
+          cargoExtraArgs = "--bin gnosis_vpn-system_tests";
+          extraBuildInputs = mkLinuxStaticBuildInputs x86_64LinuxStaticPkgs;
+        }
+      )
     )
   );
 

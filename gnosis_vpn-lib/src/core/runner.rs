@@ -5,15 +5,11 @@ use backon::{ExponentialBuilder, Retryable};
 use edgli::blokli::{IncentiveOperations, make_incentive_operations};
 use edgli::hopr_lib::HopRouting;
 use edgli::hopr_lib::api::node::HoprState;
-use edgli::hopr_lib::api::types::primitive::prelude::Address;
-use edgli::hopr_lib::builder::Keypair;
+use edgli::hopr_lib::api::types::primitive::prelude::{Address, HoprBalance};
 use edgli::{BlockchainConnectorConfig, EdgliInitState};
-use serde::Deserialize;
-use serde_json::json;
 use thiserror::Error;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time;
-use url::Url;
 
 use std::collections::HashMap;
 use std::fmt::{self, Display};
@@ -21,16 +17,18 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::command::{self, Response};
 use crate::compat::SafeModule;
 use crate::connection::destination::{Destination, ExitKey};
 use crate::hopr::blokli_config::BlokliConfig;
 use crate::hopr::types::SessionClientMetadata;
-use crate::hopr::{Hopr, HoprError, config as hopr_config};
+use crate::hopr::{Hopr, HoprError, PixPool, config as hopr_config};
 use crate::probe;
 use crate::route_health::RouteWalk;
 use crate::worker_params::{self, WorkerParams};
 use crate::{balance, connection, cowswap, event, peer, ping, remote_data};
+use gnosis_vpn_ipc::StartupIssueKind;
+
+use super::startup_issue;
 
 /// Announced peers only feed killswitch exemptions, which tolerate a slow refresh.
 const ANNOUNCED_PEERS_INTERVAL: Duration = Duration::from_secs(90);
@@ -43,6 +41,10 @@ pub(crate) enum Results {
     },
     QuerySafe {
         res: Result<Option<SafeModule>, Error>,
+    },
+    /// The chain's answer for the identity's Safe while the node starts with the cached one.
+    CachedSafeChecked {
+        chain_safe: Option<SafeModule>,
     },
     DeploySafe {
         res: Result<SafeModule, Error>,
@@ -59,28 +61,31 @@ pub(crate) enum Results {
     Balances {
         res: Result<balance::Balances, Error>,
     },
+    PixPoolFunds {
+        res: Result<balance::Balance<balance::WxHOPR>, Error>,
+    },
     PersistSafe {
         res: Result<(), hopr_config::Error>,
         safe_module: SafeModule,
     },
-    FundingTool {
-        res: Result<Option<String>, Error>,
-    },
     Hopr {
         res: Result<Hopr, Error>,
-        safe_module: SafeModule,
     },
     IncentiveOperations {
         res: Result<Arc<dyn IncentiveOperations>, Error>,
     },
     IncentiveOperationsRetry {
-        error: String,
+        kind: StartupIssueKind,
+        message: String,
     },
     ExitNodesUpdated {
         nodes: std::collections::HashMap<Address, edgli::ExitNodeInfo>,
     },
     ExitNodesRetry {
         error: String,
+    },
+    TicketParams {
+        res: Result<edgli::TicketParamsWatcher, Error>,
     },
     NodeWxhoprWithdraw {
         res: Result<(), Error>,
@@ -115,6 +120,7 @@ pub(crate) enum Results {
         reason: String,
         /// The TUN fd is gone, so the device cannot be reused for the reconnect.
         device_lost: bool,
+        generation: u64,
     },
     TunnelPingResult {
         rtt: Result<Duration, String>,
@@ -129,12 +135,12 @@ pub(crate) enum Results {
     /// The SURB ramp ticker fired; Core nudges the active session's setpoint toward its target.
     SurbRampTick,
     RetryReactor,
+    /// The backoff delay after a failed connect elapsed; Core reconnects in place.
+    RetryConnect {
+        generation: u64,
+    },
     /// Periodic read of the strategy reactor's health verdict.
     StrategySampleTick,
-    NerdStatsTicketStats {
-        res: command::TicketStatsStatus,
-        resp: oneshot::Sender<Response>,
-    },
     /// A quick probe finished; Core records it and offers `session` to a probe of that exit.
     QuickProbe {
         destination: Box<Destination>,
@@ -148,59 +154,93 @@ pub(crate) enum Error {
     #[error(transparent)]
     WorkerParams(#[from] worker_params::Error),
     #[error("chain error: {0}")]
-    Chain(String),
-    #[error(transparent)]
-    Reqwest(#[from] reqwest::Error),
+    Chain(#[from] edgli::errors::EdgliError),
     #[error(transparent)]
     HoprConfig(#[from] hopr_config::Error),
     #[error(transparent)]
     Hopr(#[from] HoprError),
-    #[error(transparent)]
-    Url(#[from] url::ParseError),
-    #[error("Funding tool error: {0}")]
-    FundingTool(String),
     #[error("IncentiveOperations creation error: {0}")]
-    IncentiveOperationsCreation(String),
+    IncentiveOperationsCreation(#[source] edgli::errors::EdgliError),
 }
 
-#[derive(Debug, Deserialize)]
-struct UnauthorizedError {
-    error: String,
+impl Error {
+    pub(crate) fn startup_issue_kind(&self) -> StartupIssueKind {
+        let failure = match self {
+            Error::Chain(err) | Error::IncentiveOperationsCreation(err) => err.failure_kind(),
+            Error::Hopr(HoprError::Start(err)) => err.failure_kind(),
+            _ => return StartupIssueKind::Other,
+        };
+        startup_issue::kind(failure)
+    }
 }
 
 pub(crate) async fn minimum_balance_recommendation(
     incentive_operations: Arc<dyn IncentiveOperations>,
     cfg: edgli::strategy::IncentiveConfiguration,
+    pix_pool: HoprBalance,
     results_sender: mpsc::Sender<Results>,
 ) {
-    let res = run_minimum_balance_recommendation(incentive_operations, cfg).await;
+    let res = run_minimum_balance_recommendation(incentive_operations, cfg, pix_pool).await;
     let _ = results_sender.send(Results::MinimumBalanceRecommendation { res }).await;
 }
 
 pub(crate) async fn ideal_balance_recommendation(
     hopr: Arc<Hopr>,
     cfg: edgli::strategy::IncentiveConfiguration,
+    pix_top_up: HoprBalance,
+    pix_min_available: HoprBalance,
     results_sender: mpsc::Sender<Results>,
 ) {
     let res = hopr
         .ideal_balance_recommendation(&cfg)
         .await
-        .map_err(|e| Error::Chain(e.to_string()));
+        .map(|rec| balance::BalanceRecommendation {
+            pix_top_up,
+            pix_min_available,
+            ..rec
+        })
+        .map_err(Error::from);
     let _ = results_sender.send(Results::IdealBalanceRecommendation { res }).await;
 }
 
-pub(crate) async fn capacity_allocations(hopr: Arc<Hopr>, results_sender: mpsc::Sender<Results>) {
-    let res = hopr
-        .capacity_allocations()
-        .await
-        .map_err(|e| Error::Chain(e.to_string()));
+pub(crate) async fn capacity_allocations(
+    hopr: Arc<Hopr>,
+    pix_pool: Option<PixPool>,
+    price_per_byte: balance::Balance<balance::WxHOPR>,
+    results_sender: mpsc::Sender<Results>,
+) {
+    let mut res = hopr.capacity_allocations().await.map_err(Error::Hopr);
+    if let (Ok(caps), Some(pool)) = (res.as_mut(), pix_pool) {
+        // The pool sums its own notes in memory, so a failure won't clear on the next poll.
+        match pool.balance().await {
+            Ok(funds) => caps.exit_traffic = balance::ExitTrafficFunds::new(funds, price_per_byte),
+            Err(err) => {
+                tracing::warn!(%err, "failed to read the funds paying for exit traffic - leaving them out of capacity")
+            }
+        }
+    }
     let _ = results_sender.send(Results::CapacityAllocations { res }).await;
 }
 
-pub(crate) async fn balances(hopr: Arc<Hopr>, results_sender: mpsc::Sender<Results>) {
+pub(crate) async fn balances(hopr: Arc<Hopr>, pix_pool: Option<PixPool>, results_sender: mpsc::Sender<Results>) {
     tracing::debug!("starting balances runner");
-    let res = hopr.balances().await.map_err(Error::from);
+    let mut res = hopr.balances().await.map_err(Error::from);
+    if let (Ok(balances), Some(pool)) = (res.as_mut(), pix_pool) {
+        balances.pix_reserved = Some(pool.reserved());
+        // A missing pool figure must not hide the Safe and channel balances.
+        balances.pix_pool_wxhopr = pool
+            .balance()
+            .await
+            .inspect_err(|err| tracing::warn!(%err, "failed to read the PIX pool balance"))
+            .ok();
+    }
     let _ = results_sender.send(Results::Balances { res }).await;
+}
+
+/// The pool's own ledger, no chain read: a payment shows as soon as it is journalled.
+pub(crate) async fn pix_pool_funds(pool: PixPool, results_sender: mpsc::Sender<Results>) {
+    let res = pool.balance().await.map_err(Error::Hopr);
+    let _ = results_sender.send(Results::PixPoolFunds { res }).await;
 }
 
 pub(crate) async fn node_balance(
@@ -219,9 +259,23 @@ pub(crate) async fn query_safe(
     let _ = results_sender.send(Results::QuerySafe { res }).await;
 }
 
-pub(crate) async fn funding_tool(worker_params: WorkerParams, code: String, results_sender: mpsc::Sender<Results>) {
-    let res = run_funding_tool(worker_params, code).await;
-    let _ = results_sender.send(Results::FundingTool { res }).await;
+/// Retries until Blokli answers; the core cancels it once the node start finishes.
+pub(crate) async fn check_cached_safe(
+    incentive_operations: Arc<dyn IncentiveOperations>,
+    results_sender: mpsc::Sender<Results>,
+) {
+    let res = (|| {
+        let ops = incentive_operations.clone();
+        async move { ops.retrieve_safe().await.map(|b| b.map(SafeModule::from)) }
+    })
+    .retry(remote_data::backoff_expo_short_delay().without_max_times())
+    .notify(|err, delay| {
+        tracing::warn!(?err, ?delay, "cached safe check failed, retrying...");
+    })
+    .await;
+    if let Ok(chain_safe) = res {
+        let _ = results_sender.send(Results::CachedSafeChecked { chain_safe }).await;
+    }
 }
 
 pub(crate) async fn safe_deployment(
@@ -233,9 +287,13 @@ pub(crate) async fn safe_deployment(
     let _ = results_sender.send(Results::DeploySafe { res }).await;
 }
 
-pub(crate) async fn persist_safe(state_home: PathBuf, safe_module: SafeModule, results_sender: mpsc::Sender<Results>) {
+pub(crate) async fn persist_safe(
+    network_cache_dir: PathBuf,
+    safe_module: SafeModule,
+    results_sender: mpsc::Sender<Results>,
+) {
     tracing::debug!("persisting safe module");
-    let res = hopr_config::store_safe(state_home, &safe_module).await;
+    let res = hopr_config::store_safe(&network_cache_dir, &safe_module).await;
     let _ = results_sender
         .send(Results::PersistSafe {
             res,
@@ -261,20 +319,16 @@ pub(crate) async fn hopr(
         &results_sender,
     )
     .await;
-    let _ = results_sender
-        .send(Results::Hopr {
-            res,
-            safe_module: safe_module.clone(),
-        })
-        .await;
+    let _ = results_sender.send(Results::Hopr { res }).await;
 }
 
 pub(crate) async fn node_wxhopr_withdraw(
-    incentive_operations: Arc<dyn IncentiveOperations>,
-    safe_address: Address,
+    worker_params: WorkerParams,
+    blokli_config: BlokliConfig,
+    hopr: Arc<Hopr>,
     results_sender: mpsc::Sender<Results>,
 ) {
-    let res = run_node_wxhopr_withdraw(incentive_operations, safe_address).await;
+    let res = run_node_wxhopr_withdraw(&worker_params, blokli_config, hopr).await;
     let _ = results_sender.send(Results::NodeWxhoprWithdraw { res }).await;
 }
 
@@ -297,6 +351,12 @@ pub(crate) async fn refuel(
     )
     .await;
     let _ = results_sender.send(Results::Refuel { res }).await;
+}
+
+/// The watcher seeds itself with a chain read, so it is built off the core loop.
+pub(crate) async fn watch_ticket_params(hopr: Arc<Hopr>, results_sender: mpsc::Sender<Results>) {
+    let res = hopr.watch_ticket_params().await.map_err(Error::from);
+    let _ = results_sender.send(Results::TicketParams { res }).await;
 }
 
 pub(crate) async fn wait_for_running(hopr: Arc<Hopr>, results_sender: mpsc::Sender<Results>) {
@@ -462,24 +522,27 @@ pub(crate) async fn watch_exit_nodes(
     }
 }
 
+/// The node's connector withdraws from the Safe, so a temporary safeless one moves node-wallet funds.
 async fn run_node_wxhopr_withdraw(
-    incentive_operations: Arc<dyn IncentiveOperations>,
-    safe_address: Address,
+    worker_params: &WorkerParams,
+    blokli_config: BlokliConfig,
+    hopr: Arc<Hopr>,
 ) -> Result<(), Error> {
+    let safe_address = hopr.info().safe_address;
     (|| {
-        let incentive_operations = incentive_operations.clone();
+        let hopr = hopr.clone();
+        let blokli_config = blokli_config.clone();
         async move {
-            let (wxhopr, _xdai) = incentive_operations
-                .balances()
-                .await
-                .map_err(|e| Error::Chain(e.to_string()))?;
-            if !wxhopr.is_zero() {
-                tracing::info!(%wxhopr, %safe_address, "withdrawing node wxHOPR to safe");
-                incentive_operations
-                    .withdraw_wxhopr(safe_address, wxhopr)
-                    .await
-                    .map_err(|e| Error::Chain(e.to_string()))?;
+            let wxhopr = hopr.node_wxhopr().await?;
+            if wxhopr.is_zero() {
+                return Ok(());
             }
+            tracing::info!(%wxhopr, %safe_address, "withdrawing node wxHOPR to safe");
+            let incentive_operations = worker_params.create_incentive_operations(blokli_config).await?;
+            incentive_operations
+                .withdraw_wxhopr(safe_address, wxhopr)
+                .await
+                .map_err(Error::Chain)?;
             Ok(())
         }
     })
@@ -504,7 +567,7 @@ async fn run_query_safe(incentive_operations: Arc<dyn IncentiveOperations>) -> R
         async move {
             ops.retrieve_safe()
                 .await
-                .map_err(|e| Error::Chain(e.to_string()))
+                .map_err(Error::Chain)
                 .map(|b| b.map(SafeModule::from))
         }
     })
@@ -520,7 +583,7 @@ async fn run_node_balance(incentive_operations: Arc<dyn IncentiveOperations>) ->
     (|| {
         let ops = incentive_operations.clone();
         async move {
-            let (balance_wxhopr, balance_xdai) = ops.balances().await.map_err(|e| Error::Chain(e.to_string()))?;
+            let (balance_wxhopr, balance_xdai) = ops.balances().await.map_err(Error::Chain)?;
             Ok(balance::PreSafe {
                 node_xdai: balance_xdai,
                 node_wxhopr: balance_wxhopr,
@@ -537,15 +600,16 @@ async fn run_node_balance(incentive_operations: Arc<dyn IncentiveOperations>) ->
 async fn run_minimum_balance_recommendation(
     incentive_operations: Arc<dyn IncentiveOperations>,
     cfg: edgli::strategy::IncentiveConfiguration,
+    pix_pool: HoprBalance,
 ) -> Result<balance::BalanceRecommendation, Error> {
     tracing::debug!("starting minimum balance recommendation runner");
     (|| {
         let ops = incentive_operations.clone();
         let cfg = cfg.clone();
         async move {
-            let rec = edgli::strategy::minimum_balance_recommendation(&*ops, &cfg)
+            let rec = edgli::strategy::minimum_balance_recommendation(&*ops, &cfg, pix_pool)
                 .await
-                .map_err(|e| Error::Chain(e.to_string()))?;
+                .map_err(Error::Chain)?;
             Ok(rec.into())
         }
     })
@@ -570,72 +634,13 @@ async fn run_safe_deployment(
         async move {
             ops.deploy_safe(presafe.node_wxhopr)
                 .await
-                .map_err(|e| Error::Chain(e.to_string()))
+                .map_err(Error::Chain)
                 .map(SafeModule::from)
         }
     })
     .retry(remote_data::backoff_expo_long_delay())
     .notify(|err, delay| {
         tracing::warn!(?err, ?delay, "Safe deployment attempt failed, retrying...");
-    })
-    .await
-}
-
-// Posts to the HOPR funding tool API to request an airdrop using the provided code.
-// Returns final errors in ok branch to break exponential backoff retries.
-async fn run_funding_tool(worker_params: WorkerParams, code: String) -> Result<Option<String>, Error> {
-    let keys = worker_params.calc_keys().await?;
-    let node_address = keys.chain_key.public().to_address();
-    let url = Url::parse("https://cfp-funding-api-656686060169.europe-west1.run.app/api/cfp-funding-tool/airdrop")?;
-    let client = reqwest::Client::new();
-    let headers = remote_data::json_headers();
-    let body = json!({ "address": node_address.to_string(), "code": code, });
-    tracing::debug!(%url, ?headers, %body, "Posting funding tool");
-    (|| async {
-        let res = client
-            .post(url.clone())
-            .json(&body)
-            .timeout(Duration::from_secs(5 * 60)) // 5 minutes
-            .headers(headers.clone())
-            .send()
-            .await;
-
-        let resp = res
-            .map_err(|err| {
-                tracing::error!(?err, "Funding tool connect request failed");
-                err
-            })
-            .map_err(Error::from)?;
-
-        let status = resp.status();
-
-        let result = if status == reqwest::StatusCode::UNAUTHORIZED {
-            let unauthorized: UnauthorizedError = resp.json().await.map_err(|err| {
-                tracing::error!(?err, "Funding tool read unauthorized response failed");
-                Error::from(err)
-            })?;
-            tracing::debug!(?unauthorized, "Funding tool unauthorized response");
-            Ok(Some(unauthorized.error))
-        } else {
-            let text = resp.text().await.map_err(|err| {
-                tracing::error!(?err, "Funding tool read response failed");
-                Error::from(err)
-            })?;
-
-            tracing::debug!(%status, ?text, "Funding tool response");
-            if status.is_success() {
-                Ok(None)
-            } else {
-                Err(Error::FundingTool(text))
-            }
-        };
-        // allow conversion to retry error
-        let res = result?;
-        Ok(res)
-    })
-    .retry(remote_data::backoff_expo_long_delay())
-    .notify(|err, delay| {
-        tracing::warn!(?err, ?delay, "Funding tool attempt failed, retrying...");
     })
     .await
 }
@@ -665,6 +670,7 @@ async fn run_hopr(
         blokli_endpoint,
         blokli_config.into(),
         probe_local_addresses,
+        worker_params.ticket_store_file(),
         visitor,
     )
     .await
@@ -682,16 +688,17 @@ async fn run_create_incentive_operations(
     (|| async {
         let ops = make_incentive_operations(blokli_endpoint.clone(), &chain_key, Some(connector_config))
             .await
-            .map_err(|e| Error::IncentiveOperationsCreation(e.to_string()))?;
+            .map_err(Error::IncentiveOperationsCreation)?;
         Ok(Arc::from(ops))
     })
     .retry(remote_data::backoff_expo_long_delay())
     .notify(move |err: &Error, delay| {
         tracing::warn!(?err, ?delay, "IncentiveOperations creation attempt failed, retrying...");
         let sender = results_sender.clone();
-        let error = err.to_string();
+        let kind = err.startup_issue_kind();
+        let message = err.to_string();
         tokio::spawn(async move {
-            let _ = sender.send(Results::IncentiveOperationsRetry { error }).await;
+            let _ = sender.send(Results::IncentiveOperationsRetry { kind, message }).await;
         });
     })
     .await
@@ -734,6 +741,10 @@ impl Display for Results {
                 Ok(balances) => write!(f, "Balances: {}", balances),
                 Err(err) => write!(f, "Balances: Error({})", err),
             },
+            Results::PixPoolFunds { res } => match res {
+                Ok(funds) => write!(f, "PixPoolFunds: {}", funds),
+                Err(err) => write!(f, "PixPoolFunds: Error({})", err),
+            },
             Results::DeploySafe { res } => match res {
                 Ok(deployment) => write!(f, "DeploySafe: {:?}", deployment),
                 Err(err) => write!(f, "DeploySafe: Error({})", err),
@@ -742,12 +753,7 @@ impl Display for Results {
                 Ok(_) => write!(f, "PersistSafe: Success"),
                 Err(err) => write!(f, "PersistSafe: Error({})", err),
             },
-            Results::FundingTool { res } => match res {
-                Ok(None) => write!(f, "FundingTool: Success"),
-                Ok(Some(msg)) => write!(f, "FundingTool: Message({})", msg),
-                Err(err) => write!(f, "FundingTool: Error({})", err),
-            },
-            Results::Hopr { res, safe_module: _ } => match res {
+            Results::Hopr { res } => match res {
                 Ok(_) => write!(f, "Hopr: Initialized Successfully"),
                 Err(err) => write!(f, "Hopr: Error({})", err),
             },
@@ -774,8 +780,8 @@ impl Display for Results {
                 Ok(_) => write!(f, "IncentiveOperations: Created Successfully"),
                 Err(err) => write!(f, "IncentiveOperations: Error({})", err),
             },
-            Results::IncentiveOperationsRetry { error } => {
-                write!(f, "IncentiveOperationsRetry: Error({})", error)
+            Results::IncentiveOperationsRetry { message, .. } => {
+                write!(f, "IncentiveOperationsRetry: Error({})", message)
             }
             Results::ExitNodesUpdated { nodes } => {
                 write!(f, "ExitNodesUpdated: {} node(s)", nodes.len())
@@ -801,8 +807,16 @@ impl Display for Results {
                 Ok(_) => write!(f, "DisconnectionResult ({}): Success", wg_public_key),
                 Err(err) => write!(f, "DisconnectionResult ({}): Error({})", wg_public_key, err),
             },
-            Results::WgPumpExited { reason, device_lost } => {
-                write!(f, "WgPumpExited: {} (device_lost={})", reason, device_lost)
+            Results::WgPumpExited {
+                reason,
+                device_lost,
+                generation,
+            } => {
+                write!(
+                    f,
+                    "WgPumpExited: {} (device_lost={}, generation={})",
+                    reason, device_lost, generation
+                )
             }
             Results::TunnelPingResult { rtt } => match rtt {
                 Ok(d) => write!(f, "TunnelPingResult: {:.1}ms", d.as_secs_f64() * 1000.0),
@@ -812,6 +826,10 @@ impl Display for Results {
                 write!(f, "WgStatsSample: tx={} rx={}", sample.tx_bytes, sample.rx_bytes)
             }
             Results::SurbRampTick => write!(f, "SurbRampTick"),
+            Results::CachedSafeChecked { chain_safe } => match chain_safe {
+                Some(_) => write!(f, "CachedSafeChecked: Safe found"),
+                None => write!(f, "CachedSafeChecked: No safe found"),
+            },
             Results::QuerySafe { res } => match res {
                 Ok(Some(_)) => write!(f, "QuerySafe: Safe found"),
                 Ok(None) => write!(f, "QuerySafe: No safe found"),
@@ -819,8 +837,12 @@ impl Display for Results {
             },
             Results::Probe { generation, event } => write!(f, "Probe (gen {generation}): {event:?}"),
             Results::RetryReactor => write!(f, "RetryReactor"),
+            Results::RetryConnect { generation } => write!(f, "RetryConnect (gen {generation})"),
             Results::StrategySampleTick => write!(f, "StrategySampleTick"),
-            Results::NerdStatsTicketStats { .. } => write!(f, "NerdStatsTicketStats"),
+            Results::TicketParams { res } => match res {
+                Ok(_) => write!(f, "TicketParams: Watching"),
+                Err(err) => write!(f, "TicketParams: Error({err})"),
+            },
             Results::QuickProbe {
                 destination, outcome, ..
             } => match outcome {

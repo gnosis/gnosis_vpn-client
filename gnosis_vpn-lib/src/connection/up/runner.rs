@@ -3,16 +3,18 @@
 //! This allows keeping the source of truth for data in `core` and avoiding structs duplication.
 use backon::{FibonacciBuilder, Retryable};
 use edgli::FlowControlConfig;
-use edgli::hopr_lib::HoprSessionClientConfig;
+use edgli::hopr_lib::api::types::internal::protocol::HoprPseudonym;
+use edgli::hopr_lib::exports::transport::{SessionCapabilities, SessionCapability};
+use edgli::hopr_lib::{HopRouting, HoprSessionClientConfig};
 use ipnetwork::IpNetwork;
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
-use tokio_util::task::TaskTracker;
+use tokio_util::task::{AbortOnDropHandle, TaskTracker};
 
 use std::fmt::{self, Display};
 use std::net::Ipv4Addr;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::time;
 
 use crate::connection::destination::Destination;
@@ -22,11 +24,11 @@ use crate::event::RunnerToRoot;
 use crate::gvpn_client::{self, Registration};
 use crate::hopr::types::{SessionClientMetadata, SplicedWgSession};
 use crate::hopr::{Hopr, HoprError};
+use crate::killswitch::TunnelAccess;
 use crate::wireguard::{self, WireGuard};
-use crate::worker_params::WorkerParams;
 use crate::{ping, remote_data, wg_tunnel};
 
-use super::{Error, Event, Progress, Resume, Setback};
+use super::{COUNTER_STALL_RECONNECT, Error, Event, Progress, Resume, Setback, root_cause};
 
 /// State carried over from a previous connection attempt.
 pub(crate) struct PreviousConnection {
@@ -52,6 +54,8 @@ pub(crate) struct PumpLifecycle {
     /// Tracks the spawned pump task so core can wait for it to finish (and thus
     /// for the TUN fd to close) before asking root to tear down routing.
     pub tasks: TaskTracker,
+    /// Core's connection generation, so a replaced attempt's pump exit is dropped.
+    pub generation: u64,
 }
 
 pub(crate) struct Runner {
@@ -60,17 +64,16 @@ pub(crate) struct Runner {
     options: Options,
     wg_config: wireguard::Config,
     bridge_session: SessionClientMetadata,
-    worker_params: WorkerParams,
     prev_conn: PreviousConnection,
     cancel: CancellationToken,
     pump_tasks: TaskTracker,
+    generation: u64,
 }
 
 impl Runner {
     pub(crate) fn new(
         spec: ConnectionSpec,
         hopr: Arc<Hopr>,
-        worker_params: WorkerParams,
         prev_conn: PreviousConnection,
         pump_lifecycle: PumpLifecycle,
     ) -> Self {
@@ -83,6 +86,7 @@ impl Runner {
         let PumpLifecycle {
             cancel,
             tasks: pump_tasks,
+            generation,
         } = pump_lifecycle;
         Self {
             destination,
@@ -90,10 +94,10 @@ impl Runner {
             options,
             wg_config,
             bridge_session,
-            worker_params,
             prev_conn,
             cancel,
             pump_tasks,
+            generation,
         }
     }
 
@@ -103,21 +107,23 @@ impl Runner {
     }
 
     async fn run(&self, results_sender: mpsc::Sender<Results>) -> Result<SessionClientMetadata, Error> {
-        // 1. the blokli address root pinned at startup; the killswitch must exempt exactly that one
-        let blokli_ip = self.worker_params.blokli_ip();
+        // 0. the relayer side-car first, alongside steps 1-5: the PIX deposit for the step 6 session goes through it
+        let sidecar = AbortOnDropHandle::new(tokio::spawn(open_relayer_sidecar(
+            self.hopr.clone(),
+            self.destination.clone(),
+            self.options.clone(),
+            results_sender.clone(),
+        )));
 
-        // 2. gather ips of all announced peers
+        // 1. gather ips of all announced peers
         let _ = results_sender.send(progress(Progress::PeerIps)).await;
-        let mut peer_ips = gather_peer_ips(&self.hopr).await?;
-        // blokli must be in the initial snapshot so it becomes part of the permanent
-        // firewall floor and stays reachable for the duration of the connection.
-        peer_ips.push(blokli_ip);
+        let peer_ips = gather_peer_ips(&self.hopr).await?;
 
-        // 3. arm the killswitch first so leaks stop as the attempt starts; the tunnel is attached at step 9
+        // 2. arm the killswitch first so leaks stop as the attempt starts; the tunnel opens in steps 8 and 10
         let _ = results_sender.send(progress(Progress::KillswitchLockdown)).await;
-        request_killswitch_lockdown(peer_ips.clone(), None, &results_sender).await?;
+        request_killswitch_lockdown(peer_ips.clone(), TunnelAccess::Closed, &results_sender).await?;
 
-        // 4. generate wg keys - or keep the previous ones so the exit returns the same address
+        // 3. generate wg keys - or keep the previous ones so the exit returns the same address
         let _ = results_sender.send(progress(Progress::GenerateWg)).await;
         let wg = match &self.prev_conn.resume {
             Some(resume) => {
@@ -130,16 +136,21 @@ impl Runner {
 
         let _ = results_sender.send(progress(Progress::WgGenerated(wg.clone()))).await;
 
-        // 5. register wg public key over the probe's bridge session
+        // 4. register wg public key over the probe's bridge session
         let _ = results_sender.send(progress(Progress::RegisterWg)).await;
         let registration = register(&self.options, &self.bridge_session, public_key, &results_sender).await?;
 
-        // 6. signal ping phase (carries registration)
+        // No session without a side-car (its deposit would be paid after it was abandoned); before OpenPing, which spends the carried-over pseudonym.
+        sidecar
+            .await
+            .map_err(|e| Error::Runtime(format!("relayer side-car task failed: {e}")))??;
+
+        // 5. signal ping phase (carries registration)
         let _ = results_sender
             .send(progress(Progress::OpenPing(registration.clone())))
             .await;
 
-        // 7. open the wg session (also carries the in-tunnel verification ping). The
+        // 6. open the wg session (also carries the in-tunnel verification ping). The
         //    raw session is spliced directly into the pump - no local listener and no
         //    loopback hop.
         let ping_surb = surb_config_for(&self.options.surb_balancing.ping)?;
@@ -148,7 +159,15 @@ impl Runner {
             session: hopr_session,
             configurator,
             metadata: session,
-        } = open_spliced_wg_session(&self.hopr, &self.destination, &self.options, ping_surb, &results_sender).await?;
+        } = open_spliced_wg_session(
+            &self.hopr,
+            &self.destination,
+            &self.options,
+            ping_surb,
+            self.prev_conn.resume.as_ref().and_then(|r| r.paid_pseudonym),
+            &results_sender,
+        )
+        .await?;
         // Split now so the guard owns the write half from the open on: an abort before the pump must not leak the session.
         let (read_half, write_half) = tokio::io::split(hopr_session);
         let net_tx = wg_tunnel::SessionSender::new(wg_tunnel::CloseOnDrop::new(write_half));
@@ -159,7 +178,7 @@ impl Runner {
             .send(progress(Progress::SessionConfigurator(configurator.clone())))
             .await;
 
-        // 8. set up the NepTUN data plane — root provisions the TUN device + routing
+        // 7. set up the NepTUN data plane — root provisions the TUN device + routing
         //    and returns the resolved interface name; the worker then receives the
         //    TUN fd out-of-band and starts the pump. The pump's network side is the
         //    spliced session itself, driven directly by the WireGuard engine.
@@ -169,14 +188,42 @@ impl Runner {
         let allowed_ips = parse_allowed_ips(self.wg_config.allowed_ips.as_deref());
         let interface = request_setup_tunnel(&registration, &self.wg_config, peer_ips.clone(), &results_sender).await?;
         let (engine, tun_reader, tun_writer) = prepare_pump(&wg, &registration, allowed_ips).await?;
-        self.spawn_pump_task(engine, net_tx, net_rx, (tun_writer, tun_reader), &results_sender);
+        let pump_exited = CancellationToken::new();
+        self.spawn_pump_task(
+            engine,
+            net_tx,
+            net_rx,
+            (tun_writer, tun_reader),
+            &results_sender,
+            pump_exited.clone(),
+        );
 
-        // 9. let tunnel traffic through the already active killswitch
-        request_killswitch_lockdown(peer_ips, Some(interface), &results_sender).await?;
+        // 8. let only the gateway through: user traffic must not run on a session the exit does not serve yet
+        let gateway_only = TunnelAccess::GatewayOnly {
+            interface: interface.clone(),
+            gateway: self.options.ping_options.address,
+        };
+        request_killswitch_lockdown(peer_ips.clone(), gateway_only, &results_sender).await?;
 
-        // 10. verify tunnel with ping — give it some leeway with 5 retries
+        // 9. ping until the exit serves: under strict prepay the first answer confirms the payment; a closed session ends it
         let _ = results_sender.send(progress(Progress::Ping)).await;
-        let round_trip_time = request_ping(&self.options.ping_options, 5, &results_sender).await?;
+        let main_session_id = session
+            .active_clients
+            .first()
+            .cloned()
+            .ok_or_else(|| Error::Runtime("spliced wg session has no id".to_string()))?;
+        let round_trip_time = pump_exited
+            .run_until_cancelled(await_exit_serving(
+                &self.hopr,
+                &main_session_id,
+                &self.options.ping_options,
+                &results_sender,
+            ))
+            .await
+            .ok_or_else(|| Error::Runtime("wg pump exited during tunnel verification".to_string()))??;
+
+        // 10. let user traffic through the tunnel
+        request_killswitch_lockdown(peer_ips, TunnelAccess::Open { interface }, &results_sender).await?;
 
         // 11. adjust to main session
         let _ = results_sender
@@ -221,23 +268,34 @@ impl Display for Runner {
     }
 }
 
+/// A dead probe listener fails fast so `core` replaces the probe and restarts the attempt.
 async fn register(
     options: &Options,
     session_client_metadata: &SessionClientMetadata,
     public_key: String,
     results_sender: &mpsc::Sender<Results>,
 ) -> Result<Registration, gvpn_client::Error> {
-    let input = gvpn_client::Input::new(public_key, session_client_metadata.bound_host, options.timeouts.http);
+    // A lost reply must not cost the long HTTP timeout - a retry answers in milliseconds.
+    let input = gvpn_client::Input::new(
+        public_key,
+        session_client_metadata.bound_host,
+        options.timeouts.register,
+    );
     (|| async {
         tracing::debug!(?input, "attempting to register gvpn client public key");
         let client = reqwest::Client::new();
         gvpn_client::register(&client, &input).await
     })
     .retry(remote_data::backoff_expo_short_delay())
+    // A local connect failure is not the exit's fault: retrying over the same listener cannot help.
+    .when(|err: &gvpn_client::Error| !err.is_local_connect())
     .notify(|err: &gvpn_client::Error, dur: Duration| {
         tracing::warn!(error = ?err, "register wg pubkey failed - will retry after {:?}", dur);
         let tx = results_sender.clone();
-        let payload = setback(Setback::RegisterWg(err.to_string()));
+        let payload = setback(Setback::RegisterWg {
+            reason: err.failure(),
+            error: root_cause(err),
+        });
         tokio::spawn(async move {
             let _ = tx.send(payload).await;
         });
@@ -253,6 +311,7 @@ async fn open_spliced_wg_session(
     destination: &Destination,
     options: &Options,
     surb: SurbParams,
+    paid_pseudonym: Option<HoprPseudonym>,
     results_sender: &mpsc::Sender<Results>,
 ) -> Result<SplicedWgSession, HoprError> {
     let cfg = HoprSessionClientConfig {
@@ -270,6 +329,25 @@ async fn open_spliced_wg_session(
     } else {
         cfg
     };
+    // One try only: exits that cannot take over the paid session refuse it, and a fresh one must not wait.
+    if let Some(pseudonym) = paid_pseudonym {
+        let reused = HoprSessionClientConfig {
+            pseudonym: Some(pseudonym),
+            ..cfg.clone()
+        };
+        match hopr
+            .open_wg_session(destination.address, destination.wg_target(), reused)
+            .await
+        {
+            Ok(session) => {
+                tracing::info!(%pseudonym, "reused paid session pseudonym");
+                return Ok(session);
+            }
+            Err(err) => {
+                tracing::info!(%pseudonym, error = %err, "exit refused paid session pseudonym - opening a fresh session")
+            }
+        }
+    }
     (|| async {
         tracing::debug!(%destination, "attempting to open spliced wg session");
         hopr.open_wg_session(destination.address, destination.wg_target(), cfg.clone())
@@ -279,7 +357,7 @@ async fn open_spliced_wg_session(
     .notify(|err: &HoprError, dur: Duration| {
         tracing::warn!(error = ?err, "error opening spliced wg session - will retry after {:?}", dur);
         let tx = results_sender.clone();
-        let payload = setback(Setback::OpenPing(err.to_string()));
+        let payload = setback(Setback::OpenPing(root_cause(err)));
         tokio::spawn(async move {
             let _ = tx.send(payload).await;
         });
@@ -287,16 +365,60 @@ async fn open_spliced_wg_session(
     .await
 }
 
+/// Opens the session the PIX relayer calls take, so a deposit never waits behind the tunnel it pays for.
+async fn open_relayer_sidecar(
+    hopr: Arc<Hopr>,
+    destination: Destination,
+    options: Options,
+    results_sender: mpsc::Sender<Results>,
+) -> Result<(), Error> {
+    let surb = surb_config_for(&options.surb_balancing.relayer)?;
+    let cfg = relayer_sidecar_cfg(options.sessions.bridge.capabilities, destination.routing, surb);
+    let opened = (|| async { hopr.open_relayer_sidecar(destination.address, cfg.clone()).await })
+        .retry(remote_data::backoff_expo_short_delay())
+        .notify(|err: &HoprError, dur: Duration| {
+            tracing::warn!(error = ?err, "error opening relayer side-car - will retry after {:?}", dur);
+            let tx = results_sender.clone();
+            let payload = setback(Setback::RelayerSidecar(root_cause(err)));
+            tokio::spawn(async move {
+                let _ = tx.send(payload).await;
+            });
+        })
+        .await
+        .map_err(Error::RelayerSidecar)?;
+    if let Some(sidecar) = opened {
+        let _ = results_sender.send(progress(Progress::RelayerSidecar(sidecar))).await;
+    }
+    Ok(())
+}
+
+fn relayer_sidecar_cfg(
+    capabilities: SessionCapabilities,
+    routing: HopRouting,
+    surb: SurbParams,
+) -> HoprSessionClientConfig {
+    HoprSessionClientConfig {
+        // A charged side-car would be gated like the session whose payment it carries.
+        capabilities: capabilities - SessionCapability::UsePIX,
+        forward_path: routing,
+        return_path: routing,
+        max_surbs_per_data_packet: surb.max_surbs_per_data_packet,
+        surb_management: surb.management,
+        flow_control: Some(FlowControlConfig::robust()),
+        ..Default::default()
+    }
+}
+
 async fn request_killswitch_lockdown(
     peer_ips: Vec<Ipv4Addr>,
-    interface: Option<String>,
+    tunnel: TunnelAccess,
     results_sender: &mpsc::Sender<Results>,
 ) -> Result<(), Error> {
     let (tx, rx) = oneshot::channel();
     let _ = results_sender
         .send(Results::ConnectionRequestToRoot(RunnerToRoot::KillswitchLockdown {
             peer_ips,
-            interface,
+            tunnel,
             resp: tx,
         }))
         .await;
@@ -388,12 +510,14 @@ impl Runner {
         net_rx: NR,
         tun: (wg_tunnel::TunWriter, wg_tunnel::TunReader),
         results_sender: &mpsc::Sender<Results>,
+        pump_exited: CancellationToken,
     ) where
         NS: wg_tunnel::NetworkSender + 'static,
         NR: wg_tunnel::NetworkReceiver + 'static,
     {
         let (tun_writer, tun_reader) = tun;
         let cancel = self.cancel.clone();
+        let generation = self.generation;
         let results_sender = results_sender.clone();
 
         // Forwards stats samples so `wg_tunnel` stays unaware of core's Results enum.
@@ -439,7 +563,15 @@ impl Runner {
                 None => tracing::debug!("wg pump stopped (connection cancelled)"),
                 Some((reason, device_lost)) => {
                     tracing::warn!(%reason, device_lost, "wg pump exited - requesting reconnect");
-                    let _ = results_sender.send(Results::WgPumpExited { reason, device_lost }).await;
+                    let _ = results_sender
+                        .send(Results::WgPumpExited {
+                            reason,
+                            device_lost,
+                            generation,
+                        })
+                        .await;
+                    // After the send: core must see the exit before the runner's ConnectionResult.
+                    pump_exited.cancel();
                 }
             }
         });
@@ -525,12 +657,95 @@ async fn request_ping(
     .notify(|err: &Error, dur: Duration| {
         tracing::warn!(error = ?err, "ping request failed - will retry after {:?}", dur);
         let tx = results_sender.clone();
-        let payload = setback(Setback::Ping(err.to_string()));
+        let payload = setback(Setback::Ping(err.message()));
         tokio::spawn(async move {
             let _ = tx.send(payload).await;
         });
     })
     .await
+}
+
+/// Failed pings a dead path gets, as before the payment wait existed.
+const PING_FAILURES_BEFORE_GIVING_UP: u32 = 5;
+
+/// Paces the pings of a payment wait whose failures return before the ping timeout.
+const PAYMENT_WAIT_PING_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Pings until the exit serves the session; failures only count while the exit is not just awaiting its deposit.
+async fn await_exit_serving(
+    hopr: &Hopr,
+    session_id: &str,
+    options: &ping::Options,
+    results_sender: &mpsc::Sender<Results>,
+) -> Result<Duration, Error> {
+    let chunks = hopr.pix_chunks();
+    let mut keep_alives = ExitKeepAlives::default();
+    let mut failures = 0;
+    let mut reported_wait = false;
+    let mut held = false;
+    loop {
+        let error = match request_ping(options, 0, results_sender).await {
+            Ok(rtt) => {
+                // Mirrors core's HoldResumed: an answer after a payment wait confirms the payment.
+                if held {
+                    chunks.confirm(session_id);
+                }
+                return Ok(rtt);
+            }
+            Err(error) if error.is_ping_error() => error,
+            Err(error) => return Err(error),
+        };
+        if let (Some(unpaid), _) = chunks.payment_outcome(session_id) {
+            return Err(Error::Payment(unpaid));
+        }
+        let awaiting_payment = chunks.awaiting_payment(session_id);
+        let exit_talking = keep_alives.talking(chunks.surbs_consumed(session_id), Instant::now());
+        if awaiting_payment && exit_talking {
+            held = true;
+            if !reported_wait {
+                tracing::info!(%session_id, "holding user traffic until the exit confirms the payment");
+                let _ = results_sender.send(progress(Progress::AwaitingPayment)).await;
+                reported_wait = true;
+            }
+            time::sleep(PAYMENT_WAIT_PING_INTERVAL).await;
+            continue;
+        }
+        // The setback below re-raises the issue, so a resumed wait must report itself again.
+        reported_wait = false;
+        failures += 1;
+        if failures >= PING_FAILURES_BEFORE_GIVING_UP {
+            return Err(error);
+        }
+        tracing::warn!(%error, failures, "ping through the tunnel failed - will retry");
+        let _ = results_sender.send(setback(Setback::Ping(error.message()))).await;
+        time::sleep(Duration::from_secs(u64::from(failures))).await;
+    }
+}
+
+/// The PIX gate parks data but not the exit's keep-alives, so their SURB use tells a payment wait from a dead path.
+#[derive(Default)]
+struct ExitKeepAlives {
+    consumed: Option<u64>,
+    grew_at: Option<Instant>,
+}
+
+impl ExitKeepAlives {
+    fn talking(&mut self, consumed: Option<u64>, now: Instant) -> bool {
+        let grew = match (self.consumed, consumed) {
+            (Some(before), Some(after)) => after > before,
+            // The first reading has nothing to compare with; it starts the silence clock.
+            (None, Some(_)) => true,
+            (_, None) => false,
+        };
+        if consumed.is_some() {
+            self.consumed = consumed;
+        }
+        if grew {
+            self.grew_at = Some(now);
+        }
+        self.grew_at
+            .is_some_and(|at| now.duration_since(at) < COUNTER_STALL_RECONNECT)
+    }
 }
 
 fn setback(setback: Setback) -> Results {
@@ -544,6 +759,36 @@ fn progress(progress: Progress) -> Results {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exit_keep_alives_count_as_talking_until_they_stop_for_the_stall_threshold() {
+        let start = Instant::now();
+        let mut keep_alives = ExitKeepAlives::default();
+        assert!(keep_alives.talking(Some(10), start));
+        assert!(keep_alives.talking(Some(10), start + Duration::from_secs(5)));
+        assert!(keep_alives.talking(Some(12), start + Duration::from_secs(15)));
+        assert!(keep_alives.talking(Some(12), start + Duration::from_secs(34)));
+        assert!(!keep_alives.talking(Some(12), start + COUNTER_STALL_RECONNECT + Duration::from_secs(15)));
+    }
+
+    #[test]
+    fn an_exit_without_telemetry_is_not_talking() {
+        let mut keep_alives = ExitKeepAlives::default();
+        assert!(!keep_alives.talking(None, Instant::now()));
+    }
+
+    #[test]
+    fn relayer_sidecar_never_pays() -> anyhow::Result<()> {
+        let capabilities = SessionCapability::Segmentation | SessionCapability::UsePIX;
+        let surb = SurbParams {
+            management: None,
+            max_surbs_per_data_packet: 1,
+        };
+        let cfg = relayer_sidecar_cfg(capabilities, HopRouting::try_from(1)?, surb);
+        assert!(!cfg.capabilities.contains(SessionCapability::UsePIX));
+        assert!(cfg.capabilities.contains(SessionCapability::Segmentation));
+        Ok(())
+    }
 
     #[test]
     fn pump_exit_reason_none_for_cancellation() {

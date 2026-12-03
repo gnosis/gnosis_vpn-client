@@ -1,7 +1,25 @@
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
-use gnosis_vpn_lib::command::Command as LibCommand;
-use gnosis_vpn_lib::socket;
+use gnosis_vpn_ipc::{self as ipc, Request};
+use std::io::Write;
 use std::path::PathBuf;
+
+/// The modes `mode` switches between.
+#[derive(Clone, Copy, Debug, ValueEnum)]
+pub enum ModeArg {
+    /// Configured and discovered exits
+    Normal,
+    /// Only the configuration's bootstrap exits and relayers
+    Bootstrap,
+}
+
+impl From<ModeArg> for ipc::Mode {
+    fn from(val: ModeArg) -> Self {
+        match val {
+            ModeArg::Normal => ipc::Mode::Normal,
+            ModeArg::Bootstrap => ipc::Mode::Bootstrap,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
 pub enum OutputFormat {
@@ -21,8 +39,8 @@ pub struct Cli {
     #[arg(
         short,
         long,
-        env = socket::root::ENV_VAR,
-        default_value = socket::root::DEFAULT_PATH
+        env = ipc::ENV_VAR,
+        default_value = ipc::DEFAULT_PATH
     )]
     pub socket_path: PathBuf,
 
@@ -66,15 +84,19 @@ pub enum Command {
         id: String,
     },
 
+    /// Step network probing up one level; route readiness steps it back down
+    #[command(name = "probing-boost")]
+    ProbingBoost {},
+
     /// Query balance information
     #[command()]
     Balance {},
 
-    /// Trigger a funding tool run to claim funds for your account during onboarding
-    #[command()]
-    FundingTool {
-        /// Your secret hash
-        secret: String,
+    /// Shield wxHOPR from the Safe into the PIX pool, e.g. `fundpixpool 10`
+    #[command(name = "fundpixpool")]
+    FundPixPool {
+        /// wxHOPR amount, decimals allowed
+        amount: ipc::Balance<ipc::WxHopr>,
     },
 
     /// Solicit a ping response ("pong") from the service and it's worker process to check if it is alive
@@ -108,6 +130,13 @@ pub enum Command {
     #[command()]
     StopClient {},
 
+    /// Switch between normal and bootstrap mode; a switch restarts the worker and ends the connection
+    #[command()]
+    Mode {
+        /// The mode to run in
+        mode: ModeArg,
+    },
+
     /// Print shell completion script for the given shell to stdout
     #[command(hide = true)]
     Completions { shell: clap_complete::Shell },
@@ -117,24 +146,28 @@ pub enum Command {
     Destinations {},
 }
 
-impl From<Command> for LibCommand {
+impl From<Command> for Request {
     fn from(val: Command) -> Self {
         match val {
-            Command::Status {} => LibCommand::Status,
-            Command::Connect { id } => LibCommand::Connect(id),
-            Command::Disconnect {} => LibCommand::Disconnect,
-            Command::Probe { id } => LibCommand::Probe(id),
-            Command::Unprobe {} => LibCommand::Unprobe,
-            Command::QuickProbe { id } => LibCommand::QuickProbe(id),
-            Command::Balance {} => LibCommand::Balance,
-            Command::FundingTool { secret } => LibCommand::FundingTool(secret),
-            Command::Ping {} => LibCommand::Ping,
-            Command::Telemetry {} => LibCommand::Telemetry,
-            Command::NerdStats {} => LibCommand::NerdStats,
-            Command::Info {} => LibCommand::Info,
-            Command::StartClient { keep_alive } => LibCommand::StartClient(keep_alive.into()),
-            Command::StopClient {} => LibCommand::StopClient,
-            Command::Destinations {} => LibCommand::Destinations,
+            Command::Status {} => Request::Status,
+            Command::Connect { id } => Request::Connect { destination: id.into() },
+            Command::Disconnect {} => Request::Disconnect,
+            Command::Probe { id } => Request::Probe { destination: id.into() },
+            Command::Unprobe {} => Request::Unprobe,
+            Command::QuickProbe { id } => Request::QuickProbe { destination: id.into() },
+            Command::ProbingBoost {} => Request::ProbingBoost,
+            Command::Balance {} => Request::Balance,
+            Command::FundPixPool { amount } => Request::FundPixPool { amount },
+            Command::Ping {} => Request::Ping,
+            Command::Telemetry {} => Request::Telemetry,
+            Command::NerdStats {} => Request::NerdStats,
+            Command::Info {} => Request::Info,
+            Command::StartClient { keep_alive } => Request::StartClient {
+                timeout: keep_alive.into(),
+            },
+            Command::StopClient {} => Request::StopClient,
+            Command::Mode { mode } => Request::SetMode { mode: mode.into() },
+            Command::Destinations {} => Request::Destinations,
             Command::Completions { .. } => unreachable!("Completions is handled before socket dispatch"),
         }
     }
@@ -144,31 +177,30 @@ pub fn parse() -> Cli {
     Cli::parse()
 }
 
-pub fn generate_completions(shell: clap_complete::Shell) {
-    clap_complete::generate(shell, &mut Cli::command(), "gnosis_vpn-ctl", &mut std::io::stdout());
+pub fn generate_completions(shell: clap_complete::Shell, out: &mut impl Write) -> std::io::Result<()> {
+    clap_complete::generate(shell, &mut Cli::command(), "gnosis_vpn-ctl", out);
 
     match shell {
         clap_complete::Shell::Fish => {
             // The helper __fish_gnosis_vpn_ctl_using_subcommand is generated by clap_complete above.
             // This line adds one dynamic completion rule on top of the static ones.
             for subcommand in ["connect", "probe", "quickprobe"] {
-                print!(
+                write!(
+                    out,
                     "\ncomplete -c gnosis_vpn-ctl \
                     -n '__fish_gnosis_vpn_ctl_using_subcommand {subcommand}' \
                     -a '(gnosis_vpn-ctl destinations 2>/dev/null)' \
                     --no-files\n"
-                );
+                )?;
             }
         }
         clap_complete::Shell::Bash => {
-            // Save the clap-generated function under a private name, then redefine
-            // _gnosis_vpn-ctl to intercept the connect-id position with dynamic destinations.
-            // Global flags (e.g. --socket-path) may appear before the connect subcommand,
-            // so we locate connect by scanning COMP_WORDS instead of assuming index 1.
-            print!(
+            // Wrap clap's _gnosis_vpn__ctl (hyphen escaped) for dynamic ids; scan COMP_WORDS as global flags may precede connect.
+            write!(
+                out,
                 r#"
-eval "_gnosis_vpn_ctl_clap() $(declare -f _gnosis_vpn-ctl | tail -n +2)"
-_gnosis_vpn-ctl() {{
+eval "_gnosis_vpn_ctl_clap() $(declare -f _gnosis_vpn__ctl | tail -n +2)"
+_gnosis_vpn__ctl() {{
     local cur="${{COMP_WORDS[COMP_CWORD]}}"
 
     local connect_index=0
@@ -202,14 +234,15 @@ _gnosis_vpn-ctl() {{
     _gnosis_vpn_ctl_clap "$@"
 }}
 "#
-            );
+            )?;
         }
         clap_complete::Shell::Zsh => {
             // Use zsh's `functions` array to patch the connect id spec in-place.
             // The glob :id*:_default matches the positional arg spec regardless of
             // its description text, so a help-text or clap-version change won't
             // silently break the substitution.
-            print!(
+            write!(
+                out,
                 r#"
 _gnosis_vpn_ctl_destinations() {{
     local -a dests
@@ -218,8 +251,36 @@ _gnosis_vpn_ctl_destinations() {{
 }}
 functions[_gnosis_vpn-ctl]=${{functions[_gnosis_vpn-ctl]//:id*:_default/:id:_gnosis_vpn_ctl_destinations}}
 "#
-            );
+            )?;
         }
         _ => {}
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mode_sends_set_mode() {
+        let cli = Cli::try_parse_from(["gnosis_vpn-ctl", "mode", "bootstrap"]).expect("valid command line");
+
+        assert_eq!(
+            Request::SetMode {
+                mode: ipc::Mode::Bootstrap
+            },
+            Request::from(cli.command)
+        );
+        assert!(Cli::try_parse_from(["gnosis_vpn-ctl", "mode", "turbo"]).is_err());
+    }
+
+    #[test]
+    fn bash_wrapper_targets_clap_function_name() {
+        let mut out = Vec::new();
+        generate_completions(clap_complete::Shell::Bash, &mut out).unwrap();
+        let script = String::from_utf8(out).unwrap();
+        // Our bash wrapper hardcodes this clap-generated name; a rename breaks sourcing.
+        assert!(script.contains("complete -F _gnosis_vpn__ctl "), "{script}");
     }
 }

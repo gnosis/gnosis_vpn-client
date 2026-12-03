@@ -8,7 +8,6 @@ version      = { workspace = true }
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [dependencies]
-anyhow.workspace             = true
 async-trait.workspace        = true
 backon.workspace             = true
 base64.workspace             = true
@@ -16,6 +15,8 @@ bytesize                     = { workspace = true, features = ["serde"] }
 cfg-if.workspace             = true
 edgli.workspace              = true
 futures-util.workspace       = true
+gnosis_vpn-ipc.workspace     = true
+hopr-strategy.workspace      = true
 hopr-utils-session.workspace = true
 human-bandwidth              = { workspace = true, features = ["serde"] }
 humantime.workspace          = true
@@ -26,6 +27,7 @@ neptun.workspace             = true
 ping.workspace               = true
 rand.workspace               = true
 reqwest.workspace            = true
+semver.workspace             = true
 serde.workspace              = true
 serde-saphyr.workspace       = true
 serde_json.workspace         = true
@@ -35,6 +37,7 @@ tokio.workspace              = true
 tokio-util.workspace         = true
 toml.workspace               = true
 tracing.workspace            = true
+tracing-appender.workspace   = true
 tracing-subscriber.workspace = true
 url.workspace                = true
 uzers.workspace              = true
@@ -53,6 +56,7 @@ objc2-foundation.workspace = true
 pfctl.workspace            = true
 
 [dev-dependencies]
+anyhow.workspace   = true
 insta              = "1.49.0"
 tempfile.workspace = true
 tokio              = { workspace = true, features = ["test-util"] }

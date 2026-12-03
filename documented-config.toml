@@ -15,6 +15,10 @@ version = 7
 # applies must exist, or the config is rejected.
 # geoip_db = "/usr/share/gnosisvpn/geoip.mmdb"
 
+# curvy_zk_dir - Curvy proving files for PIX deposits; must exist. Defaults to the installer's
+# location (/usr/local/share/gnosisvpn/curvy-zk on macOS).
+# curvy_zk_dir = "/usr/share/gnosisvpn/curvy-zk"
+
 ###
 ## destinations section - configure available target destinations
 #
@@ -70,11 +74,33 @@ address = "0x8a6E6200C9dE8d8F8D9b4c08F86500a2E3Fbf254"
 path    = { hops = 1 }
 
 ###
+## bootstrap section - the fixed node set of bootstrap mode
+#
+# This section is optional. Without it, bootstrap mode is not available and the app does not
+# show its switch. In bootstrap mode the client connects only to the exits listed here, and it
+# keeps channels only to the relayers listed here: it closes its channels to every other node.
+# Exit discovery and the [destinations] section are not used in bootstrap mode.
+
+# [bootstrap]
+# relayers - chain addresses of the relay nodes to keep channels to; at least one.
+# Bootstrap mode raises target_open_channels by the number of relayers.
+# relayers = ["0x...", "0x..."]
+
+# One entry for each exit, at least one. An entry takes the same keys as a [destinations] entry.
+# [bootstrap.exits.<id>]
+# address = "<exit node address>"
+# meta    = { name = "Amsterdam" }
+
+###
 ## connection section - adjust for more fine grained connection control
 
 # [connection]
 # http_timeout - specify general HTTP timeouts for internal protocol related requests
 # http_timeout = "60s"
+
+# register_timeout - bound on registering the WireGuard key with the exit; kept short
+# because a lost reply is retried and a retry normally answers in milliseconds
+# register_timeout = "10s"
 
 # lan_lockdown - when true, the killswitch blocks all local network traffic (192.168.x.x,
 # 10.x.x.x, 172.16.x.x, etc.) while the VPN is active. Defaults to false, which lets
@@ -130,9 +156,13 @@ path    = { hops = 1 }
 # measurements are discarded instead of poisoning the latency estimate (humantime).
 # max_plausible_loopback_rtt = "30s"
 
-# determine specific connection parameters for ephemeral bridge connection
+# determine specific connection parameters for the long-lived probe connection
+# quick probes and a disconnect without a probe session always use [ "segmentation", "no_rate_control" ]
+# options: "segmentation", "retransmission", "retransmission_ack_only", "no_delay", "no_rate_control"
+# retransmission_ack_only: NACK-based "retransmission" cannot recover a single-frame request lost whole
+# either retransmission needs SURBs for its ACKs, so keep [connection.surb_balancing.bridge] enabled with it
 # [connection.bridge]
-# capabilities = [ "segmentation", "retransmission", "retransmission_ack_only", "no_rate_control" ]
+# capabilities = [ "segmentation", "retransmission_ack_only", "no_rate_control" ]
 # target = "172.30.0.1:8000"
 
 # determine specific connection parameters for persistent main connection
@@ -161,27 +191,33 @@ path    = { hops = 1 }
 # tunnel_ping_max_rtt = "3s"
 
 # adjust SURB balancing per session type
-# each section enables balancing for that session; omit to use the defaults below
-# bridge defaults to disabled; ping and main default to enabled
-# the probe session is the bridge session, so it follows the bridge settings
+# each section overrides the defaults below for that session; omitted keys keep their default
+# all default to enabled; ping and main are the start and end settings of the one WireGuard session
+# bridge applies to the long-lived probe session only; quick probes and a disconnect without a probe session run unbalanced
 #
 # [connection.surb_balancing.bridge]
-# enabled = false
+# enabled = true
 # buffer = "16 KB"
 # max_surb_upstream = "128 Kb/s"
-# always_max_out_surbs = false  # defaults to `enabled` - send only 1 SURB per request even if 2 would fit
+# always_max_out_surbs = false  # send only 1 SURB per request even if more would fit
+#
+# [connection.surb_balancing.relayer] - the PIX payment relayer's side-car session
+# enabled = true
+# buffer = "48 KB"
+# max_surb_upstream = "128 Kb/s"
+# always_max_out_surbs = false
 #
 # [connection.surb_balancing.ping]
 # enabled = true
 # buffer = "1 MB"
 # max_surb_upstream = "512 Kb/s"
-# always_max_out_surbs = true  # defaults to `enabled` - send 2 SURBs per request if 2 would fit
+# always_max_out_surbs = true  # defaults to `enabled` - send every SURB that fits per request, until the balancer's target is reached
 #
 # [connection.surb_balancing.main]
 # enabled = true
 # buffer = "10 MB"
 # max_surb_upstream = "16 Mb/s"
-# always_max_out_surbs = true  # defaults to `enabled` - send 2 SURBs per request if 2 would fit
+# always_max_out_surbs = true  # defaults to `enabled` - send every SURB that fits per request, until the balancer's target is reached
 #
 # [connection.surb_balancing.ramp] - after connecting, the SURB balancer is moved
 # from the ping tier to the main tier gradually instead of jumping (a jump floods
@@ -203,13 +239,13 @@ path    = { hops = 1 }
 # enabled = true
 
 # Entry-side PIX share-generator overrides; leave unset unless matching an Exit's advertised quota window.
-# Quota is num_ssa_parts x (ssa_part_size + additional_shares) x 1038 bytes; defaults are ~649 MiB.
-# The Exit must accept these exactly; `hoprd-localcluster --enable-pix` uses 8 x (2 + 2).
-# num_ssa_parts: 8..=16192, ssa_part_size: 2..=255, additional_shares: 0..=255 and <= ssa_part_size.
+# Quota is num_ssa_parts x (ssa_part_size + additional_shares) x 1452 bytes; defaults are 660 160 512 bytes (~630 MiB).
+# The quota must fall inside the Exit's accepted range; `hoprd-localcluster --enable-pix` uses 8 x (2 + 2).
+# num_ssa_parts: 8..=16192, ssa_part_size: 2..=255, additional_shares: 0..=255 (unset derives it from the other two).
 # [connection.pix.dimensions]
-# num_ssa_parts = 8192
-# ssa_part_size = 64
-# additional_shares = 16
+# num_ssa_parts = 4096
+# ssa_part_size = 32
+# additional_shares = 79
 
 ###
 ## wireguard section - specific VPN-related settings
@@ -229,13 +265,16 @@ path    = { hops = 1 }
 
 # see https://github.com/hoprnet/hoprnet/blob/6525d753fde70b5026d19d7a647b8143352b26df/chain/connector/src/connector/mod.rs#L46 for documentation
 # [blokli]
-# connection_sync_timeout = "30s"
+# connection_sync_timeout = "2m"
 # sync_tolerance = 50
 # bound on a single request to blokli, covering DNS, TCP, TLS, request and response;
 # raise it on high-latency links where requests time out during startup
 # (distinct from connection_sync_timeout, which bounds the whole initial sync, and from
 # connection.http_timeout, which applies to exit node requests)
 # request_timeout = "10s"
+# bound on the worker's lookups of the blokli host, at startup and before the first
+# killswitch arm of a connection; before an arm a timeout keeps the current address
+# resolve_timeout = "3s"
 
 ###
 ## strategy section - channel lifecycle and funding parameters
@@ -266,9 +305,9 @@ path    = { hops = 1 }
 ##
 ## Tunes the parameters of the global PIX settlement reactor, shared by every session that has
 ## PIX enabled (see connection.pix above for per-session-type enablement). Deposits settle
-## through the Curvy deposit pool: on its first deposit it shields a float from the Safe (the same
-## account the channel-lifecycle strategy stakes channels from) and allocates every deposit out of
-## that float. Proofs always go through the Curvy relayer (relayer_url); further deployment settings
+## through the Curvy deposit pool: on its first deposit it shields wxHOPR from the Safe (the same
+## account the channel-lifecycle strategy stakes channels from) into the PIX pool and allocates every
+## deposit out of that pool. Proofs always go through the Curvy relayer (relayer_url); further deployment settings
 ## come from the HOPRD_CURVY_* environment variables.
 
 # [pix_strategy]
@@ -289,8 +328,21 @@ path    = { hops = 1 }
 # max_deposit_retries = 3
 # wxHOPR the Safe must still hold after a deposit, refused if a deposit would breach it; default: 0
 # min_safe_hopr_reserve = "0 wxHOPR"
-# Curvy relayer that submits deposit proofs; the client never submits them itself; default: https://api.curvy.box
+# Curvy relayer that submits deposit proofs; the client never submits them itself; Curvy staging is https://api.curvy.dev; default: https://api.curvy.box
 # relayer_url = "https://api.curvy.box"
+# Curvy pool only: the PIX pool is topped up from the Safe before and after each deposit flush, and every minute after a failed top-up, whenever it can pay less than funding_min_available
+# channels are not opened or topped up from the Safe share the next top-up needs: none at a full pool, all of funding_top_up once the pool is down to funding_min_available
+# below half of funding_top_up in the PIX pool, if the Safe can't cover that share, the worst channels are closed until it can cover a whole top-up; one channel always stays
+# PIX pool balance below which a top-up is shielded; keep it at most half of funding_top_up; default: 2 wxHOPR
+# funding_min_available = "2 wxHOPR"
+# wxHOPR one top-up shields from the Safe, gross of the shield fee; default: 35.35 wxHOPR
+# funding_top_up = "35.35 wxHOPR"
+# also top up once at startup; default: true
+# fund_at_startup = true
+# how long one top-up may take before it fails; default: 5m
+# max_funding_time = "5m"
+# how long an unconfirmed shield is waited for before it is resent; default: 3m
+# direct_shield_settle_grace = "3m"
 
 ###
 ## refuel section - tops up the node's xDAI by selling a little Safe wxHOPR on CoW Protocol

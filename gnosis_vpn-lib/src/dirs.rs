@@ -1,70 +1,57 @@
-use thiserror::Error;
-
 use std::fs::DirBuilder;
-use std::os::unix::fs::{self as unix_fs, DirBuilderExt};
-use std::path::PathBuf;
+use std::os::unix::fs::DirBuilderExt;
+use std::path::{Path, PathBuf};
 
-pub const ENV_VAR_STATE_HOME: &str = "GNOSISVPN_HOME";
+pub use gnosis_vpn_ipc::dirs::{UserDirs, user_dirs};
 
+/// Root's runtime files (socket, lock, crash-recovery state): `/run` per FHS 3.0, `/var/run` on macOS which has no `/run`.
 #[cfg(target_os = "linux")]
-pub const DEFAULT_STATE_HOME: &str = "/var/lib/gnosisvpn";
+pub const RUNTIME_DIR: &str = "/run/gnosisvpn";
 #[cfg(target_os = "macos")]
-pub const DEFAULT_STATE_HOME: &str = "/Library/Application Support/GnosisVPN";
+pub const RUNTIME_DIR: &str = "/var/run/gnosisvpn";
 
-const CONFIG_DIRECTORY: &str = ".config";
-const CACHE_DIRECTORY: &str = ".cache";
-
-#[derive(Debug, Error)]
-pub enum Error {
-    #[error("Error ensuring home directory: {0}")]
-    HomeFolder(DirError),
-    #[error("Error ensuring cache directory: {0}")]
-    CacheFolder(DirError),
-    #[error("Error ensuring config directory: {0}")]
-    ConfigFolder(DirError),
+pub fn runtime_file(name: &str) -> PathBuf {
+    Path::new(RUNTIME_DIR).join(name)
 }
 
-#[derive(Debug, Error)]
-pub enum DirError {
-    #[error("Cannot create directory: {0}")]
-    Creation(String),
-    #[error("Cannot adjust ownership: {0}")]
-    Ownership(String),
+/// Creates every missing dir from `tree_root` down to `path` 0700; dirs above `tree_root` get the default mode.
+pub fn ensure_private_dir(tree_root: &Path, path: &Path) -> std::io::Result<()> {
+    if !path.starts_with(tree_root) {
+        return Err(std::io::Error::other(format!(
+            "{} is outside {}",
+            path.display(),
+            tree_root.display()
+        )));
+    }
+    if let Some(parent) = tree_root.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    DirBuilder::new().mode(0o700).recursive(true).create(path)
 }
 
-// Sets up the required directories for the worker, ensuring they are owned by the worker user
-// tracing is not yet enabled so we cannot use it
-pub fn setup_home(home: PathBuf, uid: u32, gid: u32) -> Result<(), Error> {
-    ensure_dir(home.clone(), 0o755, uid, gid).map_err(Error::HomeFolder)?;
-    let cache_path = home.join(CACHE_DIRECTORY);
-    ensure_dir(cache_path, 0o700, uid, gid).map_err(Error::CacheFolder)?;
-    let config_path = home.join(CONFIG_DIRECTORY);
-    ensure_dir(config_path, 0o700, uid, gid).map_err(Error::ConfigFolder)?;
-    Ok(())
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-pub fn cache_dir(home: PathBuf, file: &str) -> PathBuf {
-    home.join(CACHE_DIRECTORY).join(file)
-}
+    #[test]
+    fn every_dir_from_the_tree_root_down_is_created_with_mode_0700() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().expect("temp dir");
+        let root = tmp.path().join("outer").join("root");
+        let path = root.join("middle").join("inner");
+        ensure_private_dir(&root, &path).expect("create");
+        for dir in [&root, &root.join("middle"), &path] {
+            let mode = std::fs::metadata(dir).expect("metadata").permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "{}", dir.display());
+        }
+        // Creating it again is a no-op, not an error.
+        ensure_private_dir(&root, &path).expect("idempotent");
+    }
 
-pub fn config_dir(home: PathBuf, file: &str) -> PathBuf {
-    home.join(CONFIG_DIRECTORY).join(file)
-}
-
-// Ensures that the specified directory exists with the given permissions and ownership.
-pub fn ensure_dir(path: PathBuf, mode: u32, uid: u32, gid: u32) -> Result<(), DirError> {
-    DirBuilder::new()
-        .recursive(true)
-        .mode(mode)
-        .create(path.clone())
-        .map_err(|error| {
-            let msg = format!("Failed to create directory at {path}: {error:?}", path = path.display());
-            DirError::Creation(msg)
-        })?;
-
-    unix_fs::chown(path.clone(), Some(uid), Some(gid)).map_err(|error| {
-        let msg = format!("Failed to set ownership at {path}: {error:?}", path = path.display());
-        DirError::Ownership(msg)
-    })?;
-    Ok(())
+    #[test]
+    fn a_path_outside_the_tree_root_is_an_error() {
+        let tmp = tempfile::tempdir().expect("temp dir");
+        assert!(ensure_private_dir(&tmp.path().join("a"), &tmp.path().join("b")).is_err());
+        assert!(!tmp.path().join("b").exists());
+    }
 }

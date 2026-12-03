@@ -6,20 +6,20 @@ use edgli::{
     hopr_lib::{
         HopRouting, HoprSessionClientConfig,
         api::{
-            chain::{AccountSelector, ChainKeyOperations, ChainPathResolver, ChainReadAccountOperations},
+            chain::{AccountSelector, ChainKeyOperations, ChainPathResolver, ChainReadAccountOperations, ChainValues},
             graph::NetworkGraphView,
-            node::HasChainApi,
+            node::{HasChainApi, PacketTransport},
             types::{
                 crypto::prelude::OffchainPublicKey,
                 internal::{NodeId, channels::ChannelStatus, path::ValidatedPath},
-                primitive::prelude::Address,
+                primitive::prelude::{Address, HoprBalance},
             },
         },
         errors::HoprLibError,
         exports::{
-            network::types::types::IpProtocol,
+            network::types::types::{IpOrHost, IpProtocol, SealedHost},
             transport::{
-                SESSION_MTU, SURB_SIZE, SessionTarget,
+                PACKET_PAYLOAD_SIZE, SESSION_MTU, SURB_SIZE, SessionTarget,
                 path::{HoprGraphPathSelector, PathSelector},
             },
         },
@@ -35,6 +35,7 @@ use tracing::instrument;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::{
     net::{Ipv4Addr, SocketAddr},
+    path::PathBuf,
     sync::Arc,
     time::SystemTime,
 };
@@ -45,14 +46,45 @@ use crate::{
     balance::{self, Balances},
     hopr::{
         HoprError,
+        pix_chunks::PixChunks,
         types::{SessionClientMetadata, SplicedWgSession},
     },
     info::Info,
+    wire,
 };
+
+/// The packet payload size hopr-strategy converts a data capacity with.
+struct PacketPayload;
+
+impl PacketTransport for PacketPayload {
+    fn packet_payload_size() -> usize {
+        PACKET_PAYLOAD_SIZE
+    }
+}
 
 pub struct Hopr {
     edgli: Arc<edgli::Edgli>,
     open_listeners: Arc<ListenerJoinHandles>,
+    pix_chunks: PixChunks,
+    pix_chunk_bytes: u64,
+    relayer: RelayerSidecar,
+}
+
+/// Carries the Curvy relayer's traffic through an exit, so a payment never rides the session it pays for.
+struct RelayerSidecar {
+    /// Fixed, so the PIX pool's HTTP client, built once, reaches every side-car.
+    via: SocketAddr,
+    /// `host:port` of the relayer, known once the PIX reactor runs with one.
+    target: std::sync::OnceLock<String>,
+    /// Number of the open side-car, so a late close cannot hit its successor.
+    current: tokio::sync::Mutex<u64>,
+}
+
+/// An open relayer side-car; close it with [`Hopr::close_relayer_sidecar`].
+#[derive(Clone, Debug)]
+pub struct RelayerSidecarHandle {
+    pub number: u64,
+    pub session: SessionClientMetadata,
 }
 
 impl Hopr {
@@ -63,6 +95,7 @@ impl Hopr {
         blokli_endpoint: BlokliEndpoint,
         blokli_config: BlockchainConnectorConfig,
         probe_local_addresses: bool,
+        ticket_store_file: PathBuf,
         init_visitor: impl Fn(EdgliInitState) + Send + 'static,
     ) -> Result<Self, HoprError> {
         tracing::debug!("running hopr edge node");
@@ -72,16 +105,40 @@ impl Hopr {
             blokli_endpoint,
             Some(blokli_config),
             probe_local_addresses,
+            Some(ticket_store_file),
             init_visitor,
         )
         .await
-        .map_err(|e| HoprError::Construction(e.to_string()))?;
+        .map_err(HoprError::Start)?;
 
         tracing::debug!("hopr edge node finished setup");
+        let pix_params = edge_node
+            .pix_ssa_quota()
+            .map_err(|e| HoprError::Construction(format!("invalid PIX dimensions: {e}")))?;
+        let pix_chunks = PixChunks::listen(edge_node.as_hopr().as_ref());
+        let relayer_via = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .and_then(|listener| listener.local_addr())
+            .map_err(|e| HoprError::Construction(format!("no local port for the relayer side-car: {e}")))?;
         Ok(Self {
             edgli: Arc::new(edge_node),
             open_listeners: Default::default(),
+            pix_chunks,
+            pix_chunk_bytes: edgli::strategy::quota_per_ssa(&pix_params),
+            relayer: RelayerSidecar {
+                via: relayer_via,
+                target: Default::default(),
+                current: Default::default(),
+            },
         })
+    }
+
+    pub fn pix_chunks(&self) -> &PixChunks {
+        &self.pix_chunks
+    }
+
+    /// What one deposit buys; exits ask for chunks of this size.
+    pub fn pix_chunk_bytes(&self) -> u64 {
+        self.pix_chunk_bytes
     }
 
     /// `cfg` with PIX applied. Callers opt in per session kind — see `options::PixOptions`.
@@ -106,8 +163,78 @@ impl Hopr {
         max_client_sessions: Option<usize>,
         cfg: HoprSessionClientConfig,
     ) -> Result<SessionClientMetadata, HoprError> {
+        let bind_host: SocketAddr = std::net::SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0).into();
+        self.open_session_at(bind_host, destination, target, session_pool, max_client_sessions, cfg)
+            .await
+    }
+
+    /// Opens the relayer side-car through `destination`, replacing any earlier one; `None` when this build pays without a relayer.
+    #[tracing::instrument(skip(self, cfg), level = "debug", err)]
+    pub async fn open_relayer_sidecar(
+        &self,
+        destination: Address,
+        cfg: HoprSessionClientConfig,
+    ) -> Result<Option<RelayerSidecarHandle>, HoprError> {
+        if !cfg!(feature = "pix-curvy") {
+            return Ok(None);
+        }
+        let target = self
+            .relayer
+            .target
+            .get()
+            .ok_or_else(|| HoprError::Construction("the PIX reactor has not named its relayer yet".into()))?;
+        let host: IpOrHost = target
+            .parse()
+            .map_err(|e| HoprError::Construction(format!("relayer target {target}: {e}")))?;
+        let mut current = self.relayer.current.lock().await;
+        // A failed attempt leaves its side-car open; the fixed address must be free again.
+        if let Err(error) = self.close_session(self.relayer.via, IpProtocol::TCP).await {
+            tracing::debug!(%error, "no earlier relayer side-car to close");
+        }
+        // Pre-opening one session makes an exit that refuses the relayer fail the attempt here.
+        let session = self
+            .open_session_at(
+                self.relayer.via,
+                destination,
+                SessionTarget::TcpStream(SealedHost::Plain(host)),
+                Some(1),
+                None,
+                cfg,
+            )
+            .await?;
+        *current += 1;
+        tracing::info!(number = *current, %destination, via = %self.relayer.via, "relayer side-car open");
+        Ok(Some(RelayerSidecarHandle {
+            number: *current,
+            session,
+        }))
+    }
+
+    /// Closes the side-car, unless a newer one has replaced it.
+    pub async fn close_relayer_sidecar(&self, sidecar: &RelayerSidecarHandle) {
+        let current = self.relayer.current.lock().await;
+        if *current != sidecar.number {
+            return;
+        }
+        match self
+            .close_session(sidecar.session.bound_host, sidecar.session.protocol)
+            .await
+        {
+            Ok(()) => tracing::info!(number = sidecar.number, "relayer side-car closed"),
+            Err(error) => tracing::debug!(%error, number = sidecar.number, "relayer side-car was already closed"),
+        }
+    }
+
+    async fn open_session_at(
+        &self,
+        bind_host: SocketAddr,
+        destination: Address,
+        target: SessionTarget,
+        session_pool: Option<usize>,
+        max_client_sessions: Option<usize>,
+        cfg: HoprSessionClientConfig,
+    ) -> Result<SessionClientMetadata, HoprError> {
         tracing::debug!("open hopr session");
-        let bind_host: std::net::SocketAddr = std::net::SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 0).into();
 
         let protocol = match target {
             SessionTarget::TcpStream(_) => IpProtocol::TCP,
@@ -351,7 +478,16 @@ impl Hopr {
             node_xdai: node_balances.node_xdai,
             safe_wxhopr: node_balances.safe_wxhopr,
             channels_out,
+            pix_pool_wxhopr: None,
+            pix_reserved: None,
         })
+    }
+
+    /// wxHOPR on the node wallet, which belongs in the Safe.
+    #[tracing::instrument(skip(self), level = "debug", ret, err)]
+    pub async fn node_wxhopr(&self) -> Result<HoprBalance, HoprError> {
+        let node_balances = self.edgli.balances().await.map_err(HoprError::HoprLib)?;
+        Ok(node_balances.node_wxhopr)
     }
 
     #[tracing::instrument(skip(self), level = "debug")]
@@ -367,6 +503,15 @@ impl Hopr {
         self.edgli
             .watch_exit_nodes(initial)
             .map_err(|e| HoprError::ExitNodeWatch(e.to_string()))
+    }
+
+    /// Live ticket price and winning probability off this node's chain connector.
+    #[tracing::instrument(skip_all, level = "debug", err)]
+    pub async fn watch_ticket_params(&self) -> Result<edgli::TicketParamsWatcher, HoprError> {
+        self.edgli
+            .watch_ticket_params()
+            .await
+            .map_err(HoprError::TicketParamsWatch)
     }
 
     #[tracing::instrument(skip(self), level = "debug")]
@@ -389,12 +534,34 @@ impl Hopr {
         // Drop any pre-existing entry first so a future upstream default can't register it twice.
         cfg.strategies
             .retain(|s| !matches!(s, edgli::strategy::EdgeStrategyKind::Pix(_)));
+        #[cfg(feature = "pix-curvy")]
+        let pix = self.route_relayer_through_sidecar(pix)?;
         // Boxed upstream (edge-client #186): the variant grew with the Curvy pool's config.
         cfg.strategies
             .push(edgli::strategy::EdgeStrategyKind::Pix(Box::new(pix)));
         self.edgli
             .run_reactor_from_cfg(cfg)
             .map_err(|e| HoprError::TelemetryReactorStart(e.to_string()))
+    }
+
+    /// Points the pool's relayer calls at the side-car address and remembers the relayer to open side-cars to.
+    #[cfg(feature = "pix-curvy")]
+    fn route_relayer_through_sidecar(
+        &self,
+        mut pix: edgli::strategy::PixEntryConfig,
+    ) -> Result<edgli::strategy::PixEntryConfig, HoprError> {
+        let edgli::strategy::PixCurvySubmission::Relayer(url) = &pix.pool.submission else {
+            return Ok(pix);
+        };
+        let host = url
+            .host_str()
+            .ok_or_else(|| HoprError::TelemetryReactorStart(format!("relayer URL {url} has no host")))?;
+        let port = url
+            .port_or_known_default()
+            .ok_or_else(|| HoprError::TelemetryReactorStart(format!("relayer URL {url} has no port")))?;
+        let _ = self.relayer.target.set(format!("{host}:{port}"));
+        pix.pool.relayer_via = Some(self.relayer.via);
+        Ok(pix)
     }
 
     #[tracing::instrument(skip(self), level = "debug", ret)]
@@ -422,6 +589,39 @@ impl Hopr {
             "announced peers"
         );
         Ok(peers)
+    }
+
+    /// Sets edgli's probing pace and biases loopbacks towards `exits`; no exits clears the focus.
+    pub fn apply_probing(&self, level: gnosis_vpn_ipc::ProbingLevel, exits: &[Address]) {
+        let dial = match level {
+            gnosis_vpn_ipc::ProbingLevel::Off => None,
+            gnosis_vpn_ipc::ProbingLevel::Low => Some(edgli::Dial::LOW),
+            gnosis_vpn_ipc::ProbingLevel::Medium => Some(edgli::Dial::MEDIUM),
+            gnosis_vpn_ipc::ProbingLevel::High => Some(edgli::Dial::HIGH),
+            gnosis_vpn_ipc::ProbingLevel::Ultra => Some(edgli::Dial::ULTRA),
+        };
+        self.edgli.set_probing_dial(dial);
+        if exits.is_empty() {
+            self.edgli.clear_probing_focus();
+            return;
+        }
+        let chain_api = self.edgli.chain_api();
+        // An unannounced exit has no packet key; the next sync retries it.
+        let keys: Vec<OffchainPublicKey> = exits
+            .iter()
+            .filter_map(|exit| match chain_api.chain_key_to_packet_key(exit) {
+                Ok(Some(key)) => Some(key),
+                Ok(None) => {
+                    tracing::debug!(%exit, "probing focus skips exit without packet key");
+                    None
+                }
+                Err(error) => {
+                    tracing::debug!(%exit, %error, "probing focus cannot resolve exit");
+                    None
+                }
+            })
+            .collect();
+        self.edgli.set_probing_focus(keys);
     }
 
     /// Walks the graph for `dest` with the path planner's own selector; blocks, so run it on a blocking thread.
@@ -494,19 +694,19 @@ impl Hopr {
         let (Some(forward), Some(back)) = (&forward, &back) else {
             return Ok(RouteWalk::NoPath {
                 walked_at: now,
-                forward_count: forward.as_ref().map_or(0, |f| f.count),
-                return_count: back.as_ref().map_or(0, |b| b.count),
+                forward_count: wire_count(forward.as_ref().map_or(0, |f| f.count)),
+                return_count: wire_count(back.as_ref().map_or(0, |b| b.count)),
             });
         };
 
         Ok(RouteWalk::Paths {
             walked_at: now,
-            count: forward.count,
-            distinct_first_relays: forward.distinct_first_relays,
-            best_relays: forward.best_relays.clone(),
+            count: wire_count(forward.count),
+            distinct_first_relays: wire_count(forward.distinct_first_relays),
+            best_relays: forward.best_relays.iter().map(wire::address).collect(),
             best_value: forward.best_value,
-            return_count: back.count,
-            return_best_relays: back.best_relays.clone(),
+            return_count: wire_count(back.count),
+            return_best_relays: back.best_relays.iter().map(wire::address).collect(),
             return_best_value: back.best_value,
         })
     }
@@ -521,21 +721,51 @@ impl Hopr {
             .ideal_balance_recommendation(cfg)
             .await
             .map_err(|e| HoprError::Strategy(e.to_string()))?;
-        Ok(rec.into())
+        let chain = self.edgli.chain_api();
+        let ticket_price = chain
+            .minimum_ticket_price()
+            .await
+            .map_err(|e| HoprError::Strategy(e.to_string()))?;
+        let win_prob = chain
+            .minimum_incoming_ticket_win_prob()
+            .await
+            .map_err(|e| HoprError::Strategy(e.to_string()))?;
+        let funding = edgli::strategy::compute_funding_config(cfg)
+            .map_err(|e| HoprError::Strategy(e.to_string()))?
+            .resolve::<PacketPayload>(ticket_price, win_prob.as_f64());
+        Ok(balance::BalanceRecommendation {
+            channel_max_balance: balance::channel_max_balance(&funding),
+            ..rec.into()
+        })
     }
 
     /// Capacity allocations: open outgoing channels, the unallocated Safe
     /// balance, and wxHOPR sitting on the node EOA (deposited but not yet
     /// swept into the Safe) — edgli's struct mirrored into
-    /// [`balance::CapacityAllocations`] for serialization.
+    /// [`balance::CapacityAllocations`] for serialization — plus the channels
+    /// pending closure, unvalued until [`balance::CapacityReconciler::reconcile`].
     #[tracing::instrument(skip(self), level = "debug", ret, err)]
     pub async fn capacity_allocations(&self) -> Result<balance::CapacityAllocations, HoprError> {
-        let raw = self
+        let mut caps: balance::CapacityAllocations = self
             .edgli
             .describe_current_capacity_allocations()
             .await
-            .map_err(|e| HoprError::Strategy(e.to_string()))?;
-        Ok(raw.into())
+            .map_err(|e| HoprError::Strategy(e.to_string()))?
+            .into();
+        let channels = self.edgli.my_outgoing_channels().await.map_err(HoprError::HoprLib)?;
+        // The later read wins: a channel that started closing since the first one leaves the relay funds.
+        for ch in channels
+            .into_iter()
+            .filter(|ch| matches!(ch.status, ChannelStatus::PendingToClose(_)))
+        {
+            caps.peer_allocations.remove(&ch.destination);
+            let capacity = balance::Capacity {
+                stake: ch.balance,
+                ..balance::Capacity::default()
+            };
+            caps.closing.insert(ch.destination, capacity);
+        }
+        Ok(caps)
     }
 
     #[tracing::instrument(skip(self), level = "debug", ret)]
@@ -545,6 +775,11 @@ impl Hopr {
         for process in self.open_listeners.as_ref().0.iter() {
             tracing::info!("shutting down session listener: {:?}", process.key());
             process.value().abort_handle.abort();
+        }
+
+        // Otherwise the restarted node issues the ticket indices used since the last periodic save again
+        if let Err(error) = self.edgli.save_outgoing_ticket_indices().await {
+            tracing::error!(%error, "failed to save outgoing ticket indices");
         }
     }
 }
@@ -580,10 +815,16 @@ fn summarize_paths(paths: Vec<(Vec<Address>, f64)>) -> Option<PathSummary> {
     })
 }
 
-/// Extract all unique IPv4 addresses from a list of multiaddrs.
+/// Path counts are bounded by the planner's cache size, far below `u32::MAX`.
+fn wire_count(count: usize) -> u32 {
+    u32::try_from(count).unwrap_or(u32::MAX)
+}
+
+/// Extract the peer's IPv4 addresses that may carry a WAN bypass route.
 ///
 /// Walks each multiaddr from right to left (via `pop`), collecting
-/// `Protocol::Ip4` components. The result is deduplicated and sorted
+/// `Protocol::Ip4` components, and keeps only globally routable unicast addresses
+/// (see [`is_bypass_routable`]). The result is deduplicated and sorted
 /// via `BTreeSet`, then returned as a `Vec`.
 fn extract_ipv4_addrs(multiaddrs: &[multiaddr::Multiaddr]) -> Vec<Ipv4Addr> {
     multiaddrs
@@ -598,9 +839,27 @@ fn extract_ipv4_addrs(multiaddrs: &[multiaddr::Multiaddr]) -> Vec<Ipv4Addr> {
             }
             found
         })
+        .filter(|ipv4| is_bypass_routable(*ipv4))
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect()
+}
+
+/// Every kept address becomes a WAN host route, e.g. an announced `127.0.0.1` would break loopback.
+fn is_bypass_routable(ipv4: Ipv4Addr) -> bool {
+    let octets = ipv4.octets();
+    let is_shared = octets[0] == 100 && (64..=127).contains(&octets[1]); // 100.64.0.0/10, CGNAT
+    let is_benchmarking = octets[0] == 198 && (18..=19).contains(&octets[1]); // 198.18.0.0/15
+    let is_reserved = octets[0] >= 240; // 240.0.0.0/4, includes broadcast
+    !(ipv4.is_unspecified()
+        || ipv4.is_loopback()
+        || ipv4.is_private()
+        || ipv4.is_link_local()
+        || ipv4.is_documentation()
+        || ipv4.is_multicast()
+        || is_shared
+        || is_benchmarking
+        || is_reserved)
 }
 
 #[cfg(test)]
@@ -636,5 +895,49 @@ mod tests {
     #[test]
     fn extract_ipv4_empty_input_returns_empty() {
         assert!(extract_ipv4_addrs(&[]).is_empty());
+    }
+
+    #[test]
+    fn extract_ipv4_keeps_only_globally_routable_addresses() {
+        let cases = [
+            ("127.0.0.1", false),
+            ("127.9.9.9", false),
+            ("0.0.0.0", false),
+            ("224.0.0.1", false),
+            ("239.255.255.250", false),
+            ("255.255.255.255", false),
+            ("169.254.10.1", false),
+            ("10.1.2.3", false),
+            ("172.16.5.4", false),
+            ("192.168.88.1", false),
+            ("192.0.2.10", false),
+            ("100.100.100.100", false),
+            ("198.18.0.1", false),
+            ("240.0.0.1", false),
+            ("1.2.3.4", true),
+            ("34.159.222.103", true),
+        ];
+
+        for (ip, kept) in cases {
+            let addrs = vec![multiaddr(&format!("/ip4/{ip}/tcp/9091"))];
+            let expected = kept.then(|| ip.parse::<Ipv4Addr>().unwrap());
+            assert_eq!(
+                extract_ipv4_addrs(&addrs),
+                expected.into_iter().collect::<Vec<_>>(),
+                "{ip}: kept = {kept}"
+            );
+        }
+    }
+
+    #[test]
+    fn extract_ipv4_drops_a_loopback_announcement_from_a_mixed_peer() {
+        let addrs = vec![
+            multiaddr("/ip4/127.0.0.1/tcp/9091"),
+            multiaddr("/ip4/34.159.222.103/tcp/9091"),
+        ];
+        assert_eq!(
+            extract_ipv4_addrs(&addrs),
+            vec!["34.159.222.103".parse::<Ipv4Addr>().unwrap()]
+        );
     }
 }

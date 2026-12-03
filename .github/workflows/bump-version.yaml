@@ -12,7 +12,7 @@ on:
           - minor
           - major
       custom_version:
-        description: Explicit version X.Y.Z (overrides release_type)
+        description: Explicit version X.Y.Z or X.Y.Z-(alpha|beta|rc).N (overrides release_type)
         required: false
         type: string
 concurrency:
@@ -43,7 +43,7 @@ jobs:
       # Fails at token minting if the app installation lacks this permission.
       - name: Generate GitHub App token
         id: bot-token
-        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
         with:
           client-id: ${{ secrets.GH_APP_GNOSISVPN_CLIENT_ID }}
           private-key: ${{ secrets.GH_APP_GNOSISVPN_BOT_PRIVATE_KEY }}
@@ -69,10 +69,13 @@ jobs:
           current_version=$(grep -E '^version[[:space:]]*=' Cargo.toml | head -n1 | awk -F\" '{print $2}')
           if [[ -n "${CUSTOM_VERSION}" ]]; then
             new_version="${CUSTOM_VERSION#v}"
-            if ! [[ "${new_version}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-              echo "Invalid custom_version '${CUSTOM_VERSION}', expected X.Y.Z" >&2
+            if ! [[ "${new_version}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-(alpha|beta|rc)\.(0|[1-9][0-9]*))?$ ]]; then
+              echo "Invalid custom_version '${CUSTOM_VERSION}', expected X.Y.Z or X.Y.Z-(alpha|beta|rc).N" >&2
               exit 1
             fi
+          elif [[ "${current_version}" == *-* ]]; then
+            echo "Current version ${current_version} is a prerelease; pass custom_version (the next prerelease or the final X.Y.Z)" >&2
+            exit 1
           else
             IFS=. read -r major minor patch <<< "${current_version}"
             case "${RELEASE_TYPE}" in

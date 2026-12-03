@@ -1,33 +1,37 @@
 //! One long-lived bridge session per daemon, probed for version, latency and load; connections register over it.
+use backon::{BackoffBuilder, ExponentialBuilder};
 use edgli::FlowControlConfig;
 use edgli::hopr_lib::HoprSessionClientConfig;
+use edgli::hopr_lib::exports::transport::{SessionCapabilities, SessionCapability};
 use rand::prelude::*;
-use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time;
 use tokio_util::sync::CancellationToken;
 
-use std::fmt::{self, Display};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
-use crate::command;
 use crate::connection::destination::{Destination, ExitKey};
 use crate::connection::options::{
     HealthCheckIntervals, Options, SessionPixOptions, SessionSurbOptions, SurbParams, surb_config_for,
 };
+use crate::connection::up::root_cause;
 use crate::core::runner::Results;
 use crate::gvpn_client;
 use crate::hopr::types::SessionClientMetadata;
 use crate::hopr::{Hopr, HoprError};
 
-pub use crate::gvpn_client::{Health, LoadAvg, Slots, Versions};
+pub use gnosis_vpn_ipc::{ApiVersion, ExitVersions, Health, LoadAvg, ProbeState, ProbeView, Slots};
 
 const REOPEN_AFTER_FAILURES: u32 = 3;
-/// Roughly 50 s over the backoff curve below; past that a waiting target is better off in a fresh worker.
-const OPEN_ATTEMPTS: u32 = 5;
-const REOPEN_BACKOFF_STEP: Duration = Duration::from_secs(5);
-const REOPEN_BACKOFF_MAX: Duration = Duration::from_secs(60);
+/// Roughly 40 s over `REOPEN_BACKOFF`; past that a waiting target is better off in a fresh worker.
+const OPEN_RETRIES: usize = 4;
+/// Paces session opens against an exit that never got ready, so a dead exit cannot hot-loop opens.
+const REOPEN_BACKOFF: ExponentialBuilder = ExponentialBuilder::new()
+    .with_min_delay(Duration::from_secs(5))
+    .with_max_delay(Duration::from_secs(60))
+    .with_factor(1.5)
+    .without_max_times();
 /// Gap between retries of an initial check, whose own interval is far too long to wait out.
 const CHECK_RETRY_DELAY: Duration = Duration::from_secs(5);
 
@@ -52,23 +56,23 @@ pub(crate) fn jitter(base: Duration) -> Duration {
 }
 
 /// The single place mapping exit API versions to client modules; only v1 (`gvpn_client`) exists.
-pub(crate) fn select_api_version(server_versions: &[String]) -> Option<&'static str> {
-    const SUPPORTED: &[&str] = &["v1"];
-    SUPPORTED
-        .iter()
-        .copied()
-        .find(|&v| server_versions.iter().any(|sv| sv == v))
+pub(crate) fn select_api_version(offered: &[ApiVersion]) -> Option<ApiVersion> {
+    const SUPPORTED: &[ApiVersion] = &[gvpn_client::API];
+    SUPPORTED.iter().copied().filter(|v| offered.contains(v)).max()
 }
 
-/// hopr-lib fixes SURB balancing and PIX at open, so only an identically opened session can be adopted.
-pub(crate) fn quick_session_matches_bridge(bridge: &SessionSurbOptions, pix: &SessionPixOptions) -> bool {
-    !bridge.enabled && !bridge.always_max_out_surbs && !pix.enabled
+/// For short-lived unbalanced sessions; retransmission is off as an ACK would spend the one SURB the reply needs.
+pub(crate) fn one_shot_capabilities() -> SessionCapabilities {
+    SessionCapability::Segmentation | SessionCapability::NoRateControl
 }
 
-fn reopen_backoff(attempt: u32) -> Duration {
-    REOPEN_BACKOFF_STEP
-        .saturating_mul(attempt.max(1))
-        .min(REOPEN_BACKOFF_MAX)
+/// hopr-lib fixes capabilities, SURB balancing and PIX at open, so only an identically opened session can be adopted.
+pub(crate) fn quick_session_matches_bridge(
+    bridge_caps: SessionCapabilities,
+    bridge: &SessionSurbOptions,
+    pix: &SessionPixOptions,
+) -> bool {
+    bridge_caps == one_shot_capabilities() && !bridge.enabled && !bridge.always_max_out_surbs && !pix.enabled
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -76,20 +80,6 @@ pub enum Check {
     Version,
     Ping,
     Load,
-}
-
-/// Wire type shown by the CLI, so variant names are user-visible.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-#[serde(tag = "state")]
-pub enum ProbeState {
-    /// No session yet, or the last open attempt failed and a retry is pending.
-    Opening,
-    /// Session open, waiting for the first result of every check.
-    Checking,
-    /// Every check has succeeded at least once on this session.
-    Ready,
-    /// Too many consecutive failures; the session was closed and a new one is being opened.
-    Reopening,
 }
 
 #[derive(Debug)]
@@ -111,7 +101,7 @@ pub(crate) enum Event {
     },
     Version {
         checked_at: SystemTime,
-        versions: Versions,
+        versions: ExitVersions,
     },
     Ping {
         checked_at: SystemTime,
@@ -145,7 +135,7 @@ pub(crate) struct Probe {
     state: ProbeState,
     session: Option<SessionClientMetadata>,
     since: Option<SystemTime>,
-    versions: Option<Versions>,
+    versions: Option<ExitVersions>,
     ping_rtt: Option<Duration>,
     load: Option<Health>,
     checked_at: Option<SystemTime>,
@@ -234,6 +224,10 @@ impl Probe {
     }
 
     /// The session once every check has passed on it; what a connection may register over.
+    pub(crate) fn last_error(&self) -> Option<&str> {
+        self.last_error.as_deref()
+    }
+
     pub(crate) fn ready_session(&self) -> Option<&SessionClientMetadata> {
         match self.state {
             ProbeState::Ready => self.session.as_ref(),
@@ -298,17 +292,13 @@ impl Probe {
         }
     }
 
-    pub(crate) fn view(&self) -> command::ProbeView {
-        command::ProbeView {
-            destination_id: self.destination.connect_id.clone(),
+    pub(crate) fn view(&self) -> ProbeView {
+        ProbeView {
+            destination: self.destination.connect_id.as_str().into(),
             state: self.state.clone(),
             session_since: self.since,
             versions: self.versions.clone(),
-            api_version: self
-                .versions
-                .as_ref()
-                .and_then(|v| select_api_version(&v.versions))
-                .map(str::to_owned),
+            api_version: self.versions.as_ref().and_then(|v| select_api_version(&v.api)),
             ping_rtt: self.ping_rtt,
             load: self.load.clone(),
             checked_at: self.checked_at,
@@ -353,6 +343,7 @@ async fn run_probe(
         Some(rx) => rx.await.unwrap_or(None),
         None => None,
     };
+    let mut never_ready = REOPEN_BACKOFF.build();
     loop {
         let session = match adopted.take() {
             Some(session) => {
@@ -377,14 +368,24 @@ async fn run_probe(
             sender: sender.clone(),
             generation,
         };
-        let error = checker.run_until_broken(&options.health_check_intervals).await;
-        tracing::warn!(%destination, %error, "probe session broken - reopening");
-        send(Event::Reopening { error }).await;
+        let broken = checker.run_until_broken(&options.health_check_intervals).await;
+        tracing::warn!(%destination, error = %broken.error, "probe session broken - reopening");
+        send(Event::Reopening { error: broken.error }).await;
         session.close().await;
+
+        // A session that was ready broke on a transient fault: reopen at once.
+        if broken.was_ready {
+            never_ready = REOPEN_BACKOFF.build();
+            continue;
+        }
+        if let Some(delay) = never_ready.next() {
+            tracing::warn!(%destination, ?delay, "probe session never became ready - backing off");
+            time::sleep(delay).await;
+        }
     }
 }
 
-/// Opens a bridge session with growing backoff; `None` once `OPEN_ATTEMPTS` failed, reported as `OpenGaveUp`.
+/// Opens a bridge session with growing backoff; `None` once `OPEN_RETRIES` ran out, reported as `OpenGaveUp`.
 async fn open_session<F, Fut>(
     hopr: Arc<Hopr>,
     destination: &Destination,
@@ -396,12 +397,13 @@ where
     F: Fn(Event) -> Fut,
     Fut: Future<Output = ()>,
 {
-    let mut open_attempt = 0;
+    let mut delays = REOPEN_BACKOFF.with_max_times(OPEN_RETRIES).build();
     loop {
         let err = match ProbeSession::open(
             hopr.clone(),
             destination,
             options,
+            options.sessions.bridge.capabilities,
             surb.clone(),
             options.pix.bridge.enabled,
         )
@@ -410,13 +412,11 @@ where
             Ok(session) => return Some(session),
             Err(err) => err.to_string(),
         };
-        open_attempt += 1;
-        if open_attempt >= OPEN_ATTEMPTS {
-            tracing::error!(%destination, %err, attempts = OPEN_ATTEMPTS, "opening probe session kept failing - giving up");
+        let Some(delay) = delays.next() else {
+            tracing::error!(%destination, %err, retries = OPEN_RETRIES, "opening probe session kept failing - giving up");
             send(Event::OpenGaveUp { error: err }).await;
             return None;
-        }
-        let delay = reopen_backoff(open_attempt);
+        };
         tracing::warn!(%destination, %err, ?delay, "opening probe session failed - retrying");
         send(Event::OpenFailed { error: err }).await;
         time::sleep(delay).await;
@@ -426,8 +426,8 @@ where
 /// What one quick probe found; `api_version` is None when the exit speaks nothing we support.
 #[derive(Debug, Clone)]
 pub(crate) struct QuickProbeOutcome {
-    pub(crate) versions: Versions,
-    pub(crate) api_version: Option<String>,
+    pub(crate) versions: ExitVersions,
+    pub(crate) api_version: Option<ApiVersion>,
     pub(crate) health: Health,
     /// Round-trip of the status request, so it carries the exit's status-generation time too.
     pub(crate) status_rtt: Duration,
@@ -460,12 +460,16 @@ async fn run_quick_probe(
         max_surbs_per_data_packet: 1,
     };
     tracing::debug!(%destination, "opening quick probe session");
-    let session = match ProbeSession::open(hopr, destination, options, surb, false).await {
+    let session = match ProbeSession::open(hopr, destination, options, one_shot_capabilities(), surb, false).await {
         Ok(session) => session,
         Err(err) => return (Err(format!("opening session failed: {err}")), None),
     };
     let outcome = quick_checks(session.meta.bound_host).await;
-    let adoptable = quick_session_matches_bridge(&options.surb_balancing.bridge, &options.pix.bridge);
+    let adoptable = quick_session_matches_bridge(
+        options.sessions.bridge.capabilities,
+        &options.surb_balancing.bridge,
+        &options.pix.bridge,
+    );
     if outcome.is_ok() && adoptable {
         return (outcome, Some(session));
     }
@@ -477,15 +481,15 @@ async fn quick_checks(bound_host: std::net::SocketAddr) -> Result<QuickProbeOutc
     let client = reqwest::Client::new();
     let versions = gvpn_client::versions(&client, bound_host, QUICKPROBE_HTTP_TIMEOUT)
         .await
-        .map_err(|err| format!("versions check failed: {err}"))?;
+        .map_err(|err| format!("versions check failed: {}", root_cause(&err)))?;
     // The second request, because the first one still carries the session's warm-up cost.
     let started = Instant::now();
     let health = gvpn_client::health(&client, bound_host, QUICKPROBE_HTTP_TIMEOUT)
         .await
-        .map_err(|err| format!("health check failed: {err}"))?;
+        .map_err(|err| format!("health check failed: {}", root_cause(&err)))?;
     let status_rtt = started.elapsed();
     Ok(QuickProbeOutcome {
-        api_version: select_api_version(&versions.versions).map(str::to_owned),
+        api_version: select_api_version(&versions.api),
         versions,
         health,
         status_rtt,
@@ -501,9 +505,15 @@ struct Checker {
     generation: u64,
 }
 
+struct Broken {
+    error: String,
+    /// All three initial checks passed, so the break is transient rather than a dead exit.
+    was_ready: bool,
+}
+
 impl Checker {
-    /// Initial version → ping → load, then jittered timers; returns the error that broke the session.
-    async fn run_until_broken(&self, intervals: &HealthCheckIntervals) -> String {
+    /// Initial version → ping → load, then jittered timers; returns why the session broke.
+    async fn run_until_broken(&self, intervals: &HealthCheckIntervals) -> Broken {
         let mut failures = 0;
         // Ready needs all three, and a check that fails here has no timer yet - retry it rather than wait one out.
         let mut pending = vec![Check::Version, Check::Ping, Check::Load];
@@ -513,7 +523,10 @@ impl Checker {
                 if let Err(error) = self.run(check).await {
                     failures += 1;
                     if failures >= REOPEN_AFTER_FAILURES {
-                        return error;
+                        return Broken {
+                            error,
+                            was_ready: false,
+                        };
                     }
                     failed.push(check);
                 }
@@ -547,7 +560,7 @@ impl Checker {
                 Err(error) => {
                     failures += 1;
                     if failures >= REOPEN_AFTER_FAILURES {
-                        return error;
+                        return Broken { error, was_ready: true };
                     }
                 }
             }
@@ -580,7 +593,7 @@ impl Checker {
             }
             Err(err) => {
                 tracing::warn!(?check, ?err, "probe check failed");
-                let error = err.to_string();
+                let error = root_cause(&err);
                 (
                     Event::Failed {
                         check,
@@ -612,16 +625,18 @@ impl ProbeSession {
     async fn open(
         hopr: Arc<Hopr>,
         destination: &Destination,
-        options: &Options,
+        _options: &Options,
+        capabilities: SessionCapabilities,
         surb: SurbParams,
         pix_enabled: bool,
     ) -> Result<Self, HoprError> {
         let cfg = HoprSessionClientConfig {
-            capabilities: options.sessions.bridge.capabilities,
+            capabilities,
             forward_path: destination.routing,
             return_path: destination.routing,
             max_surbs_per_data_packet: surb.max_surbs_per_data_packet,
             surb_management: surb.management,
+            // A no-op unless the capabilities include retransmission.
             flow_control: Some(FlowControlConfig::robust()),
             ..Default::default()
         };
@@ -668,17 +683,6 @@ async fn close_probe_session(hopr: &Hopr, session: &SessionClientMetadata) {
     }
 }
 
-impl Display for ProbeState {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        match self {
-            ProbeState::Opening => write!(f, "opening session"),
-            ProbeState::Checking => write!(f, "running initial checks"),
-            ProbeState::Ready => write!(f, "ready"),
-            ProbeState::Reopening => write!(f, "reopening session"),
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -714,10 +718,10 @@ mod tests {
         }
     }
 
-    fn versions() -> Versions {
-        Versions {
-            versions: vec!["v1".to_string()],
-            latest: "v1".to_string(),
+    fn versions() -> ExitVersions {
+        ExitVersions {
+            api: vec![ApiVersion::new(1)],
+            server: None,
         }
     }
 
@@ -874,9 +878,9 @@ mod tests {
         let mut p = opened();
         p.apply(Event::Version {
             checked_at: now(),
-            versions: Versions {
-                versions: vec!["v99".to_string()],
-                latest: "v99".to_string(),
+            versions: ExitVersions {
+                api: vec![ApiVersion::new(99)],
+                server: None,
             },
         });
         assert_eq!(p.consecutive_failures, 0);
@@ -893,42 +897,47 @@ mod tests {
     }
 
     #[test]
-    fn reopen_backoff_grows_and_clamps() {
-        assert_eq!(reopen_backoff(0), REOPEN_BACKOFF_STEP);
-        assert_eq!(reopen_backoff(1), REOPEN_BACKOFF_STEP);
-        assert_eq!(reopen_backoff(2), REOPEN_BACKOFF_STEP * 2);
-        assert_eq!(reopen_backoff(u32::MAX), REOPEN_BACKOFF_MAX);
+    fn reopen_backoff_never_runs_out_and_caps_at_a_minute() {
+        let delays: Vec<Duration> = REOPEN_BACKOFF.build().take(20).collect();
+        assert_eq!(delays.len(), 20);
+        assert_eq!(delays[0], Duration::from_secs(5));
+        assert_eq!(delays[19], Duration::from_secs(60));
     }
 
     #[test]
     fn select_api_version_finds_v1() {
-        assert_eq!(select_api_version(&["v1".to_string()]), Some("v1"));
+        assert_eq!(select_api_version(&[ApiVersion::new(1)]), Some(ApiVersion::new(1)));
     }
 
     #[test]
     fn select_api_version_returns_none_when_no_match() {
         assert_eq!(select_api_version(&[]), None);
-        assert_eq!(select_api_version(&["v2".to_string(), "v99".to_string()]), None);
+        assert_eq!(select_api_version(&[ApiVersion::new(2), ApiVersion::new(99)]), None);
     }
 
     #[test]
-    fn quick_session_matches_the_default_bridge_only() {
+    fn quick_session_matches_only_an_unbalanced_bridge_without_retransmission() {
         use crate::connection::options::{PixOptions, SurbBalancing};
 
-        let bridge = SurbBalancing::default().bridge;
+        let caps = one_shot_capabilities();
         let pix = PixOptions::default().bridge;
-        assert!(quick_session_matches_bridge(&bridge, &pix));
+        let mut unbalanced = SurbBalancing::default().bridge;
+        unbalanced.enabled = false;
+        unbalanced.always_max_out_surbs = false;
+        assert!(quick_session_matches_bridge(caps, &unbalanced, &pix));
 
-        let mut balanced = bridge.clone();
-        balanced.enabled = true;
-        assert!(!quick_session_matches_bridge(&balanced, &pix));
+        let default_bridge = SurbBalancing::default().bridge;
+        assert!(!quick_session_matches_bridge(caps, &default_bridge, &pix));
 
-        let mut maxed_out = bridge.clone();
+        let reliable = caps | SessionCapability::RetransmissionAck;
+        assert!(!quick_session_matches_bridge(reliable, &unbalanced, &pix));
+
+        let mut maxed_out = unbalanced.clone();
         maxed_out.always_max_out_surbs = true;
-        assert!(!quick_session_matches_bridge(&maxed_out, &pix));
+        assert!(!quick_session_matches_bridge(caps, &maxed_out, &pix));
 
         let pix_on = SessionPixOptions { enabled: true };
-        assert!(!quick_session_matches_bridge(&bridge, &pix_on));
+        assert!(!quick_session_matches_bridge(caps, &unbalanced, &pix_on));
     }
 
     #[test]
@@ -936,7 +945,7 @@ mod tests {
         assert_eq!(jitter(Duration::ZERO), Duration::ZERO);
     }
 
-    const VERSIONS_BODY: &str = r#"{"versions":["v1"],"latest":"v1"}"#;
+    const VERSIONS_BODY: &str = r#"{"versions":["v1"],"latest":"v1","server":"0.7.1"}"#;
     const HEALTH_BODY: &str = r#"{"slots":{"total":10,"available":7,"connected":3},"load_avg":{"one":0.5,"five":0.4,"fifteen":0.3,"nproc":4}}"#;
 
     /// One canned answer per connection, so `quick_checks` runs against the real HTTP client.
@@ -979,8 +988,8 @@ mod tests {
 
         let outcome = quick_checks(addr).await.expect("checks succeed");
 
-        assert_eq!(outcome.api_version.as_deref(), Some("v1"));
-        assert_eq!(outcome.versions.latest, "v1");
+        assert_eq!(outcome.api_version, Some(ApiVersion::new(1)));
+        assert_eq!(outcome.versions.server, Some(semver::Version::new(0, 7, 1)));
         assert_eq!(outcome.health.slots.available, 7);
         assert!(outcome.status_rtt > Duration::ZERO);
     }
@@ -992,7 +1001,18 @@ mod tests {
         let outcome = quick_checks(addr).await.expect("checks succeed");
 
         assert_eq!(outcome.api_version, None);
-        assert_eq!(outcome.versions.versions, vec!["v2".to_string()]);
+        assert_eq!(outcome.versions.api, vec![ApiVersion::new(2)]);
+        assert_eq!(outcome.versions.server, None);
+    }
+
+    #[tokio::test]
+    async fn quick_checks_skip_unparseable_api_labels() {
+        let addr = canned_exit(r#"{"versions":["v1","v2-beta"],"latest":"v2-beta"}"#, "200 OK").await;
+
+        let outcome = quick_checks(addr).await.expect("checks succeed");
+
+        assert_eq!(outcome.api_version, Some(ApiVersion::new(1)));
+        assert_eq!(outcome.versions.api, vec![ApiVersion::new(1)]);
     }
 
     #[tokio::test]
@@ -1002,5 +1022,6 @@ mod tests {
         let error = quick_checks(addr).await.expect_err("a failing exit fails the check");
 
         assert!(error.starts_with("versions check failed"), "unexpected error: {error}");
+        assert!(error.contains("500"), "cause missing: {error}");
     }
 }

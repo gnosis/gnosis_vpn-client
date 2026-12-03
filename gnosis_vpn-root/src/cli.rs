@@ -3,10 +3,10 @@ use url::Url;
 
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
-use std::time::Duration;
 
-use gnosis_vpn_lib::worker_params::{self, WorkerParams};
-use gnosis_vpn_lib::{config, cowswap, dirs, hopr, logging, socket};
+use gnosis_vpn_lib::dirs::UserDirs;
+use gnosis_vpn_lib::worker_params::{self, SpawnParams};
+use gnosis_vpn_lib::{config, cowswap, hopr, logging};
 
 use crate::{ENV_VAR_PID_FILE, worker};
 
@@ -18,8 +18,8 @@ pub struct Cli {
     #[arg(
         short,
         long,
-        env = socket::root::ENV_VAR,
-        default_value = socket::root::DEFAULT_PATH
+        env = gnosis_vpn_ipc::ENV_VAR,
+        default_value = gnosis_vpn_ipc::DEFAULT_PATH
     )]
     pub socket_path: PathBuf,
 
@@ -31,14 +31,6 @@ pub struct Cli {
         default_value = config::DEFAULT_PATH,
         )]
     pub config_path: PathBuf,
-
-    /// Service state directory - practically identical with home directory of the worker user
-    #[arg(
-        long,
-        env = dirs::ENV_VAR_STATE_HOME,
-        default_value = dirs::DEFAULT_STATE_HOME,
-    )]
-    pub state_home: PathBuf,
 
     /// Log file path - provide if you want the service to manage the log file
     #[arg(
@@ -54,25 +46,9 @@ pub struct Cli {
     )]
     pub pid_file: Option<PathBuf>,
 
-    /// Username of the worker user (needs a home folder for caching and configurations)
-    #[arg(long, env = worker::ENV_VAR_WORKER_USER, default_value = worker::DEFAULT_WORKER_USER)]
-    pub worker_user: String,
-
-    /// Path to the worker binary - relative to the users home folder
+    /// Path to the worker binary
     #[arg(long, env = worker::ENV_VAR_WORKER_BINARY, default_value = worker::DEFAULT_WORKER_BINARY)]
     pub worker_binary: PathBuf,
-
-    /// Hopr edge client configuration path
-    #[arg(long, env = hopr::ENV_VAR_CONFIG, default_value = None) ]
-    pub hopr_config_path: Option<PathBuf>,
-
-    /// Hopr edge client identity path
-    #[arg(long, env = hopr::ENV_VAR_ID_FILE, default_value = None)]
-    pub hopr_identity_file: Option<PathBuf>,
-
-    /// Hopr edge client identity pass
-    #[arg(long, env = hopr::ENV_VAR_ID_PASS, default_value = None)]
-    pub hopr_identity_pass: Option<String>,
 
     /// Hopr Blokli URL used for on chain queries
     #[arg(long, env = hopr::ENV_VAR_BLOKLI_URL)]
@@ -89,19 +65,6 @@ pub struct Cli {
     /// Allow experimental multi-hop connections with 2+ hops (only for testing purposes)
     #[arg(long)]
     pub allow_experimental: bool,
-
-    /// Allow re-running the funding tool even after a Safe has been deployed and the node is
-    /// running, subject to a cooldown after each successful run (only for support/testing
-    /// purposes)
-    #[arg(long)]
-    pub allow_funding_tool_rerun: bool,
-
-    /// Autostart client after service startup and shut it down after being idle for this duration.
-    /// The idle countdown is suspended while a VPN connection is active and resumes on disconnect.
-    #[arg(long, env = worker::ENV_VAR_CLIENT_AUTOSTART, default_value = None,
-                value_parser = humantime::parse_duration
-        )]
-    pub client_autostart: Option<Duration>,
 }
 
 pub fn parse() -> Cli {
@@ -109,27 +72,19 @@ pub fn parse() -> Cli {
 }
 
 impl Cli {
-    /// The worker's view of these arguments plus the blokli address root resolved at startup.
-    pub fn worker_params(&self, blokli_ip: Ipv4Addr) -> WorkerParams {
-        let config_mode = match self.hopr_config_path.clone() {
-            Some(path) => worker_params::ConfigFileMode::Manual(path),
-            None => worker_params::ConfigFileMode::Generated,
-        };
+    /// The worker's view of these arguments, its owner's dirs and the Blokli pin while the killswitch blocks DNS.
+    pub fn spawn_params(&self, pinned_blokli_ip: Option<Ipv4Addr>, user_dirs: UserDirs) -> SpawnParams {
         let allow = worker_params::AllowFlags {
             insecure: self.allow_insecure,
             experimental: self.allow_experimental,
-            funding_tool_rerun: self.allow_funding_tool_rerun,
         };
 
-        WorkerParams::new(
-            self.hopr_identity_file.clone(),
-            self.hopr_identity_pass.clone(),
-            config_mode,
+        SpawnParams::new(
             allow,
             self.hopr_blokli_url.clone(),
-            blokli_ip,
+            pinned_blokli_ip,
             self.cow_api_url.clone(),
-            self.state_home.clone(),
+            user_dirs,
         )
     }
 }
@@ -154,7 +109,7 @@ mod tests {
     #[test]
     fn parses_cli_with_minimum_arguments() -> anyhow::Result<()> {
         let args = Cli::try_parse_from(base_args())?;
-        assert!(args.hopr_config_path.is_none());
+        assert_eq!(args.hopr_blokli_url.as_str(), "https://blokli.example.com/");
         assert_eq!(args.cow_api_url.as_str(), cowswap::DEFAULT_API_URL);
 
         Ok(())
