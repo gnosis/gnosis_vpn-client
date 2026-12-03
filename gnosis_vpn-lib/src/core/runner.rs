@@ -91,6 +91,8 @@ pub(crate) enum Results {
         res: Result<(), Error>,
     },
     Refuel {
+        /// The Safe the attempt sold from, so a result outliving it is told apart.
+        safe: Address,
         res: Result<cowswap::Outcome, cowswap::Error>,
     },
     AnnouncedPeers {
@@ -341,7 +343,12 @@ pub(crate) async fn refuel(
     results_sender: mpsc::Sender<Results>,
 ) {
     let res = cowswap::refuel(&worker_params, blokli_timeout, &cfg, safe_address, node_address).await;
-    let _ = results_sender.send(Results::Refuel { res }).await;
+    let _ = results_sender
+        .send(Results::Refuel {
+            safe: safe_address,
+            res,
+        })
+        .await;
 }
 
 /// The watcher seeds itself with a chain read, so it is built off the core loop.
@@ -752,7 +759,7 @@ impl Display for Results {
                 Ok(()) => write!(f, "NodeWxhoprWithdraw: Success"),
                 Err(err) => write!(f, "NodeWxhoprWithdraw: Error({})", err),
             },
-            Results::Refuel { res } => match res {
+            Results::Refuel { res, .. } => match res {
                 Ok(outcome) => write!(f, "Refuel: {}", outcome),
                 Err(err) => write!(f, "Refuel: Error({})", err),
             },
