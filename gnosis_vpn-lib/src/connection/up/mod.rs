@@ -612,6 +612,11 @@ impl Up {
         self.payment_hold_since.is_some()
     }
 
+    /// A stall during a payment hold is the exit's PIX gate, not the path.
+    pub fn is_degraded(&self) -> bool {
+        self.stall_since().is_some() && !self.payment_held()
+    }
+
     fn note_exit_replies(&mut self, surbs_consumed: Option<u64>, now: SystemTime) {
         let Some(surbs_consumed) = surbs_consumed else {
             return;
@@ -1499,6 +1504,16 @@ mod tunnel_ping_tests {
         record_samples(&mut up, 1, true);
         record_samples(&mut up, 1, false);
         assert!(up.stall_since().is_none());
+    }
+
+    #[test]
+    fn a_stall_degrades_the_connection_unless_payment_holds_it() {
+        let mut up = up();
+        assert!(!up.is_degraded());
+        up.tunnel_ping_result(TIMEOUT, MAX_RTT);
+        assert!(up.is_degraded());
+        up.payment_hold_since = Some(SystemTime::now());
+        assert!(!up.is_degraded());
     }
 
     #[test]

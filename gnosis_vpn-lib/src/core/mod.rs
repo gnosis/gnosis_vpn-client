@@ -2653,7 +2653,8 @@ impl Core {
         let focus: Vec<String> = plan.focus.iter().map(ToString::to_string).collect();
         // The focus rotates every 5 min; only a level change is worth an info line.
         if level_changed {
-            tracing::info!(level = %plan.level, reason = %plan.reason, ?focus, "network probing applied");
+            let degraded = matches!(&self.phase, Phase::Connected(conn) if conn.is_degraded());
+            tracing::info!(level = %plan.level, reason = %plan.reason, degraded, ?focus, "network probing applied");
         } else if focus_changed {
             tracing::debug!(level = %plan.level, reason = %plan.reason, ?focus, "network probing focus moved");
         }
@@ -2662,6 +2663,7 @@ impl Core {
     fn probing_inputs(&self) -> network_probing::Inputs {
         let activity = match &self.phase {
             Phase::Connecting(conn) => Activity::Connecting(conn.destination.key()),
+            Phase::Connected(conn) if conn.is_degraded() => Activity::Degraded(conn.destination.key()),
             Phase::Connected(conn) => Activity::Connected(conn.destination.key()),
             _ => Activity::Idle,
         };
