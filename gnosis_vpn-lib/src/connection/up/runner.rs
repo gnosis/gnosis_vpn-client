@@ -22,6 +22,7 @@ use crate::connection::options::{Options, SurbParams, surb_config_for};
 use crate::core::runner::Results;
 use crate::event::RunnerToRoot;
 use crate::gvpn_client::{self, Registration};
+use crate::hopr::pix_chunks::PixChunks;
 use crate::hopr::types::{SessionClientMetadata, SplicedWgSession};
 use crate::hopr::{Hopr, HoprError};
 use crate::killswitch::TunnelAccess;
@@ -214,7 +215,7 @@ impl Runner {
             .ok_or_else(|| Error::Runtime("spliced wg session has no id".to_string()))?;
         let round_trip_time = pump_exited
             .run_until_cancelled(await_exit_serving(
-                &self.hopr,
+                self.hopr.pix_chunks(),
                 &main_session_id,
                 &self.options.ping_options,
                 &handshake_done,
@@ -680,13 +681,12 @@ const PAYMENT_WAIT_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Waits for the first WireGuard handshake, then pings until the exit serves the session; failures only count while the exit is not just awaiting its deposit.
 async fn await_exit_serving(
-    hopr: &Hopr,
+    chunks: &PixChunks,
     session_id: &str,
     options: &ping::Options,
     handshake_done: &CancellationToken,
     results_sender: &mpsc::Sender<Results>,
 ) -> Result<Duration, Error> {
-    let chunks = hopr.pix_chunks();
     let mut keep_alives = ExitKeepAlives::default();
     let mut failures = 0;
     let mut reported_wait = false;
@@ -789,6 +789,32 @@ fn progress(progress: Progress) -> Results {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn pings_start_only_after_the_handshake() -> anyhow::Result<()> {
+        let (results_sender, mut results) = mpsc::channel(16);
+        let handshake_done = CancellationToken::new();
+        let serving = tokio::spawn({
+            let handshake_done = handshake_done.clone();
+            async move {
+                let options = ping::Options::default();
+                await_exit_serving(&PixChunks::default(), "s1", &options, &handshake_done, &results_sender).await
+            }
+        });
+
+        time::sleep(PAYMENT_WAIT_INTERVAL * 5).await;
+        assert!(results.try_recv().is_err(), "no ping before the handshake");
+        assert!(!serving.is_finished());
+
+        handshake_done.cancel();
+        let Some(Results::ConnectionRequestToRoot(RunnerToRoot::Ping { resp, .. })) = results.recv().await else {
+            anyhow::bail!("expected a ping request after the handshake");
+        };
+        let rtt = Duration::from_millis(42);
+        let _ = resp.send(Ok(rtt));
+        assert_eq!(serving.await??, rtt);
+        Ok(())
+    }
 
     #[test]
     fn exit_keep_alives_count_as_talking_until_they_stop_for_the_stall_threshold() {
