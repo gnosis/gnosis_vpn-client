@@ -10,7 +10,7 @@ use alloy::signers::local::PrivateKeySigner;
 use alloy::sol;
 use alloy::sol_types::{Eip712Domain, SolStruct, eip712_domain};
 
-use super::hooks::Hook;
+use super::hooks::{self, Hook};
 use super::{APP_CODE, BUY_NATIVE, CHAIN_ID, Error, SETTLEMENT, XHOPR_TOKEN};
 
 const APP_DATA_VERSION: &str = "1.6.0";
@@ -105,9 +105,10 @@ pub(crate) fn order_uid(order: &Order, owner: Address) -> String {
     hex::encode_prefixed(uid)
 }
 
-pub(crate) fn sign_order(order: &Order, signer: &PrivateKeySigner) -> Result<[u8; 65], Error> {
+/// The ERC-1271 signature of the Safe as order owner: its single owner signs the order digest as a Safe message.
+pub(crate) fn sign_order(order: &Order, safe: Address, signer: &PrivateKeySigner) -> Result<[u8; 65], Error> {
     let signature = signer
-        .sign_hash_sync(&order.eip712_signing_hash(&domain()))
+        .sign_hash_sync(&hooks::safe_message_hash(safe, order.eip712_signing_hash(&domain())))
         .map_err(|e| Error::Signing(e.to_string()))?;
     Ok(signature.as_bytes())
 }
@@ -126,31 +127,13 @@ pub(crate) fn wei<C: Currency>(balance: Balance<C>) -> U256 {
     U256::from_str_radix(&balance.amount().to_string(), 10).expect("balance amount is a decimal integer")
 }
 
-/// How much xHOPR the Safe must send and how much wxHOPR it must unwrap for that.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) struct Sizing {
-    pub need: U256,
-    pub unwrap: U256,
-}
-
-impl Sizing {
-    /// xHOPR already on the EOA (a hook someone executed early) is sold first, then Safe xHOPR left by an expired order.
-    pub(crate) fn new(sell: U256, eoa_xhopr: U256, safe_xhopr: U256) -> Self {
-        let need = sell.saturating_sub(eoa_xhopr);
-        Self {
-            need,
-            unwrap: need.saturating_sub(safe_xhopr),
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use alloy::primitives::{Signature, b256, keccak256};
     use edgli::hopr_lib::api::types::primitive::prelude::XDaiBalance;
 
     use super::*;
-    use crate::cowswap::hooks::tests::{OWNER, test_signer};
+    use crate::cowswap::hooks::tests::{OWNER, SAFE, test_signer};
 
     #[test]
     fn domain_separator_matches_the_settlement_contract() {
@@ -169,22 +152,22 @@ mod tests {
     }
 
     #[test]
-    fn order_uid_ends_with_owner_and_valid_to() {
+    fn order_uid_ends_with_the_safe_and_valid_to() {
         let order = sell_order(OWNER, U256::from(1u64), U256::from(2u64), 1_790_864_944, B256::ZERO);
-        let uid = order_uid(&order, OWNER);
+        let uid = order_uid(&order, SAFE);
         assert_eq!(uid.len(), 2 + 112);
-        assert!(uid.ends_with(&format!("{OWNER:x}{:08x}", 1_790_864_944u32)));
+        assert!(uid.ends_with(&format!("{SAFE:x}{:08x}", 1_790_864_944u32)));
     }
 
     #[test]
-    fn order_signature_recovers_the_owner() {
+    fn order_signature_recovers_the_safe_owner_from_the_safe_message() {
         let signer = test_signer();
-        let order = sell_order(signer.address(), U256::from(1u64), U256::from(2u64), 1, B256::ZERO);
-        let bytes = sign_order(&order, &signer).unwrap();
+        let order = sell_order(OWNER, U256::from(1u64), U256::from(2u64), 1, B256::ZERO);
+        let bytes = sign_order(&order, SAFE, &signer).unwrap();
         assert!(bytes[64] == 27 || bytes[64] == 28);
         let recovered = Signature::from_raw(&bytes)
             .unwrap()
-            .recover_address_from_prehash(&order.eip712_signing_hash(&domain()))
+            .recover_address_from_prehash(&hooks::safe_message_hash(SAFE, order.eip712_signing_hash(&domain())))
             .unwrap();
         assert_eq!(recovered, signer.address());
     }
@@ -221,39 +204,6 @@ mod tests {
         assert_eq!(slippage_bps(0.02), 200);
         assert_eq!(slippage_bps(0.005), 50);
         assert_eq!(slippage_bps(0.0), 0);
-    }
-
-    #[test]
-    fn sizing_sells_eoa_xhopr_first_then_safe_xhopr_then_unwraps() {
-        let sell = U256::from(100u64);
-        assert_eq!(
-            Sizing::new(sell, U256::ZERO, U256::ZERO),
-            Sizing {
-                need: sell,
-                unwrap: sell
-            }
-        );
-        assert_eq!(
-            Sizing::new(sell, U256::ZERO, U256::from(30u64)),
-            Sizing {
-                need: sell,
-                unwrap: U256::from(70u64)
-            }
-        );
-        assert_eq!(
-            Sizing::new(sell, U256::from(40u64), U256::from(30u64)),
-            Sizing {
-                need: U256::from(60u64),
-                unwrap: U256::from(30u64)
-            }
-        );
-        assert_eq!(
-            Sizing::new(sell, U256::from(150u64), U256::ZERO),
-            Sizing {
-                need: U256::ZERO,
-                unwrap: U256::ZERO
-            }
-        );
     }
 
     #[test]

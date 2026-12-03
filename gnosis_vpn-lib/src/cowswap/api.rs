@@ -85,11 +85,6 @@ pub(crate) fn live_order(orders: &[OrderRecord], min_valid_to: u64) -> Option<&O
         .find(|o| is_ours(o) && o.status == OrderStatus::Open && u64::from(o.valid_to) > min_valid_to)
 }
 
-/// A filled order of ours ran its permit hook, so the vault relayer allowance is unlimited already.
-pub(crate) fn has_filled_order(orders: &[OrderRecord]) -> bool {
-    orders.iter().any(|o| is_ours(o) && o.status == OrderStatus::Fulfilled)
-}
-
 impl Client {
     pub(crate) fn new(base: Url, timeout: Duration) -> Result<Self, Error> {
         // A LAN or env proxy would sit outside the tunnel; connects must fail fast under the killswitch.
@@ -114,10 +109,11 @@ impl Client {
         self.send("account orders", || self.http.get(&url)).await
     }
 
-    /// A buy-side quote for the target: the fee it returns already prices the hooks' gas.
+    /// A buy-side quote for the target: the fee it returns already prices the hook's gas.
     pub(crate) async fn quote(
         &self,
-        eoa: Address,
+        safe: Address,
+        receiver: Address,
         buy_amount: U256,
         validity: Duration,
         app_data: &str,
@@ -125,13 +121,13 @@ impl Client {
         let body = json!({
             "sellToken": hex::encode_prefixed(XHOPR_TOKEN),
             "buyToken": hex::encode_prefixed(BUY_NATIVE),
-            "from": hex::encode_prefixed(eoa),
-            "receiver": hex::encode_prefixed(eoa),
+            "from": hex::encode_prefixed(safe),
+            "receiver": hex::encode_prefixed(receiver),
             "kind": "buy",
             "buyAmountAfterFee": buy_amount.to_string(),
             "validFor": validity.as_secs(),
             "appData": app_data,
-            "signingScheme": "eip712",
+            "signingScheme": "eip1271",
             "onchainOrder": false,
             "priceQuality": "optimal",
         });
@@ -161,10 +157,10 @@ impl Client {
             "partiallyFillable": order.partiallyFillable,
             "sellTokenBalance": order.sellTokenBalance,
             "buyTokenBalance": order.buyTokenBalance,
-            "signingScheme": "eip712",
+            "signingScheme": "eip1271",
             "signature": hex::encode_prefixed(signature),
             "from": hex::encode_prefixed(from),
-            // Prove the hooks deliver the whole sell amount, not the default 1-100 atoms.
+            // Prove the hook makes the whole sell amount available, not the default 1-100 atoms.
             "fullBalanceCheck": true,
         });
         let url = format!("{}/orders", self.base);
@@ -251,17 +247,6 @@ mod tests {
     }
 
     #[test]
-    fn has_filled_order_detects_a_permit_that_ran() {
-        assert!(!has_filled_order(&[record(
-            OrderStatus::Fulfilled,
-            1,
-            Some("other-app")
-        )]));
-        assert!(!has_filled_order(&[record(OrderStatus::Expired, 1, Some(APP_CODE))]));
-        assert!(has_filled_order(&[record(OrderStatus::Fulfilled, 1, Some(APP_CODE))]));
-    }
-
-    #[test]
     fn order_record_deserialises_the_orderbook_shape() {
         let json = r#"{"uid":"0xab","status":"open","validTo":1790864944,
             "fullAppData":"{\"appCode\":\"gnosis_vpn\"}",
@@ -287,27 +272,28 @@ mod tests {
         assert_eq!(quote.valid_to, 1_790_931_183);
     }
 
-    /// Read-only against `GNOSISVPN_COW_API_URL` (default production): hooks in the appData must raise the quoted fee.
+    /// Read-only against `GNOSISVPN_COW_API_URL` (default production): the hook in the appData must raise the quoted fee.
     #[tokio::test]
     #[ignore = "talks to api.cow.fi"]
-    async fn a_quote_with_hooks_includes_their_gas_in_the_fee() {
+    async fn a_quote_with_the_hook_includes_its_gas_in_the_fee() {
         use crate::cowswap::{DEFAULT_API_URL, ENV_VAR_API_URL, hooks, order};
 
         let base = std::env::var(ENV_VAR_API_URL).unwrap_or_else(|_| DEFAULT_API_URL.to_string());
         let client = Client::new(base.parse().unwrap(), Duration::from_secs(20)).unwrap();
-        let eoa = address!("0000000000000000000000000000000000000001");
+        let safe = address!("0000000000000000000000000000000000000001");
         let target = U256::from(10_000_000_000_000_000u64);
         let validity = Duration::from_secs(1800);
         let plain = client
-            .quote(eoa, target, validity, &order::app_data_json(&[]))
+            .quote(safe, safe, target, validity, &order::app_data_json(&[]))
             .await
             .unwrap();
         let hooked = client
             .quote(
-                eoa,
+                safe,
+                safe,
                 target,
                 validity,
-                &order::app_data_json(&hooks::placeholders(eoa, true)),
+                &order::app_data_json(&[hooks::placeholder(safe)]),
             )
             .await
             .unwrap();

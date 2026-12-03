@@ -127,8 +127,6 @@ pub struct Core {
     // runtime data
     phase: Phase,
     refuel: cowswap::State,
-    /// Where the xHOPR permit nonce probe left off; lost on restart.
-    refuel_permit_nonce: u64,
     /// Known before the node runs, so the refuel can fund a node that cannot start without gas.
     refuel_safe: Option<Address>,
     incentive_operations: Option<Arc<dyn IncentiveOperations>>,
@@ -312,7 +310,6 @@ impl Core {
             // runtime data
             phase: Phase::Initial { issue: None },
             refuel: cowswap::State::Idle,
-            refuel_permit_nonce: 0,
             refuel_safe: None,
             hopr: None,
             hopr_runner: None,
@@ -1542,9 +1539,6 @@ impl Core {
                 cowswap::State::Disabled
             }
             Err(err) => {
-                if let cowswap::Error::PermitNonceUnknown { next_nonce } = &err {
-                    self.refuel_permit_nonce = *next_nonce;
-                }
                 tracing::warn!(%err, "refuel failed - next attempt after cooldown");
                 cowswap::State::CoolingDown(SystemTime::now())
             }
@@ -1582,7 +1576,6 @@ impl Core {
         let blokli_timeout = self.config.blokli.request_timeout;
         let cfg = self.config.refuel.clone();
         let node_address = self.node_address;
-        let permit_nonce = self.refuel_permit_nonce;
         let results_sender = results_sender.clone();
         tokio::spawn(async move {
             cancel
@@ -1592,7 +1585,6 @@ impl Core {
                     cfg,
                     safe_address,
                     node_address,
-                    permit_nonce,
                     results_sender,
                 ))
                 .await

@@ -338,18 +338,9 @@ pub(crate) async fn refuel(
     cfg: cowswap::RefuelConfig,
     safe_address: Address,
     node_address: Address,
-    permit_nonce: u64,
     results_sender: mpsc::Sender<Results>,
 ) {
-    let res = cowswap::refuel(
-        &worker_params,
-        blokli_timeout,
-        &cfg,
-        safe_address,
-        node_address,
-        permit_nonce,
-    )
-    .await;
+    let res = cowswap::refuel(&worker_params, blokli_timeout, &cfg, safe_address, node_address).await;
     let _ = results_sender.send(Results::Refuel { res }).await;
 }
 

@@ -1,4 +1,4 @@
-//! The two pre-hooks the solver executes for us: the owner-signed Safe unwrap and the xHOPR permit. Pure.
+//! The pre-hook the solver executes for us, an owner-signed Safe unwrap and approval, and the Safe message hash. Pure.
 
 use edgli::hopr_lib::api::types::chain::exports::alloy;
 use serde::Serialize;
@@ -10,9 +10,7 @@ use alloy::signers::local::PrivateKeySigner;
 use alloy::sol;
 use alloy::sol_types::{Eip712Domain, SolCall, SolStruct, eip712_domain};
 
-use super::{
-    CHAIN_ID, Error, HOOK_PERMIT_GAS, HOOK_SAFE_GAS, HOPR_WRAPPER, MULTISEND, VAULT_RELAYER, WXHOPR_TOKEN, XHOPR_TOKEN,
-};
+use super::{CHAIN_ID, Error, HOOK_SAFE_GAS, HOPR_WRAPPER, MULTISEND, VAULT_RELAYER, WXHOPR_TOKEN, XHOPR_TOKEN};
 
 sol! {
     function execTransaction(
@@ -29,7 +27,7 @@ sol! {
     ) returns (bool);
     function multiSend(bytes transactions);
     function transfer(address to, uint256 amount) returns (bool);
-    function permit(address owner, address spender, uint256 value, uint256 deadline, uint8 v, bytes32 r, bytes32 s);
+    function approve(address spender, uint256 amount) returns (bool);
 }
 
 mod safe_tx {
@@ -49,14 +47,10 @@ mod safe_tx {
     }
 }
 
-mod permit_message {
+mod safe_message {
     super::sol! {
-        struct Permit {
-            address owner;
-            address spender;
-            uint256 value;
-            uint256 nonce;
-            uint256 deadline;
+        struct SafeMessage {
+            bytes message;
         }
     }
 }
@@ -83,14 +77,12 @@ fn safe_domain(safe: Address) -> Eip712Domain {
     }
 }
 
-/// The verifying contract is the token proxy, not its PermittableToken implementation.
-fn permit_domain() -> Eip712Domain {
-    eip712_domain! {
-        name: "HOPR Token on xDai",
-        version: "1",
-        chain_id: CHAIN_ID,
-        verifying_contract: XHOPR_TOKEN,
-    }
+/// What the Safe's ERC-1271 check recovers the owner from: `digest` wrapped as a `SafeMessage`.
+pub(crate) fn safe_message_hash(safe: Address, digest: B256) -> B256 {
+    let message = safe_message::SafeMessage {
+        message: Bytes::copy_from_slice(digest.as_slice()),
+    };
+    message.eip712_signing_hash(&safe_domain(safe))
 }
 
 /// `op ‖ to ‖ value ‖ len ‖ data`, the MultiSend packing.
@@ -104,21 +96,13 @@ fn multisend_entry(to: Address, data: &[u8]) -> Vec<u8> {
     entry
 }
 
-/// Hooks with the real gas limits but empty calldata, so a quote prices the hook gas before the amounts are known.
-pub(crate) fn placeholders(safe: Address, with_permit: bool) -> Vec<Hook> {
-    let mut pre = vec![Hook {
+/// The hook with its real gas limit but empty calldata, so a quote prices the hook gas before the amounts are known.
+pub(crate) fn placeholder(safe: Address) -> Hook {
+    Hook {
         target: safe,
         call_data: Bytes::new(),
         gas_limit: HOOK_SAFE_GAS,
-    }];
-    if with_permit {
-        pre.push(Hook {
-            target: XHOPR_TOKEN,
-            call_data: Bytes::new(),
-            gas_limit: HOOK_PERMIT_GAS,
-        });
     }
-    pre
 }
 
 /// A gas-free delegatecall into MultiSend; with zero `safeTxGas`/`gasPrice` an inner revert fails the whole call.
@@ -137,13 +121,13 @@ fn safe_tx(data: Bytes, nonce: u64) -> safe_tx::SafeTx {
     }
 }
 
-/// `Safe.execTransaction` → MultiSend[unwrap `unwrap` wxHOPR, send `need` xHOPR to the EOA], valid for anyone to submit.
+/// `Safe.execTransaction` → MultiSend[unwrap `unwrap` wxHOPR, approve the vault relayer for `sell` xHOPR].
+/// Anyone can submit it while the Safe nonce holds; on its own it moves nothing out of the Safe.
 pub(crate) fn safe_hook(
     signer: &PrivateKeySigner,
     safe: Address,
-    eoa: Address,
     unwrap: U256,
-    need: U256,
+    sell: U256,
     nonce: u64,
 ) -> Result<Hook, Error> {
     let mut transactions = Vec::new();
@@ -154,8 +138,11 @@ pub(crate) fn safe_hook(
         };
         transactions.extend(multisend_entry(WXHOPR_TOKEN, &unwrap_call.abi_encode()));
     }
-    let send_call = transferCall { to: eoa, amount: need };
-    transactions.extend(multisend_entry(XHOPR_TOKEN, &send_call.abi_encode()));
+    let approve_call = approveCall {
+        spender: VAULT_RELAYER,
+        amount: sell,
+    };
+    transactions.extend(multisend_entry(XHOPR_TOKEN, &approve_call.abi_encode()));
     let data = multiSendCall {
         transactions: transactions.into(),
     }
@@ -184,42 +171,13 @@ pub(crate) fn safe_hook(
     })
 }
 
-/// EIP-2612 permit for the vault relayer; max value never decrements, so one permit serves every later order.
-pub(crate) fn permit_hook(signer: &PrivateKeySigner, eoa: Address, nonce: u64) -> Result<Hook, Error> {
-    let message = permit_message::Permit {
-        owner: eoa,
-        spender: VAULT_RELAYER,
-        value: U256::MAX,
-        nonce: U256::from(nonce),
-        deadline: U256::MAX,
-    };
-    let signature = signer
-        .sign_hash_sync(&message.eip712_signing_hash(&permit_domain()))
-        .map_err(|e| Error::Signing(e.to_string()))?;
-    let bytes = signature.as_bytes();
-    let call = permitCall {
-        owner: eoa,
-        spender: VAULT_RELAYER,
-        value: U256::MAX,
-        deadline: U256::MAX,
-        v: bytes[64],
-        r: B256::from_slice(&bytes[..32]),
-        s: B256::from_slice(&bytes[32..64]),
-    };
-    Ok(Hook {
-        target: XHOPR_TOKEN,
-        call_data: call.abi_encode().into(),
-        gas_limit: HOOK_PERMIT_GAS,
-    })
-}
-
 #[cfg(test)]
 pub(crate) mod tests {
-    use alloy::primitives::{Signature, address, b256, keccak256};
+    use alloy::primitives::{Signature, address, b256};
 
     use super::*;
 
-    const SAFE: Address = address!("6bc16d6a3cb94fcb63fb5d56e09039c984185d0a");
+    pub(crate) const SAFE: Address = address!("6bc16d6a3cb94fcb63fb5d56e09039c984185d0a");
     pub(crate) const OWNER: Address = address!("c364f6b404d94e510a95064cfb0557708b181140");
 
     /// The well-known key `0x…01`, address 0x7E5F4552091A69125d5DfCb7b8C2659029395Bdf.
@@ -229,33 +187,38 @@ pub(crate) mod tests {
         PrivateKeySigner::from_slice(&key).unwrap()
     }
 
-    /// Vector taken from the live jura-prod Safe at nonce 5: 0.72 wxHOPR unwrapped, 0.72 xHOPR to the owner.
+    /// Vector from `getTransactionHash` of the live jura-prod Safe at nonce 5: 0.72 wxHOPR unwrapped, 0.72 xHOPR approved.
     #[test]
     fn the_jura_safe_tx_vector_is_reproduced() {
         let amount = U256::from(720_000_000_000_000_000u64);
-        let hook = safe_hook(&test_signer(), SAFE, OWNER, amount, amount, 5).unwrap();
+        let hook = safe_hook(&test_signer(), SAFE, amount, amount, 5).unwrap();
         let call = execTransactionCall::abi_decode(&hook.call_data).unwrap();
         let tx = safe_tx(call.data, 5);
-        assert_eq!(
-            tx.eip712_hash_struct(),
-            b256!("c4cbe3448cba065c5a3fc6530f25ec285c42b9f98435a40bc4b7d82e2fa74f0e")
-        );
         let signed_hash = tx.eip712_signing_hash(&safe_domain(SAFE));
         assert_eq!(
             signed_hash,
-            b256!("2cd50fe89500edd19038fc160f91842d2f3af5ef286ec08fdeb868586cd18252")
+            b256!("4a907cff64e7339100891ae7fb611ddbc1e9e1afb3305115c9dfcc1f66a467bc")
         );
         let signature = Signature::from_raw(&call.signatures).unwrap();
-        assert_eq!(call.signatures[64], 0x1b);
+        assert!(call.signatures[64] == 27 || call.signatures[64] == 28);
         assert_eq!(
             signature.recover_address_from_prehash(&signed_hash).unwrap(),
             address!("7e5f4552091a69125d5dfcb7b8c2659029395bdf")
         );
     }
 
+    /// Vector from `getMessageHash` of the live jura-prod Safe, the hash its ERC-1271 check verifies.
+    #[test]
+    fn the_jura_safe_message_vector_is_reproduced() {
+        assert_eq!(
+            safe_message_hash(SAFE, B256::repeat_byte(0x11)),
+            b256!("df03a8bc32447f1b8ac01bc81029bf6f1e271d8bd265e12b426600adf28a92cc")
+        );
+    }
+
     #[test]
     fn safe_hook_calldata_decodes_back() {
-        let hook = safe_hook(&test_signer(), SAFE, OWNER, U256::from(3u64), U256::from(5u64), 7).unwrap();
+        let hook = safe_hook(&test_signer(), SAFE, U256::from(3u64), U256::from(5u64), 7).unwrap();
         assert_eq!((hook.target, hook.gas_limit), (SAFE, HOOK_SAFE_GAS));
         let call = execTransactionCall::abi_decode(&hook.call_data).unwrap();
         assert_eq!((call.to, call.operation), (MULTISEND, DELEGATE_CALL));
@@ -266,70 +229,29 @@ pub(crate) mod tests {
             amount: U256::from(3u64),
         }
         .abi_encode();
-        let send_data = transferCall {
-            to: OWNER,
+        let approve_data = approveCall {
+            spender: VAULT_RELAYER,
             amount: U256::from(5u64),
         }
         .abi_encode();
         let mut expected = multisend_entry(WXHOPR_TOKEN, &unwrap_data);
-        expected.extend(multisend_entry(XHOPR_TOKEN, &send_data));
+        expected.extend(multisend_entry(XHOPR_TOKEN, &approve_data));
         assert_eq!(batch.to_vec(), expected);
     }
 
     #[test]
-    fn safe_hook_without_unwrap_only_sends_xhopr() {
-        let hook = safe_hook(&test_signer(), SAFE, OWNER, U256::ZERO, U256::from(5u64), 7).unwrap();
+    fn safe_hook_without_unwrap_only_approves_xhopr() {
+        let hook = safe_hook(&test_signer(), SAFE, U256::ZERO, U256::from(5u64), 7).unwrap();
         let call = execTransactionCall::abi_decode(&hook.call_data).unwrap();
         let batch = multiSendCall::abi_decode(&call.data).unwrap().transactions;
         assert_eq!(batch.len(), 85 + 68);
         assert_eq!(&batch[1..21], XHOPR_TOKEN.as_slice());
-    }
-
-    #[test]
-    fn permit_domain_separator_matches_the_token() {
-        assert_eq!(
-            permit_domain().separator(),
-            b256!("9fa511986d5bb98924889e00c2c64692150095e26c511cd279ffe79f60499d1f")
-        );
-    }
-
-    #[test]
-    fn permit_type_hash_matches_eip2612() {
-        assert_eq!(
-            keccak256(permit_message::Permit::eip712_encode_type().as_bytes()),
-            b256!("6e71edae12b1b97f4d1f60370fef10105fa2faae0126114a169c64845d6126c9")
-        );
-    }
-
-    #[test]
-    fn permit_hook_signature_recovers_the_owner() {
-        let signer = test_signer();
-        let hook = permit_hook(&signer, signer.address(), 0).unwrap();
-        assert_eq!((hook.target, hook.gas_limit), (XHOPR_TOKEN, HOOK_PERMIT_GAS));
-        let call = permitCall::abi_decode(&hook.call_data).unwrap();
-        assert_eq!((call.owner, call.spender), (signer.address(), VAULT_RELAYER));
-        assert_eq!((call.value, call.deadline), (U256::MAX, U256::MAX));
-        let message = permit_message::Permit {
-            owner: signer.address(),
-            spender: VAULT_RELAYER,
-            value: U256::MAX,
-            nonce: U256::ZERO,
-            deadline: U256::MAX,
-        };
-        let mut raw = [0u8; 65];
-        raw[..32].copy_from_slice(call.r.as_slice());
-        raw[32..64].copy_from_slice(call.s.as_slice());
-        raw[64] = call.v;
-        let recovered = Signature::from_raw(&raw)
-            .unwrap()
-            .recover_address_from_prehash(&message.eip712_signing_hash(&permit_domain()))
-            .unwrap();
-        assert_eq!(recovered, signer.address());
+        assert_eq!(&batch[85..89], approveCall::SELECTOR.as_slice());
     }
 
     #[test]
     fn selectors_match_the_safe_and_token_abis() {
         assert_eq!(execTransactionCall::SELECTOR, [0x6a, 0x76, 0x12, 0x02]);
-        assert_eq!(permitCall::SELECTOR, [0xd5, 0x05, 0xac, 0xcf]);
+        assert_eq!(approveCall::SELECTOR, [0x09, 0x5e, 0xa7, 0xb3]);
     }
 }

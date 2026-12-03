@@ -1,8 +1,9 @@
 //! Gasless xDAI refuel: sells a little Safe wxHOPR on CoW Protocol for native xDAI paid to the node EOA.
 //!
-//! The node never sends a transaction. The order is owned by the EOA and carries two pre-hooks the
-//! solver executes and pays for: an owner-signed Safe transaction that unwraps wxHOPR and moves the
-//! xHOPR to the EOA, and an xHOPR permit for CoW's vault relayer.
+//! The node never sends a transaction. The order is owned by the Safe, which vouches for it through
+//! ERC-1271, and carries one pre-hook the solver executes and pays for: an owner-signed Safe
+//! transaction that unwraps wxHOPR and approves CoW's vault relayer for the exact sell amount.
+//! The xHOPR never leaves the Safe except into the settlement.
 
 pub(crate) mod api;
 pub(crate) mod chain;
@@ -40,17 +41,14 @@ pub(crate) const XHOPR_TOKEN: EvmAddress = address!("d057604a14982fe8d88c5fc25aa
 /// CoW's sentinel for buying the native token.
 pub(crate) const BUY_NATIVE: EvmAddress = address!("eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee");
 pub(crate) const APP_CODE: &str = "gnosis_vpn";
-/// Measured ≈ 290k inside the hook call (unwrap via the ERC777 receive hook dominates).
+/// Measured ≈ 290k inside the hook call with a transfer where the approval is now (unwrap via the ERC777 receive hook dominates).
 pub(crate) const HOOK_SAFE_GAS: u64 = 350_000;
-/// Measured ≈ 64k for a first permit.
-pub(crate) const HOOK_PERMIT_GAS: u64 = 100_000;
 
 const POLL_INTERVAL: Duration = Duration::from_secs(30);
 /// Indexing lag past validTo before an unobserved order counts as expired.
 const EXPIRY_GRACE: Duration = Duration::from_secs(120);
 /// Too close to validTo to be worth resuming.
 const MIN_REMAINING_VALIDITY: u64 = 60;
-const PERMIT_NONCE_PROBES: u32 = 3;
 /// Tripwire against a corrupt quote: ~70x the 0.01 xDAI sell.
 const MAX_SELL_WEI: U256 = uint!(50_000_000_000_000_000_000_U256);
 
@@ -142,8 +140,6 @@ pub(crate) enum Error {
     SellTooLarge(U256),
     #[error("order uid mismatch: local {local}, server {server}")]
     UidMismatch { local: String, server: String },
-    #[error("permit nonce not found yet, next run probes from {next_nonce}")]
-    PermitNonceUnknown { next_nonce: u64 },
     #[error("safe hook rejected by the orderbook simulation")]
     SafeHookRejected,
     #[error("order {0} expired unfilled")]
@@ -164,6 +160,7 @@ impl Error {
                     | "AppDataHashMismatch"
                     | "NonZeroFee"
                     | "InvalidSignature"
+                    | "InvalidEip1271Signature"
                     | "WrongOwner"
                     | "SameBuyAndSellToken"
                     | "ZeroAmount"
@@ -184,14 +181,13 @@ fn unix_now() -> u64 {
         .as_secs()
 }
 
-/// One refuel attempt. `permit_nonce` is where the xHOPR permit nonce probe left off last time.
+/// One refuel attempt.
 pub(crate) async fn refuel(
     worker_params: &WorkerParams,
     blokli_timeout: Duration,
     cfg: &RefuelConfig,
     safe: Address,
     eoa: Address,
-    permit_nonce: u64,
 ) -> Result<Outcome, Error> {
     let chain_key = worker_params.calc_keys().await?.chain_key;
     let signer =
@@ -206,8 +202,7 @@ pub(crate) async fn refuel(
         return Ok(Outcome::AlreadyRefueled);
     }
 
-    let history = api.account_orders(eoa).await?;
-    let permit_granted = api::has_filled_order(&history);
+    let history = api.account_orders(safe).await?;
     if let Some(open) = api::live_order(&history, unix_now() + MIN_REMAINING_VALIDITY) {
         tracing::info!(uid = %open.uid, "resuming the open refuel order from a previous run");
         await_fill(&api, &open.uid, open.valid_to).await?;
@@ -215,9 +210,15 @@ pub(crate) async fn refuel(
     }
 
     let target = order::wei(cfg.target);
-    let placeholders = hooks::placeholders(safe, !permit_granted);
+    let placeholder = [hooks::placeholder(safe)];
     let quote = api
-        .quote(eoa, target, cfg.order_validity, &order::app_data_json(&placeholders))
+        .quote(
+            safe,
+            eoa,
+            target,
+            cfg.order_validity,
+            &order::app_data_json(&placeholder),
+        )
         .await?;
     let sell = order::sell_amount(quote.sell_amount, quote.fee_amount, order::slippage_bps(cfg.slippage));
     if sell > MAX_SELL_WEI {
@@ -225,37 +226,22 @@ pub(crate) async fn refuel(
     }
     let valid_to = quote.valid_to;
 
-    let mut with_permit = !permit_granted;
-    let mut permit_nonce = permit_nonce;
-    let mut probes = 0;
     let mut safe_rebuilt = false;
     let uid = loop {
-        let sizing = order::Sizing::new(sell, snapshot.eoa_xhopr, snapshot.safe_xhopr);
-        if snapshot.safe_wxhopr < sizing.unwrap {
+        // xHOPR an expired order left unwrapped in the Safe is sold first.
+        let unwrap = sell.saturating_sub(snapshot.safe_xhopr);
+        if snapshot.safe_wxhopr < unwrap {
             return Err(Error::InsufficientWxhopr {
-                needed: sizing.unwrap,
+                needed: unwrap,
                 available: snapshot.safe_wxhopr,
             });
         }
-        let mut pre = Vec::new();
-        if sizing.need > U256::ZERO {
-            pre.push(hooks::safe_hook(
-                &signer,
-                safe,
-                eoa,
-                sizing.unwrap,
-                sizing.need,
-                snapshot.safe_nonce,
-            )?);
-        }
-        if with_permit {
-            pre.push(hooks::permit_hook(&signer, eoa, permit_nonce)?);
-        }
+        let pre = [hooks::safe_hook(&signer, safe, unwrap, sell, snapshot.safe_nonce)?];
         let app_data = order::app_data_json(&pre);
         let order = order::sell_order(eoa, sell, target, valid_to, keccak256(app_data.as_bytes()));
-        let uid = order::order_uid(&order, eoa);
-        let signature = order::sign_order(&order, &signer)?;
-        match api.post_order(&order, eoa, &signature, &app_data).await {
+        let uid = order::order_uid(&order, safe);
+        let signature = order::sign_order(&order, safe, &signer)?;
+        match api.post_order(&order, safe, &signature, &app_data).await {
             Ok(server_uid) if server_uid.eq_ignore_ascii_case(&uid) => break uid,
             Ok(server_uid) => {
                 return Err(Error::UidMismatch {
@@ -264,23 +250,10 @@ pub(crate) async fn refuel(
                 });
             }
             Err(Error::Api { error_type, .. }) if error_type == "DuplicatedOrder" => break uid,
-            // No allowance in simulation: the permit was missing, or signed with a stale nonce.
-            Err(Error::Api { error_type, .. }) if error_type == "InsufficientAllowance" => {
-                if with_permit {
-                    permit_nonce += 1;
-                } else {
-                    with_permit = true;
-                }
-                probes += 1;
-                if probes > PERMIT_NONCE_PROBES {
-                    return Err(Error::PermitNonceUnknown {
-                        next_nonce: permit_nonce,
-                    });
-                }
-                tracing::debug!(permit_nonce, with_permit, "probing the xHOPR permit nonce");
-            }
-            // The safe hook did not deliver the xHOPR in simulation: re-read what it was built from.
-            Err(Error::Api { error_type, .. }) if error_type == "InsufficientBalance" => {
+            // The safe hook left the Safe without the xHOPR or the allowance in simulation: re-read what it was built from.
+            Err(Error::Api { error_type, .. })
+                if matches!(error_type.as_str(), "InsufficientBalance" | "InsufficientAllowance") =>
+            {
                 if safe_rebuilt {
                     return Err(Error::SafeHookRejected);
                 }
@@ -294,7 +267,7 @@ pub(crate) async fn refuel(
             Err(err) => return Err(err),
         }
     };
-    tracing::info!(%uid, %sell, valid_to, with_permit, "placed gasless cow order");
+    tracing::info!(%uid, %sell, valid_to, "placed gasless cow order");
     await_fill(&api, &uid, valid_to).await?;
     Ok(Outcome::Filled { uid })
 }

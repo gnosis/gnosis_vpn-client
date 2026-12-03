@@ -24,7 +24,6 @@ const SNAPSHOT_QUERY: &str = r#"query RefuelSnapshot($safe: String!, $eoa: Strin
   eoaNative: nativeBalance(address: $eoa) { __typename ... on NativeBalance { balance } ...NativeFailure }
   safeWxhopr: hoprBalance(address: $safe, token: HOPR) { ...TokenBalance }
   safeXhopr: hoprBalance(address: $safe, token: XHOPR) { ...TokenBalance }
-  eoaXhopr: hoprBalance(address: $eoa, token: XHOPR) { ...TokenBalance }
   safeNonce: transactionCount(address: $safe) { __typename ... on TransactionCount { count } ...CountFailure }
 }
 fragment TokenBalance on HoprBalanceResult {
@@ -42,7 +41,6 @@ pub(crate) struct Snapshot {
     pub eoa_native: XDaiBalance,
     pub safe_wxhopr: U256,
     pub safe_xhopr: U256,
-    pub eoa_xhopr: U256,
     /// For a Safe address Blokli answers with the Safe's own `nonce()`, which only owner-path executions advance.
     pub safe_nonce: u64,
 }
@@ -124,7 +122,6 @@ struct Data {
     eoa_native: Member,
     safe_wxhopr: Member,
     safe_xhopr: Member,
-    eoa_xhopr: Member,
     safe_nonce: Member,
 }
 
@@ -177,7 +174,6 @@ impl Response {
             eoa_native,
             safe_wxhopr: token_wei::<WxHOPR>(data.safe_wxhopr, "safeWxhopr")?,
             safe_xhopr: token_wei::<XHOPR>(data.safe_xhopr, "safeXhopr")?,
-            eoa_xhopr: token_wei::<XHOPR>(data.eoa_xhopr, "eoaXhopr")?,
             safe_nonce,
         })
     }
@@ -219,7 +215,6 @@ mod tests {
     const CAPTURED: &str = r#"{"data":{
         "chainInfo":{"__typename":"ChainInfo","chainId":100,"contractAddresses":"{\"xhopr_token\":\"0xd057604a14982fe8d88c5fc25aac3267ea142a08\",\"token\":\"0xd4fdec44db9d44b8f2b6d529620f9c0c7066a2c1\"}"},
         "eoaNative":{"__typename":"NativeBalance","balance":"0.010200033532698918 xDai"},
-        "eoaXhopr":{"__typename":"HoprBalance","balance":"0 xHOPR"},
         "safeNonce":{"__typename":"TransactionCount","count":"8"},
         "safeWxhopr":{"__typename":"HoprBalance","balance":"238.512179384556959849 wxHOPR"},
         "safeXhopr":{"__typename":"HoprBalance","balance":"0 xHOPR"}}}"#;
@@ -234,7 +229,6 @@ mod tests {
         assert_eq!(snapshot.eoa_native, "0.010200033532698918 xDai".parse().unwrap());
         assert_eq!(snapshot.safe_wxhopr, U256::from(238_512_179_384_556_959_849_u128));
         assert_eq!(snapshot.safe_xhopr, U256::ZERO);
-        assert_eq!(snapshot.eoa_xhopr, U256::ZERO);
         assert_eq!(snapshot.safe_nonce, 8);
     }
 
