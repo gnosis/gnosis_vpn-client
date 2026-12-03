@@ -55,6 +55,8 @@ use crate::{
 
 /// Bounded, since a resolver behind the armed killswitch never answers.
 const PEER_HOST_RESOLVE_TIMEOUT: Duration = Duration::from_secs(3);
+/// Peers whose announced hostnames are looked up at the same time.
+const PEER_RESOLVE_CONCURRENCY: usize = 16;
 
 /// The packet payload size hopr-strategy converts a data capacity with.
 struct PacketPayload;
@@ -71,8 +73,6 @@ pub struct Hopr {
     pix_chunks: PixChunks,
     pix_chunk_bytes: u64,
     relayer: RelayerSidecar,
-    /// The last addresses each announced hostname resolved to, kept for when a lookup fails.
-    peer_hosts: tokio::sync::Mutex<HashMap<String, Vec<Ipv4Addr>>>,
 }
 
 /// Carries the Curvy relayer's traffic through an exit, so a payment never rides the session it pays for.
@@ -134,7 +134,6 @@ impl Hopr {
                 target: Default::default(),
                 current: Default::default(),
             },
-            peer_hosts: Default::default(),
         })
     }
 
@@ -574,29 +573,22 @@ impl Hopr {
     pub async fn announced_peers(&self) -> Result<HashMap<Address, Peer>, HoprError> {
         tracing::debug!("query hopr announced peers");
         let selector = AccountSelector::default().with_public_only(true);
-        let mut stream = self
+        let stream = self
             .edgli
             .chain_api()
             .stream_accounts(selector)
             .map_err(|e| HoprError::HoprLib(HoprLibError::GeneralError(e.to_string())))?;
 
-        let mut announced = Vec::new();
-        while let Some(entry) = stream.next().await {
-            announced.push((entry.chain_addr, entry.get_multiaddrs().to_vec()));
-        }
-        let hosts = announced
-            .iter()
-            .flat_map(|(_, multiaddrs)| extract_dns_hosts(multiaddrs))
-            .collect();
-        let resolved = self.resolve_peer_hosts(hosts).await;
-
-        let mut peers = HashMap::new();
-        for (chain_addr, multiaddrs) in announced {
-            let ipv4_addrs = peer_ipv4_addrs(&multiaddrs, &resolved);
-            if !ipv4_addrs.is_empty() {
-                peers.insert(chain_addr, Peer::new(chain_addr, ipv4_addrs));
-            }
-        }
+        let peers: HashMap<Address, Peer> = stream
+            .map(|entry| async move {
+                let ipv4_addrs = peer_ipv4_addrs(entry.get_multiaddrs(), lookup_peer_host).await;
+                (entry.chain_addr, ipv4_addrs)
+            })
+            .buffer_unordered(PEER_RESOLVE_CONCURRENCY)
+            .filter(|(_, ipv4_addrs)| std::future::ready(!ipv4_addrs.is_empty()))
+            .map(|(chain_addr, ipv4_addrs)| (chain_addr, Peer::new(chain_addr, ipv4_addrs)))
+            .collect()
+            .await;
         tracing::debug!(
             peers = %peers.iter()
                 .map(|(addr, p)| format!("{addr}:{:?}", p.ipv4_addrs))
@@ -605,40 +597,6 @@ impl Hopr {
             "announced peers"
         );
         Ok(peers)
-    }
-
-    /// Resolves announced hostnames through the system resolver, all at once.
-    ///
-    /// A failed lookup keeps the host's last known addresses, since DNS may be out of reach
-    /// while the killswitch is armed; hosts no longer announced are forgotten.
-    async fn resolve_peer_hosts(&self, hosts: BTreeSet<String>) -> HashMap<String, Vec<Ipv4Addr>> {
-        let lookups = hosts.into_iter().map(|host| async move {
-            let res = tokio::time::timeout(PEER_HOST_RESOLVE_TIMEOUT, lookup_ipv4(&host)).await;
-            (host, res)
-        });
-        let results = futures_util::future::join_all(lookups).await;
-
-        let lookups = results
-            .into_iter()
-            .map(|(host, res)| {
-                let ips = match res {
-                    Ok(Ok(ips)) => Some(ips),
-                    Ok(Err(error)) => {
-                        tracing::warn!(%host, %error, "announced peer host not resolvable");
-                        None
-                    }
-                    Err(_) => {
-                        tracing::warn!(%host, "resolving announced peer host timed out");
-                        None
-                    }
-                };
-                (host, ips)
-            })
-            .collect();
-
-        let mut known = self.peer_hosts.lock().await;
-        *known = settle_peer_hosts(&known, lookups);
-        known.clone()
     }
 
     /// Sets edgli's probing pace and biases loopbacks towards `exits`; no exits clears the focus.
@@ -907,29 +865,32 @@ fn extract_dns_hosts(multiaddrs: &[multiaddr::Multiaddr]) -> BTreeSet<String> {
         .collect()
 }
 
-/// A peer's bypass addresses: the literals it announced plus what its announced hostnames resolved to.
-fn peer_ipv4_addrs(multiaddrs: &[multiaddr::Multiaddr], resolved: &HashMap<String, Vec<Ipv4Addr>>) -> Vec<Ipv4Addr> {
-    let hosts = extract_dns_hosts(multiaddrs);
-    extract_ipv4_addrs(multiaddrs)
-        .into_iter()
-        .chain(hosts.iter().filter_map(|host| resolved.get(host)).flatten().copied())
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect()
+/// A peer's bypass addresses: the literals it announced plus what `lookup` finds for its announced hostnames.
+async fn peer_ipv4_addrs<F, Fut>(multiaddrs: &[multiaddr::Multiaddr], lookup: F) -> Vec<Ipv4Addr>
+where
+    F: Fn(String) -> Fut,
+    Fut: Future<Output = Vec<Ipv4Addr>>,
+{
+    let mut addrs: BTreeSet<Ipv4Addr> = extract_ipv4_addrs(multiaddrs).into_iter().collect();
+    for host in extract_dns_hosts(multiaddrs) {
+        addrs.extend(lookup(host).await);
+    }
+    addrs.into_iter().collect()
 }
 
-/// The addresses of every looked up host; a failed lookup (`None`) falls back to what `known` holds for it.
-fn settle_peer_hosts(
-    known: &HashMap<String, Vec<Ipv4Addr>>,
-    lookups: Vec<(String, Option<Vec<Ipv4Addr>>)>,
-) -> HashMap<String, Vec<Ipv4Addr>> {
-    lookups
-        .into_iter()
-        .filter_map(|(host, ips)| {
-            let ips = ips.or_else(|| known.get(&host).cloned())?;
-            Some((host, ips))
-        })
-        .collect()
+/// The host's addresses from the system resolver; none when the lookup fails or outlasts its bound.
+async fn lookup_peer_host(host: String) -> Vec<Ipv4Addr> {
+    match tokio::time::timeout(PEER_HOST_RESOLVE_TIMEOUT, lookup_ipv4(&host)).await {
+        Ok(Ok(ips)) => ips,
+        Ok(Err(error)) => {
+            tracing::warn!(%host, %error, "announced peer host not resolvable");
+            Vec::new()
+        }
+        Err(_) => {
+            tracing::warn!(%host, "resolving announced peer host timed out");
+            Vec::new()
+        }
+    }
 }
 
 /// The host's IPv4 addresses that may carry a WAN bypass route (see [`is_bypass_routable`]).
@@ -1016,84 +977,72 @@ mod tests {
         s.parse().expect("valid ipv4")
     }
 
-    fn resolved(entries: &[(&str, &[&str])]) -> HashMap<String, Vec<Ipv4Addr>> {
-        entries
+    /// A resolver answering from `entries` and with nothing for any other host.
+    fn resolver(entries: &[(&str, &[&str])]) -> impl Fn(String) -> std::future::Ready<Vec<Ipv4Addr>> {
+        let known: HashMap<String, Vec<Ipv4Addr>> = entries
             .iter()
             .map(|(host, ips)| (host.to_string(), ips.iter().map(|ip| ipv4(ip)).collect()))
-            .collect()
+            .collect();
+        move |host| std::future::ready(known.get(&host).cloned().unwrap_or_default())
     }
 
     // gnosis_vpn-client#1118: a relay announcing only a hostname had no killswitch exception.
-    #[test]
-    fn a_peer_announcing_only_a_hostname_gets_its_resolved_addresses() {
+    #[tokio::test]
+    async fn a_peer_announcing_only_a_hostname_gets_its_resolved_addresses() {
         let addrs = vec![multiaddr("/dns4/test.ddns.hopr.online/udp/9191/quic-v1")];
-        let resolved = resolved(&[("test.ddns.hopr.online", &["79.184.15.90"])]);
-        assert_eq!(peer_ipv4_addrs(&addrs, &resolved), vec![ipv4("79.184.15.90")]);
+        let lookup = resolver(&[("test.ddns.hopr.online", &["79.184.15.90"])]);
+        assert_eq!(peer_ipv4_addrs(&addrs, lookup).await, vec![ipv4("79.184.15.90")]);
     }
 
-    #[test]
-    fn a_peer_gets_its_literal_and_resolved_addresses_but_no_other_hosts() {
+    #[tokio::test]
+    async fn a_peer_gets_its_literal_and_resolved_addresses_but_no_other_hosts() {
         let addrs = vec![
             multiaddr("/ip4/78.60.147.136/udp/9292/quic-v1"),
             multiaddr("/dns4/node.example.com/tcp/9091"),
         ];
-        let resolved = resolved(&[
+        let lookup = resolver(&[
             ("node.example.com", &["78.60.147.136", "1.2.3.4"]),
             ("other.example.com", &["5.6.7.8"]),
         ]);
         assert_eq!(
-            peer_ipv4_addrs(&addrs, &resolved),
+            peer_ipv4_addrs(&addrs, lookup).await,
             vec![ipv4("1.2.3.4"), ipv4("78.60.147.136")]
         );
     }
 
-    #[test]
-    fn a_peer_whose_hostname_never_resolved_has_no_addresses() {
-        let addrs = vec![multiaddr("/dns4/node.example.com/tcp/9091")];
-        assert!(peer_ipv4_addrs(&addrs, &HashMap::new()).is_empty());
-    }
+    #[tokio::test]
+    async fn a_peer_whose_hostname_does_not_resolve_keeps_its_literal_addresses_only() {
+        let hostname_only = vec![multiaddr("/dns4/node.example.com/tcp/9091")];
+        assert!(peer_ipv4_addrs(&hostname_only, resolver(&[])).await.is_empty());
 
-    #[test]
-    fn a_failed_lookup_keeps_the_last_known_addresses() {
-        let known = resolved(&[("node.example.com", &["1.2.3.4"])]);
-        let settled = settle_peer_hosts(&known, vec![("node.example.com".to_string(), None)]);
-        assert_eq!(settled, known);
-    }
-
-    #[test]
-    fn a_fresh_lookup_replaces_the_known_addresses_and_unannounced_hosts_are_forgotten() {
-        let known = resolved(&[("node.example.com", &["1.2.3.4"]), ("gone.example.com", &["5.6.7.8"])]);
-        let lookups = vec![
-            ("node.example.com".to_string(), Some(vec![ipv4("9.9.9.9")])),
-            ("never.example.com".to_string(), None),
+        let mixed = vec![
+            multiaddr("/dns4/node.example.com/tcp/9091"),
+            multiaddr("/ip4/1.2.3.4/tcp/9091"),
         ];
-        assert_eq!(
-            settle_peer_hosts(&known, lookups),
-            resolved(&[("node.example.com", &["9.9.9.9"])])
-        );
+        assert_eq!(peer_ipv4_addrs(&mixed, resolver(&[])).await, vec![ipv4("1.2.3.4")]);
     }
 
-    #[test]
-    fn a_peer_announcing_only_ipv6_names_and_addresses_has_no_addresses() {
+    #[tokio::test]
+    async fn a_peer_announcing_only_ipv6_names_and_addresses_has_no_addresses() {
         let addrs = vec![
             multiaddr("/dns6/v6.example.com/tcp/9091"),
             multiaddr("/ip6/2a01:4f8::1/udp/9091/quic-v1"),
         ];
         // Even a known IPv4 for the name must not leak in through a `/dns6/` announcement.
-        let resolved = resolved(&[("v6.example.com", &["1.2.3.4"])]);
+        let lookup = resolver(&[("v6.example.com", &["1.2.3.4"])]);
         assert!(extract_dns_hosts(&addrs).is_empty());
-        assert!(peer_ipv4_addrs(&addrs, &resolved).is_empty());
+        assert!(peer_ipv4_addrs(&addrs, lookup).await.is_empty());
     }
 
-    #[test]
-    fn a_dual_stack_peer_keeps_its_ipv4_side_only() {
+    #[tokio::test]
+    async fn a_dual_stack_peer_keeps_its_ipv4_side_only() {
         let addrs = vec![
             multiaddr("/dns6/node.example.com/tcp/9091"),
             multiaddr("/dns4/node.example.com/tcp/9091"),
             multiaddr("/ip6/2a01:4f8::1/tcp/9091"),
         ];
-        let resolved = resolved(&[("node.example.com", &["1.2.3.4"])]);
-        assert_eq!(peer_ipv4_addrs(&addrs, &resolved), vec![ipv4("1.2.3.4")]);
+        let lookup = resolver(&[("node.example.com", &["1.2.3.4"])]);
+        assert_eq!(peer_ipv4_addrs(&addrs, lookup).await, vec![ipv4("1.2.3.4")]);
     }
 
     #[test]
