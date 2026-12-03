@@ -34,7 +34,7 @@ use tracing::instrument;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::{
-    net::{Ipv4Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     path::PathBuf,
     sync::Arc,
     time::{Duration, SystemTime},
@@ -827,7 +827,8 @@ fn wire_count(count: usize) -> u32 {
 /// Extract the peer's IPv4 addresses that may carry a WAN bypass route.
 ///
 /// Walks each multiaddr from right to left (via `pop`), collecting
-/// `Protocol::Ip4` components, and keeps only globally routable unicast addresses
+/// `Protocol::Ip4` components and IPv4 literals under `/dns4/` or `/dns/`,
+/// and keeps only globally routable unicast addresses
 /// (see [`is_bypass_routable`]). The result is deduplicated and sorted
 /// via `BTreeSet`, then returned as a `Vec`.
 fn extract_ipv4_addrs(multiaddrs: &[multiaddr::Multiaddr]) -> Vec<Ipv4Addr> {
@@ -837,8 +838,15 @@ fn extract_ipv4_addrs(multiaddrs: &[multiaddr::Multiaddr]) -> Vec<Ipv4Addr> {
             let mut addr = addr.clone();
             let mut found = vec![];
             while let Some(protocol) = addr.pop() {
-                if let multiaddr::Protocol::Ip4(ipv4) = protocol {
-                    found.push(ipv4);
+                match protocol {
+                    multiaddr::Protocol::Ip4(ipv4) => found.push(ipv4),
+                    // Many peers announce an IP literal as a dns name; it needs no lookup.
+                    multiaddr::Protocol::Dns4(host) | multiaddr::Protocol::Dns(host) => {
+                        if let Ok(ipv4) = host.parse::<Ipv4Addr>() {
+                            found.push(ipv4);
+                        }
+                    }
+                    _ => {}
                 }
             }
             found
@@ -849,13 +857,15 @@ fn extract_ipv4_addrs(multiaddrs: &[multiaddr::Multiaddr]) -> Vec<Ipv4Addr> {
         .collect()
 }
 
-/// Hostnames a peer announced in place of an IPv4 literal: `/dns4/` and the family-agnostic `/dns/`.
+/// Hostnames a peer announced under `/dns4/` and the family-agnostic `/dns/`; IP literals there are no hostnames.
 fn extract_dns_hosts(multiaddrs: &[multiaddr::Multiaddr]) -> BTreeSet<String> {
     multiaddrs
         .iter()
         .flat_map(|addr| addr.iter())
         .filter_map(|protocol| match protocol {
-            multiaddr::Protocol::Dns4(host) | multiaddr::Protocol::Dns(host) => Some(host.into_owned()),
+            multiaddr::Protocol::Dns4(host) | multiaddr::Protocol::Dns(host) if host.parse::<IpAddr>().is_err() => {
+                Some(host.into_owned())
+            }
             _ => None,
         })
         .collect()
@@ -931,6 +941,7 @@ mod tests {
             multiaddr("/dns/any.example.com/udp/9091"),
             multiaddr("/dns4/node.example.com/udp/9091"),
             multiaddr("/dns6/v6.example.com/tcp/9091"),
+            multiaddr("/dns4/95.217.25.176/udp/9091/quic-v1"),
             multiaddr("/ip4/1.2.3.4/tcp/9091"),
         ];
         let hosts: Vec<String> = extract_dns_hosts(&addrs).into_iter().collect();
@@ -938,6 +949,42 @@ mod tests {
             hosts,
             vec!["any.example.com".to_string(), "node.example.com".to_string()]
         );
+    }
+
+    #[test]
+    fn extract_ipv4_takes_ip_literals_from_dns4_and_dns() {
+        let addrs = vec![
+            multiaddr("/dns4/95.217.25.176/udp/9091/quic-v1"),
+            multiaddr("/dns/1.2.3.4/tcp/9091"),
+        ];
+        assert_eq!(
+            extract_ipv4_addrs(&addrs),
+            vec![
+                "1.2.3.4".parse::<Ipv4Addr>().unwrap(),
+                "95.217.25.176".parse::<Ipv4Addr>().unwrap()
+            ]
+        );
+        assert!(extract_dns_hosts(&addrs).is_empty());
+    }
+
+    #[test]
+    fn extract_dns_ip_literal_not_routable_is_dropped() {
+        let addrs = vec![multiaddr("/dns4/10.0.0.1/tcp/9091")];
+        assert!(extract_ipv4_addrs(&addrs).is_empty());
+        assert!(extract_dns_hosts(&addrs).is_empty());
+    }
+
+    #[test]
+    fn extract_ipv4_deduplicates_ip4_and_dns4_literal() {
+        let addrs = vec![multiaddr("/ip4/1.2.3.4/tcp/9091"), multiaddr("/dns4/1.2.3.4/udp/9091")];
+        assert_eq!(extract_ipv4_addrs(&addrs), vec!["1.2.3.4".parse::<Ipv4Addr>().unwrap()]);
+    }
+
+    #[test]
+    fn extract_dns_hosts_drops_ipv6_literal() {
+        let addrs = vec![multiaddr("/dns/2001:db8::1/tcp/9091")];
+        assert!(extract_ipv4_addrs(&addrs).is_empty());
+        assert!(extract_dns_hosts(&addrs).is_empty());
     }
 
     #[tokio::test]
