@@ -3709,7 +3709,7 @@ dependencies = [
 [[package]]
 name = "edgli"
 version = "5.4.0"
-source = "git+https://github.com/hoprnet/edge-client.git?branch=main#32528c1ee5dce149965612e093ff023145a79c91"
+source = "git+https://github.com/hoprnet/edge-client.git?branch=ronnyesterluss%2Fgno-1533-pix-a-closed-sessions-deposit-stays#ea6fb2fdb964002deb1cadaabab007e87692afd2"
 dependencies = [
  "anyhow",
  "async-signal",
@@ -5222,9 +5222,8 @@ dependencies = [
 
 [[package]]
 name = "hopr-strategy"
-version = "11.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "699737cef8428049a72b2672a9f18bdb1ff8f97857fdbd4bf340ff4d63423e55"
+version = "12.0.0"
+source = "git+https://github.com/hoprnet/hopr-strategy?branch=ronnyesterluss%2Fgno-1533-pix-a-closed-sessions-deposit-stays#694ad217afccf1ced472c500cab7bc81632057b9"
 dependencies = [
  "anyhow",
  "async-trait",

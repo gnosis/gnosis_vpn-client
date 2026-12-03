@@ -43,6 +43,8 @@ pub enum Progress {
     WgGenerated(WireGuard),
     RegisterWg,
     OpenPing(Registration),
+    /// The exit opened a fresh session instead of taking over this paid one, which is now gone.
+    PaidSessionRefused(HoprPseudonym),
     StaticWgTunnel(SessionClientMetadata),
     /// Handle to adjust the active session's SURB balancer, retained on `Up`
     /// so `core` can reconfigure it from live telemetry, not just once here.
@@ -643,6 +645,7 @@ impl Up {
                 // The runner offers the pseudonym next; refused or not, it gets only this one try.
                 self.unoffered_paid_pseudonym = None;
             }
+            Progress::PaidSessionRefused(_) => {}
             Progress::PeerIps => self.phase = (now, Phase::GatherPeerIps),
             Progress::RelayerSidecar(sidecar) => self.relayer_sidecar = Some(sidecar),
             Progress::KillswitchLockdown => self.phase = (now, Phase::KillswitchLockdown),
@@ -759,6 +762,7 @@ impl Display for Progress {
             Progress::WgGenerated(_) => write!(f, "WireGuard keypair generated"),
             Progress::RegisterWg => write!(f, "Registering WireGuard public key"),
             Progress::OpenPing(_) => write!(f, "Opening main connection"),
+            Progress::PaidSessionRefused(pseudonym) => write!(f, "Exit refused paid session {pseudonym}"),
             Progress::PeerIps => write!(f, "Retrieving peer IPs"),
             Progress::RelayerSidecar(sidecar) => write!(f, "Relayer side-car {} open", sidecar.number),
             Progress::KillswitchLockdown => write!(f, "Activating killswitch"),

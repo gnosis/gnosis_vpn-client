@@ -914,6 +914,9 @@ impl Core {
                             if self.connect_issue.as_ref().is_some_and(|issue| e.resolves(issue.kind)) {
                                 self.connect_issue = None;
                             }
+                            if let connection::up::Progress::PaidSessionRefused(session) = e.as_ref() {
+                                self.cancel_session_deposits([*session]);
+                            }
                             conn.connect_progress(*e);
                             self.phase = Phase::Connecting(conn);
                         }
@@ -2292,10 +2295,11 @@ impl Core {
         tokio::spawn(async move { hopr.close_relayer_sidecar(&sidecar).await });
     }
 
-    /// Run at teardown, past the strategy's batching window, so a late deposit of the closed session waits here too.
-    fn drop_held_deposits(&self) {
-        if let Some(pool) = &self.pix_pool {
-            pool.drop_held_deposits();
+    /// A closed session's deposit would only hold up the next one and pay an SSA the exit has retired.
+    fn cancel_session_deposits(&self, sessions: impl IntoIterator<Item = HoprPseudonym>) {
+        let Some(pool) = &self.pix_pool else { return };
+        for session in sessions {
+            pool.cancel_session_deposits(session);
         }
     }
 
@@ -2794,7 +2798,7 @@ impl Core {
 
     fn disconnect_from_connection(&mut self, conn: &connection::up::Up, results_sender: &mpsc::Sender<Results>) {
         self.close_relayer_sidecar(conn);
-        self.drop_held_deposits();
+        self.cancel_session_deposits(closed_sessions(conn, None));
         self.cancel_connection.cancel();
         self.connect_retries = None;
         self.connect_issue = None;
@@ -2826,7 +2830,10 @@ impl Core {
         self.phase = Phase::HoprRunning;
         self.sync_pix_deposit_hold();
         self.close_relayer_sidecar(&conn);
-        self.drop_held_deposits();
+        let can_resume = connection::up::Resume::try_from(&conn).is_ok();
+        let paid = self.paid_pseudonym(&conn).or(conn.unoffered_paid_pseudonym);
+        let carried_over = if can_resume { paid } else { None };
+        self.cancel_session_deposits(closed_sessions(&conn, carried_over));
         self.cancel_connection.cancel();
         self.connection_generation += 1;
         self.cancel_connection = self.cancel_on_shutdown.child_token();
@@ -3091,6 +3098,19 @@ fn nerd_stats_telemetry() -> Option<String> {
             None
         }
     }
+}
+
+/// The sessions paying for `conn` that the next attempt does not take over.
+fn closed_sessions(conn: &connection::up::Up, carried_over: Option<HoprPseudonym>) -> Vec<HoprPseudonym> {
+    let main = conn
+        .ping_session
+        .as_ref()
+        .and_then(|(_, session)| session.active_clients.first())
+        .and_then(|id| HoprPseudonym::from_hex(id).ok());
+    main.into_iter()
+        .chain(conn.unoffered_paid_pseudonym)
+        .filter(|session| Some(*session) != carried_over)
+        .collect()
 }
 
 /// The armed killswitch blocks every relayer route but the attempt's side-car, so deposits wait for it.
@@ -3881,6 +3901,26 @@ mod tests {
 
         let resume = core.resume.take().expect("key kept");
         assert_eq!(resume.paid_pseudonym, None);
+    }
+
+    #[test]
+    fn a_closed_connection_cancels_every_session_it_paid_for_but_the_carried_one() {
+        use edgli::hopr_lib::api::types::crypto_random::Randomizable;
+        let main = HoprPseudonym::random();
+        let unoffered = HoprPseudonym::random();
+        let mut conn = connected_with_key("exit");
+        conn.ping_session = Some((
+            connection::up::SessionKind::Ping,
+            SessionClientMetadata {
+                active_clients: vec![main.to_string()],
+                ..session_metadata()
+            },
+        ));
+        conn.unoffered_paid_pseudonym = Some(unoffered);
+
+        assert_eq!(closed_sessions(&conn, None), vec![main, unoffered]);
+        assert_eq!(closed_sessions(&conn, Some(main)), vec![unoffered]);
+        assert_eq!(closed_sessions(&conn, Some(unoffered)), vec![main]);
     }
 
     #[test]
