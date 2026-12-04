@@ -679,6 +679,9 @@ const PING_FAILURES_BEFORE_GIVING_UP: u32 = 5;
 /// Paces the payment checks while the exit holds the handshake or the pings.
 const PAYMENT_WAIT_INTERVAL: Duration = Duration::from_secs(1);
 
+/// WireGuard's own handshake give-up (`REKEY_ATTEMPT_TIME`), which persistent keepalive disables in NepTUN.
+const HANDSHAKE_DEADLINE: Duration = Duration::from_secs(90);
+
 /// Waits for the first WireGuard handshake, then pings until the exit serves the session; failures only count while the exit is not just awaiting its deposit.
 async fn await_exit_serving(
     chunks: &PixChunks,
@@ -692,7 +695,8 @@ async fn await_exit_serving(
     let mut reported_wait = false;
     let mut held = false;
 
-    // Echoes sent before the handshake leave on a session the exit can't decrypt; a dead path ends via the pump's expiry.
+    // Pre-handshake echoes can't be decrypted; NepTUN retries the handshake forever, so only the deadline ends a dead path.
+    let mut silent_since = time::Instant::now();
     loop {
         // Checking only after a round keeps a handshake the exit didn't hold from counting as a payment wait.
         tokio::select! {
@@ -705,6 +709,14 @@ async fn await_exit_serving(
         let awaiting_payment = chunks.awaiting_payment(session_id);
         let exit_talking = keep_alives.talking(chunks.surbs_consumed(session_id), Instant::now());
         let payment_hold = awaiting_payment && exit_talking;
+        if payment_hold {
+            silent_since = time::Instant::now();
+        } else if silent_since.elapsed() >= HANDSHAKE_DEADLINE {
+            return Err(Error::Ping(format!(
+                "no WireGuard handshake within {}s",
+                HANDSHAKE_DEADLINE.as_secs()
+            )));
+        }
         if payment_hold && !held {
             held = true;
             reported_wait = true;
@@ -814,6 +826,24 @@ mod tests {
         let _ = resp.send(Ok(rtt));
         assert_eq!(serving.await??, rtt);
         Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_handshake_that_never_comes_ends_the_wait() {
+        let (results_sender, mut results) = mpsc::channel(16);
+        let serving = tokio::spawn(async move {
+            let options = ping::Options::default();
+            let handshake_done = CancellationToken::new();
+            await_exit_serving(&PixChunks::default(), "s1", &options, &handshake_done, &results_sender).await
+        });
+
+        time::sleep(HANDSHAKE_DEADLINE - PAYMENT_WAIT_INTERVAL * 2).await;
+        assert!(!serving.is_finished());
+
+        // Bounded, since a paused clock auto-advances to whatever deadline the wait has.
+        let ended = time::timeout(PAYMENT_WAIT_INTERVAL * 3, serving).await;
+        assert!(matches!(ended, Ok(Ok(Err(Error::Ping(_))))));
+        assert!(results.try_recv().is_err(), "no ping without a handshake");
     }
 
     #[test]
