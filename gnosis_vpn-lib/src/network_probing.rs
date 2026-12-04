@@ -51,6 +51,8 @@ pub(crate) struct Inputs {
     pub selectable: Vec<ExitKey>,
     /// Some selectable exit is ready, see [`is_ready`].
     pub any_ready: bool,
+    /// The exit an open probe session targets.
+    pub probed: Option<ExitKey>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -165,7 +167,7 @@ impl NetworkProbing {
         (self.level, reason)
     }
 
-    /// Recent exits first, the rest of the slots rotate through every other selectable exit.
+    /// The probed exit and recent exits first, the rest of the slots rotate through every other selectable exit.
     fn focus(&mut self, inputs: &Inputs, now: Instant) -> Vec<ExitKey> {
         let connected = match inputs.activity {
             Activity::Connecting(target) | Activity::Degraded(target) => return vec![target],
@@ -173,12 +175,13 @@ impl NetworkProbing {
             Activity::Idle => None,
         };
         let eligible = |key: &ExitKey| inputs.selectable.contains(key) && Some(*key) != connected;
-        let mut focus: Vec<ExitKey> = self
-            .history
-            .iter()
+        let probed = inputs.probed.filter(|key| eligible(key));
+        let recent = self.history.iter().copied().filter(|key| Some(*key) != probed);
+        let mut focus: Vec<ExitKey> = probed
+            .into_iter()
+            .chain(recent)
             .filter(|key| eligible(key))
             .take(MAX_PINNED)
-            .copied()
             .collect();
         let free = MAX_FOCUS - focus.len();
         self.rotation.sync(&inputs.selectable);
@@ -345,6 +348,7 @@ mod tests {
             activity: Activity::Idle,
             selectable: keys(1..=3),
             any_ready,
+            probed: None,
         }
     }
 
@@ -505,6 +509,43 @@ mod tests {
         assert_eq!(plan.focus[..MAX_PINNED], keys(1..=5)[..]);
         let rotating = &plan.focus[MAX_PINNED..];
         assert!(rotating.iter().all(|k| !keys(1..=5).contains(k)), "{rotating:?}");
+    }
+
+    #[test]
+    fn focus_pins_the_probed_exit_first() {
+        let mut probing = NetworkProbing::new(keys(1..=6));
+        let inputs = Inputs {
+            selectable: keys(1..=20),
+            probed: Some(key(20)),
+            ..idle(false)
+        };
+        let plan = probing.decide(&inputs, Instant::now());
+        assert_eq!(plan.focus.len(), MAX_FOCUS);
+        assert_eq!(plan.focus[0], key(20));
+        assert_eq!(plan.focus[1..MAX_PINNED], keys(1..=4)[..]);
+        assert_eq!(plan.focus.iter().filter(|k| **k == key(20)).count(), 1);
+    }
+
+    #[test]
+    fn focus_lists_a_probed_recent_exit_once() {
+        let mut probing = NetworkProbing::new(keys(1..=3));
+        let inputs = Inputs {
+            probed: Some(key(2)),
+            ..idle(false)
+        };
+        let plan = probing.decide(&inputs, Instant::now());
+        assert_eq!(plan.focus, vec![key(2), key(1), key(3)]);
+    }
+
+    #[test]
+    fn focus_ignores_a_probed_exit_that_is_not_selectable() {
+        let mut probing = NetworkProbing::new(Vec::new());
+        let inputs = Inputs {
+            probed: Some(key(9)),
+            ..idle(false)
+        };
+        let plan = probing.decide(&inputs, Instant::now());
+        assert!(!plan.focus.contains(&key(9)));
     }
 
     #[test]
