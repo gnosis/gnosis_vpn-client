@@ -139,6 +139,14 @@ impl PixChunks {
         chunks
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_failed_deposit(session_id: &str) -> Self {
+        let chunks = Self::default();
+        chunks.record(session_id, 1, 1, "hopr_strategy_pix_deposits_failed_total 0\n");
+        chunks.surbs_consumed_with(session_id, "hopr_strategy_pix_deposits_failed_total 1\n");
+        chunks
+    }
+
     fn record(&self, session_id: &str, chunk_index: u32, chunk_bytes: u64, telemetry: &str) {
         tracing::debug!(%session_id, chunk_index, chunk_bytes, "exit asked for a PIX chunk");
         let mut ledger = self.ledger.lock().expect("pix chunks lock poisoned");

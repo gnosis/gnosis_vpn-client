@@ -21,6 +21,7 @@ use crate::connection::options::{Options, SurbParams, surb_config_for};
 use crate::core::runner::Results;
 use crate::event::RunnerToRoot;
 use crate::gvpn_client::{self, Registration};
+use crate::hopr::pix_chunks::PixChunks;
 use crate::hopr::types::{SessionClientMetadata, SplicedWgSession};
 use crate::hopr::{Hopr, HoprError};
 use crate::killswitch::TunnelAccess;
@@ -184,7 +185,7 @@ impl Runner {
         let interface = request_setup_tunnel(&registration, &self.wg_config, &results_sender).await?;
         let (engine, tun_reader, tun_writer) = prepare_pump(&wg, &registration, allowed_ips).await?;
         let pump_exited = CancellationToken::new();
-        self.spawn_pump_task(
+        let handshake_done = self.spawn_pump_task(
             engine,
             net_tx,
             net_rx,
@@ -200,7 +201,7 @@ impl Runner {
         };
         request_killswitch_lockdown(gateway_only, &results_sender).await?;
 
-        // 8. ping until the exit serves: under strict prepay the first answer confirms the payment; a closed session ends it
+        // 8. after the first WireGuard handshake, ping until the exit serves: under strict prepay the first answer confirms the payment; a closed session ends it
         let _ = results_sender.send(progress(Progress::Ping)).await;
         let main_session_id = session
             .active_clients
@@ -209,9 +210,10 @@ impl Runner {
             .ok_or_else(|| Error::Runtime("spliced wg session has no id".to_string()))?;
         let round_trip_time = pump_exited
             .run_until_cancelled(await_exit_serving(
-                &self.hopr,
+                self.hopr.pix_chunks(),
                 &main_session_id,
                 &self.options.ping_options,
+                &handshake_done,
                 &results_sender,
             ))
             .await
@@ -494,6 +496,7 @@ impl Runner {
     /// to tear down routing. A pump that exits on its own (WG session expiry, an
     /// endpoint closing, or a pump error) reports through the results channel so
     /// core reconnects immediately instead of waiting for a ping failure.
+    /// Returns a token cancelled at the first completed WireGuard handshake.
     fn spawn_pump_task<NS, NR>(
         &self,
         engine: wg_tunnel::WgTunnel,
@@ -502,7 +505,8 @@ impl Runner {
         tun: (wg_tunnel::TunWriter, wg_tunnel::TunReader),
         results_sender: &mpsc::Sender<Results>,
         pump_exited: CancellationToken,
-    ) where
+    ) -> CancellationToken
+    where
         NS: wg_tunnel::NetworkSender + 'static,
         NR: wg_tunnel::NetworkReceiver + 'static,
     {
@@ -510,6 +514,8 @@ impl Runner {
         let cancel = self.cancel.clone();
         let generation = self.generation;
         let results_sender = results_sender.clone();
+        let handshake_done = CancellationToken::new();
+        let pump_handshake_done = handshake_done.clone();
 
         // Forwards stats samples so `wg_tunnel` stays unaware of core's Results enum.
         // Cancellable: core awaits this tracker from its own Results handler, so a blocked send would never drain.
@@ -541,6 +547,7 @@ impl Runner {
                     tun_writer,
                     tun_reader,
                     sample_tx,
+                    pump_handshake_done,
                 ))
                 .await;
             // Owned out here: cancellation drops `run`, and this awaited close goes through the guard, so its later drop is a no-op.
@@ -566,6 +573,7 @@ impl Runner {
                 }
             }
         });
+        handshake_done
     }
 }
 
@@ -651,21 +659,58 @@ async fn request_ping(
 /// Failed pings a dead path gets, as before the payment wait existed.
 const PING_FAILURES_BEFORE_GIVING_UP: u32 = 5;
 
-/// Paces the pings of a payment wait whose failures return before the ping timeout.
-const PAYMENT_WAIT_PING_INTERVAL: Duration = Duration::from_secs(1);
+/// Paces the payment checks while the exit holds the handshake or the pings.
+const PAYMENT_WAIT_INTERVAL: Duration = Duration::from_secs(1);
 
-/// Pings until the exit serves the session; failures only count while the exit is not just awaiting its deposit.
+/// WireGuard's own handshake give-up (`REKEY_ATTEMPT_TIME`), which persistent keepalive disables in NepTUN.
+const HANDSHAKE_DEADLINE: Duration = Duration::from_secs(90);
+
+/// Waits for the first WireGuard handshake, then pings until the exit serves the session; failures only count while the exit is not just awaiting its deposit.
 async fn await_exit_serving(
-    hopr: &Hopr,
+    chunks: &PixChunks,
     session_id: &str,
     options: &ping::Options,
+    handshake_done: &CancellationToken,
     results_sender: &mpsc::Sender<Results>,
 ) -> Result<Duration, Error> {
-    let chunks = hopr.pix_chunks();
     let mut keep_alives = ExitKeepAlives::default();
     let mut failures = 0;
     let mut reported_wait = false;
     let mut held = false;
+
+    // Pre-handshake echoes can't be decrypted; NepTUN retries the handshake forever, so only the deadline ends a dead path.
+    let mut silent_since = time::Instant::now();
+    let waiting_since = time::Instant::now();
+    loop {
+        // Checking only after a round keeps a handshake the exit didn't hold from counting as a payment wait.
+        tokio::select! {
+            _ = handshake_done.cancelled() => break,
+            _ = time::sleep(PAYMENT_WAIT_INTERVAL) => {}
+        }
+        // A non-strict exit may still answer, so a deposit outcome waits out the grace a ping used to get.
+        let past_ping_grace = waiting_since.elapsed() >= options.timeout;
+        if past_ping_grace && let (Some(unpaid), _) = chunks.payment_outcome(session_id) {
+            return Err(Error::Payment(unpaid));
+        }
+        let awaiting_payment = chunks.awaiting_payment(session_id);
+        let exit_talking = keep_alives.talking(chunks.surbs_consumed(session_id), Instant::now());
+        let payment_hold = awaiting_payment && exit_talking;
+        if payment_hold {
+            silent_since = time::Instant::now();
+        } else if silent_since.elapsed() >= HANDSHAKE_DEADLINE {
+            return Err(Error::Ping(format!(
+                "no WireGuard handshake within {}s",
+                HANDSHAKE_DEADLINE.as_secs()
+            )));
+        }
+        if payment_hold && !held {
+            held = true;
+            reported_wait = true;
+            tracing::info!(%session_id, "exit holds the handshake until it confirms the payment");
+            let _ = results_sender.send(progress(Progress::AwaitingPayment)).await;
+        }
+    }
+
     loop {
         let error = match request_ping(options, 0, results_sender).await {
             Ok(rtt) => {
@@ -690,7 +735,7 @@ async fn await_exit_serving(
                 let _ = results_sender.send(progress(Progress::AwaitingPayment)).await;
                 reported_wait = true;
             }
-            time::sleep(PAYMENT_WAIT_PING_INTERVAL).await;
+            time::sleep(PAYMENT_WAIT_INTERVAL).await;
             continue;
         }
         // The setback below re-raises the issue, so a resumed wait must report itself again.
@@ -742,6 +787,70 @@ fn progress(progress: Progress) -> Results {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hopr::pix_chunks::Deposit;
+
+    #[tokio::test(start_paused = true)]
+    async fn pings_start_only_after_the_handshake() -> anyhow::Result<()> {
+        let (results_sender, mut results) = mpsc::channel(16);
+        let handshake_done = CancellationToken::new();
+        let serving = tokio::spawn({
+            let handshake_done = handshake_done.clone();
+            async move {
+                let options = ping::Options::default();
+                await_exit_serving(&PixChunks::default(), "s1", &options, &handshake_done, &results_sender).await
+            }
+        });
+
+        time::sleep(PAYMENT_WAIT_INTERVAL * 5).await;
+        assert!(results.try_recv().is_err(), "no ping before the handshake");
+        assert!(!serving.is_finished());
+
+        handshake_done.cancel();
+        let Some(Results::ConnectionRequestToRoot(RunnerToRoot::Ping { resp, .. })) = results.recv().await else {
+            anyhow::bail!("expected a ping request after the handshake");
+        };
+        let rtt = Duration::from_millis(42);
+        let _ = resp.send(Ok(rtt));
+        assert_eq!(serving.await??, rtt);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_handshake_that_never_comes_ends_the_wait() {
+        let (results_sender, mut results) = mpsc::channel(16);
+        let serving = tokio::spawn(async move {
+            let options = ping::Options::default();
+            let handshake_done = CancellationToken::new();
+            await_exit_serving(&PixChunks::default(), "s1", &options, &handshake_done, &results_sender).await
+        });
+
+        time::sleep(HANDSHAKE_DEADLINE - PAYMENT_WAIT_INTERVAL * 2).await;
+        assert!(!serving.is_finished());
+
+        // Bounded, since a paused clock auto-advances to whatever deadline the wait has.
+        let ended = time::timeout(PAYMENT_WAIT_INTERVAL * 3, serving).await;
+        assert!(matches!(ended, Ok(Ok(Err(Error::Ping(_))))));
+        assert!(results.try_recv().is_err(), "no ping without a handshake");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_deposit_waits_out_the_ping_grace() {
+        let (results_sender, _results) = mpsc::channel(16);
+        let options = ping::Options::default();
+        let grace = options.timeout;
+        let serving = tokio::spawn(async move {
+            let handshake_done = CancellationToken::new();
+            let chunks = PixChunks::with_failed_deposit("s1");
+            await_exit_serving(&chunks, "s1", &options, &handshake_done, &results_sender).await
+        });
+
+        time::sleep(grace - PAYMENT_WAIT_INTERVAL * 2).await;
+        assert!(!serving.is_finished());
+
+        // Bounded, since a paused clock auto-advances to whatever deadline the wait has.
+        let ended = time::timeout(PAYMENT_WAIT_INTERVAL * 3, serving).await;
+        assert!(matches!(ended, Ok(Ok(Err(Error::Payment(Deposit::Failed))))));
+    }
 
     #[test]
     fn exit_keep_alives_count_as_talking_until_they_stop_for_the_stall_threshold() {
