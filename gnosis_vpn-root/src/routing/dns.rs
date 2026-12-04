@@ -26,15 +26,20 @@ pub enum Mechanism {
     StaticFile,
     /// Supplemental resolver in the dynamic store via `scutil` (macOS).
     Scutil,
+    /// Session-owned temporary macOS resolver; no startup sweep needed.
+    TemporaryMacos,
 }
 
 /// What [`set`] put in place: the mechanism [`restore`] reverses, plus the guard handing `/etc/resolv.conf` back.
 pub struct Diversion {
     pub(super) mechanism: Mechanism,
+    #[cfg(target_os = "macos")]
+    pub(super) session: TemporaryDnsGuard,
     #[cfg(target_os = "linux")]
     pub(super) resolv_conf: Option<resolv_conf::Managed>,
 }
 
+#[cfg(target_os = "linux")]
 impl Diversion {
     /// A mechanism reversed by command, with no file of ours to hand back.
     fn by_command(mechanism: Mechanism) -> Self {
@@ -142,51 +147,17 @@ fn resolvconf_del_args(interface: &str) -> [&str; 2] {
     ["-d", interface]
 }
 
-/// scutil script registering a supplemental resolver in the dynamic store keyed by
-/// the tunnel interface (mirrors wg-quick).
-#[cfg(any(target_os = "macos", test))]
-fn scutil_set_script(interface: &str, servers: &[&str]) -> String {
-    format!(
-        "open\nd.init\nd.add ServerAddresses * {}\nd.add SupplementalMatchDomains * \"\"\nd.add SupplementalMatchOrders * # 1\nset State:/Network/Service/{}/DNS\nquit\n",
-        servers.join(" "),
-        interface
-    )
-}
-
 /// scutil script removing the supplemental resolver registered by
-/// [`scutil_set_script`].
+/// the legacy persistent registration.
 #[cfg(any(target_os = "macos", test))]
 fn scutil_remove_script(interface: &str) -> String {
     format!("open\nremove State:/Network/Service/{interface}/DNS\nquit\n")
 }
 
-/// scutil script printing the resolver stored by [`scutil_set_script`].
+/// scutil script inspecting a legacy persistent resolver.
 #[cfg(any(target_os = "macos", test))]
 fn scutil_show_script(interface: &str) -> String {
     format!("open\nshow State:/Network/Service/{interface}/DNS\nquit\n")
-}
-
-/// The `ServerAddresses` array entries in scutil's `show` output.
-#[cfg(any(target_os = "macos", test))]
-fn scutil_server_addresses(show_output: &str) -> Vec<&str> {
-    let mut addresses = Vec::new();
-    let mut in_array = false;
-    for line in show_output.lines().map(str::trim) {
-        if line.starts_with("ServerAddresses : <array>") {
-            in_array = true;
-            continue;
-        }
-        if !in_array {
-            continue;
-        }
-        if line == "}" {
-            break;
-        }
-        if let Some((_index, address)) = line.split_once(" : ") {
-            addresses.push(address);
-        }
-    }
-    addresses
 }
 
 /// Run a command to completion, logging (never returning) failures. Reports whether
@@ -388,38 +359,130 @@ async fn restore_linux(interface: &str, mechanism: Mechanism) -> bool {
             run("resolvconf -d", cmd).await
         }
         Mechanism::StaticFile => resolv_conf::restore_backup(),
-        Mechanism::Scutil => {
+        Mechanism::Scutil | Mechanism::TemporaryMacos => {
             tracing::warn!("recorded DNS mechanism scutil does not apply on Linux (skipping restore)");
             false
         }
     }
 }
 
+// Keep the non-Send Core Foundation session on its owning thread.
+#[cfg(target_os = "macos")]
+pub(super) struct TemporaryDnsGuard {
+    stop: Option<std::sync::mpsc::Sender<()>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for TemporaryDnsGuard {
+    fn drop(&mut self) {
+        drop(self.stop.take());
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn temporary_dns_key(interface: &str) -> String {
+    // Keep the service-key shape used by the existing macOS resolver setup.
+    // The temporary-value session owns this key, and AddTemporaryValue refuses
+    // to overwrite an existing entry (including one belonging to another client).
+    format!("State:/Network/Service/{interface}/DNS")
+}
+
+#[cfg(target_os = "macos")]
+fn register_temporary_dns(
+    interface: &str,
+    servers: &[String],
+    ready: tokio::sync::oneshot::Sender<Result<(), String>>,
+    stop: std::sync::mpsc::Receiver<()>,
+) {
+    use core_foundation::{
+        array::CFArray, base::TCFType, dictionary::CFDictionary, number::CFNumber, string::CFString,
+    };
+    use core_foundation_sys::base::CFRelease;
+    use system_configuration_sys::dynamic_store::{SCDynamicStoreAddTemporaryValue, SCDynamicStoreCreate};
+
+    let name = CFString::new("Gnosis VPN DNS");
+    // SAFETY: valid CFString; default allocator, no callback or context.
+    let store =
+        unsafe { SCDynamicStoreCreate(std::ptr::null(), name.as_concrete_TypeRef(), None, std::ptr::null_mut()) };
+    if store.is_null() {
+        let _ = ready.send(Err("cannot create DNS dynamic-store session".into()));
+        return;
+    }
+    struct Session(system_configuration_sys::dynamic_store::SCDynamicStoreRef);
+    impl Drop for Session {
+        fn drop(&mut self) {
+            // SAFETY: owns the non-null reference returned by Create.
+            unsafe { CFRelease(self.0.cast()) };
+        }
+    }
+    let session = Session(store);
+    let key = CFString::new(&temporary_dns_key(interface));
+    let addresses: Vec<_> = servers.iter().map(|s| CFString::new(s)).collect();
+    let values = CFDictionary::from_CFType_pairs(&[
+        (
+            CFString::new("ServerAddresses"),
+            CFArray::from_CFTypes(&addresses).as_CFType(),
+        ),
+        (
+            CFString::new("SupplementalMatchDomains"),
+            CFArray::from_CFTypes(&[CFString::new("")]).as_CFType(),
+        ),
+        (
+            CFString::new("SupplementalMatchOrders"),
+            CFArray::from_CFTypes(&[CFNumber::from(1i32)]).as_CFType(),
+        ),
+    ]);
+    // SAFETY: all references remain valid for the call. Add refuses existing keys.
+    let added =
+        unsafe { SCDynamicStoreAddTemporaryValue(session.0, key.as_concrete_TypeRef(), values.as_CFTypeRef()) } != 0;
+    if !added {
+        let _ = ready.send(Err("cannot add temporary DNS resolver (key may already exist)".into()));
+        return;
+    }
+    if ready.send(Ok(())).is_ok() {
+        let _ = stop.recv();
+    }
+    // Closing the owning session removes the temporary value, including on process death.
+}
+
 #[cfg(target_os = "macos")]
 async fn set_macos(interface: &str, servers: &[&str]) -> Result<Diversion, Error> {
-    // Mirror wg-quick: register a supplemental resolver in the dynamic store keyed
-    // by the tunnel interface. Removed on restore.
-    let set_output = run_scutil(&scutil_set_script(interface, servers))
+    let (stop, receiver) = std::sync::mpsc::channel();
+    let (ready, result) = tokio::sync::oneshot::channel();
+    let interface = interface.to_owned();
+    let servers = servers.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+    let thread = std::thread::Builder::new()
+        .name("gnosis-dns".into())
+        .spawn(move || register_temporary_dns(&interface, &servers, ready, receiver))
+        .map_err(|e| Error::Dns(e.to_string()))?;
+    let session = TemporaryDnsGuard {
+        stop: Some(stop),
+        thread: Some(thread),
+    };
+    result
         .await
-        .unwrap_or_default();
-    // scutil exits 0 even when `set` is denied, so only the stored key proves the resolver took effect.
-    let show_output = run_scutil(&scutil_show_script(interface)).await.unwrap_or_default();
-    let stored = scutil_server_addresses(&show_output);
-    let took_effect = servers.iter().all(|server| stored.contains(server));
-    if !took_effect {
-        run_scutil(&scutil_remove_script(interface)).await;
-        return Err(Error::Dns(format!(
-            "scutil did not store the resolvers: {}",
-            set_output.trim()
-        )));
-    }
-    Ok(Diversion::by_command(Mechanism::Scutil))
+        .map_err(|e| Error::Dns(e.to_string()))?
+        .map_err(Error::Dns)?;
+    Ok(Diversion {
+        mechanism: Mechanism::TemporaryMacos,
+        session,
+    })
 }
 
 #[cfg(target_os = "macos")]
 async fn restore_macos(interface: &str, mechanism: Mechanism) -> bool {
     match mechanism {
-        Mechanism::Scutil => run_scutil(&scutil_remove_script(interface)).await.is_some(),
+        Mechanism::TemporaryMacos => true, // The owning session has already closed.
+        Mechanism::Scutil => {
+            run_scutil(&scutil_remove_script(interface)).await;
+            run_scutil(&scutil_show_script(interface))
+                .await
+                .is_some_and(|output| output.contains("No such key"))
+        }
         Mechanism::Resolvectl | Mechanism::Resolvconf | Mechanism::StaticFile => {
             tracing::warn!(
                 ?mechanism,
@@ -539,10 +602,6 @@ mod tests {
     #[test]
     fn scutil_scripts_target_the_interface_service_key() {
         assert_eq!(
-            scutil_set_script("utun8", &["1.1.1.1", "8.8.8.8"]),
-            "open\nd.init\nd.add ServerAddresses * 1.1.1.1 8.8.8.8\nd.add SupplementalMatchDomains * \"\"\nd.add SupplementalMatchOrders * # 1\nset State:/Network/Service/utun8/DNS\nquit\n"
-        );
-        assert_eq!(
             scutil_remove_script("utun8"),
             "open\nremove State:/Network/Service/utun8/DNS\nquit\n"
         );
@@ -552,15 +611,10 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
-    fn scutil_server_addresses_reads_only_the_server_array() {
-        let shown = "<dictionary> {\n  SearchDomains : <array> {\n    0 : fritz.box\n  }\n  ServerAddresses : <array> {\n    0 : 10.128.0.1\n    1 : 10.128.0.2\n  }\n  __FLAGS__ : 2\n}\n";
-        assert_eq!(scutil_server_addresses(shown), ["10.128.0.1", "10.128.0.2"]);
-    }
-
-    #[test]
-    fn scutil_server_addresses_of_a_missing_key_is_empty() {
-        assert!(scutil_server_addresses("  No such key\n").is_empty());
+    fn temporary_key_matches_the_tunnel_service_key() {
+        assert_eq!(temporary_dns_key("utun8"), "State:/Network/Service/utun8/DNS");
     }
 }
 
