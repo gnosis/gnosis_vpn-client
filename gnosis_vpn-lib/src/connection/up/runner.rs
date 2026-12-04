@@ -680,13 +680,16 @@ async fn await_exit_serving(
 
     // Pre-handshake echoes can't be decrypted; NepTUN retries the handshake forever, so only the deadline ends a dead path.
     let mut silent_since = time::Instant::now();
+    let waiting_since = time::Instant::now();
     loop {
         // Checking only after a round keeps a handshake the exit didn't hold from counting as a payment wait.
         tokio::select! {
             _ = handshake_done.cancelled() => break,
             _ = time::sleep(PAYMENT_WAIT_INTERVAL) => {}
         }
-        if let (Some(unpaid), _) = chunks.payment_outcome(session_id) {
+        // A non-strict exit may still answer, so a deposit outcome waits out the grace a ping used to get.
+        let past_ping_grace = waiting_since.elapsed() >= options.timeout;
+        if past_ping_grace && let (Some(unpaid), _) = chunks.payment_outcome(session_id) {
             return Err(Error::Payment(unpaid));
         }
         let awaiting_payment = chunks.awaiting_payment(session_id);
@@ -784,6 +787,7 @@ fn progress(progress: Progress) -> Results {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hopr::pix_chunks::Deposit;
 
     #[tokio::test(start_paused = true)]
     async fn pings_start_only_after_the_handshake() -> anyhow::Result<()> {
@@ -827,6 +831,25 @@ mod tests {
         let ended = time::timeout(PAYMENT_WAIT_INTERVAL * 3, serving).await;
         assert!(matches!(ended, Ok(Ok(Err(Error::Ping(_))))));
         assert!(results.try_recv().is_err(), "no ping without a handshake");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_deposit_waits_out_the_ping_grace() {
+        let (results_sender, _results) = mpsc::channel(16);
+        let options = ping::Options::default();
+        let grace = options.timeout;
+        let serving = tokio::spawn(async move {
+            let handshake_done = CancellationToken::new();
+            let chunks = PixChunks::with_failed_deposit("s1");
+            await_exit_serving(&chunks, "s1", &options, &handshake_done, &results_sender).await
+        });
+
+        time::sleep(grace - PAYMENT_WAIT_INTERVAL * 2).await;
+        assert!(!serving.is_finished());
+
+        // Bounded, since a paused clock auto-advances to whatever deadline the wait has.
+        let ended = time::timeout(PAYMENT_WAIT_INTERVAL * 3, serving).await;
+        assert!(matches!(ended, Ok(Ok(Err(Error::Payment(Deposit::Failed))))));
     }
 
     #[test]
