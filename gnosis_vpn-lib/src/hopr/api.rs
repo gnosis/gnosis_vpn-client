@@ -37,7 +37,7 @@ use std::{
     net::{Ipv4Addr, SocketAddr},
     path::PathBuf,
     sync::Arc,
-    time::SystemTime,
+    time::{Duration, SystemTime},
 };
 
 use crate::peer::Peer;
@@ -50,8 +50,11 @@ use crate::{
         types::{SessionClientMetadata, SplicedWgSession},
     },
     info::Info,
-    wire,
+    remote_data, wire,
 };
+
+/// Bounded, since a resolver behind the armed killswitch never answers.
+const PEER_HOST_RESOLVE_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// The packet payload size hopr-strategy converts a data capacity with.
 struct PacketPayload;
@@ -577,13 +580,14 @@ impl Hopr {
         let mut peers = HashMap::new();
         while let Some(entry) = stream.next().await {
             let ipv4_addrs = extract_ipv4_addrs(entry.get_multiaddrs());
-            if !ipv4_addrs.is_empty() {
-                peers.insert(entry.chain_addr, Peer::new(entry.chain_addr, ipv4_addrs));
+            let hosts = extract_dns_hosts(entry.get_multiaddrs());
+            if !ipv4_addrs.is_empty() || !hosts.is_empty() {
+                peers.insert(entry.chain_addr, Peer::new(entry.chain_addr, ipv4_addrs, hosts));
             }
         }
         tracing::debug!(
             peers = %peers.iter()
-                .map(|(addr, p)| format!("{addr}:{:?}", p.ipv4_addrs))
+                .map(|(addr, p)| format!("{addr}:{:?}{:?}", p.ipv4_addrs, p.hosts))
                 .collect::<Vec<_>>()
                 .join(" "),
             "announced peers"
@@ -845,6 +849,34 @@ fn extract_ipv4_addrs(multiaddrs: &[multiaddr::Multiaddr]) -> Vec<Ipv4Addr> {
         .collect()
 }
 
+/// Hostnames a peer announced in place of an IPv4 literal: `/dns4/` and the family-agnostic `/dns/`.
+fn extract_dns_hosts(multiaddrs: &[multiaddr::Multiaddr]) -> BTreeSet<String> {
+    multiaddrs
+        .iter()
+        .flat_map(|addr| addr.iter())
+        .filter_map(|protocol| match protocol {
+            multiaddr::Protocol::Dns4(host) | multiaddr::Protocol::Dns(host) => Some(host.into_owned()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The announced host's addresses that may carry a WAN bypass route; none when the lookup fails.
+pub(crate) async fn resolve_peer_host(host: &str) -> Option<Vec<Ipv4Addr>> {
+    match remote_data::resolve_ipv4(host, 0, PEER_HOST_RESOLVE_TIMEOUT).await {
+        Ok(ipv4_addrs) => Some(
+            ipv4_addrs
+                .into_iter()
+                .filter(|ipv4| is_bypass_routable(*ipv4))
+                .collect(),
+        ),
+        Err(error) => {
+            tracing::warn!(%host, %error, "announced peer host not resolvable");
+            None
+        }
+    }
+}
+
 /// Every kept address becomes a WAN host route, e.g. an announced `127.0.0.1` would break loopback.
 fn is_bypass_routable(ipv4: Ipv4Addr) -> bool {
     let octets = ipv4.octets();
@@ -890,6 +922,27 @@ mod tests {
         let addrs = vec![multiaddr("/dns4/example.com/tcp/9091")];
         let result = extract_ipv4_addrs(&addrs);
         assert!(result.is_empty());
+    }
+
+    #[test]
+    fn extract_dns_hosts_takes_dns4_and_dns_but_no_other_names() {
+        let addrs = vec![
+            multiaddr("/dns4/node.example.com/tcp/9091"),
+            multiaddr("/dns/any.example.com/udp/9091"),
+            multiaddr("/dns4/node.example.com/udp/9091"),
+            multiaddr("/dns6/v6.example.com/tcp/9091"),
+            multiaddr("/ip4/1.2.3.4/tcp/9091"),
+        ];
+        let hosts: Vec<String> = extract_dns_hosts(&addrs).into_iter().collect();
+        assert_eq!(
+            hosts,
+            vec!["any.example.com".to_string(), "node.example.com".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_peer_host_drops_addresses_that_must_not_be_routed() {
+        assert_eq!(resolve_peer_host("localhost").await, Some(vec![]));
     }
 
     #[test]

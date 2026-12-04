@@ -10,6 +10,7 @@ use tokio::fs;
 use tokio::io::AsyncWriteExt;
 use url::Url;
 
+use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -47,6 +48,8 @@ pub struct SpawnParams {
     blokli_url: Url,
     /// Set while root's killswitch blocks DNS: the address the previous worker used.
     pinned_blokli_ip: Option<Ipv4Addr>,
+    /// Set while root's killswitch blocks DNS: what announced peer hostnames resolved to for the previous worker.
+    pinned_peer_hosts: BTreeMap<String, Vec<Ipv4Addr>>,
     user_dirs: UserDirs,
 }
 
@@ -59,6 +62,7 @@ pub struct WorkerParams {
     blokli_ip: Ipv4Addr,
     /// The killswitch was armed when this worker spawned, so DNS stays blocked.
     spawned_armed: bool,
+    pinned_peer_hosts: BTreeMap<String, Vec<Ipv4Addr>>,
     user_dirs: UserDirs,
     /// Blokli's `chainInfo.network`; it keys identity, safe cache and PIX state.
     network: String,
@@ -74,13 +78,6 @@ enum NetworkLookupError {
     RemoteData(#[from] remote_data::Error),
     #[error(transparent)]
     NetworkName(#[from] InvalidNetworkName),
-}
-
-/// Bounded, since a resolver behind a blocking firewall never answers.
-async fn resolve_blokli_ips(url: &Url, timeout: Duration) -> Result<Vec<Ipv4Addr>, remote_data::Error> {
-    tokio::time::timeout(timeout, remote_data::resolve_blokli_ips(url))
-        .await
-        .map_err(|_| remote_data::Error::ResolveTimeout)?
 }
 
 impl NetworkLookupError {
@@ -106,14 +103,23 @@ impl SpawnParams {
             allow_experimental: allow.experimental,
             blokli_url,
             pinned_blokli_ip,
+            pinned_peer_hosts: BTreeMap::new(),
             user_dirs,
         }
     }
 
-    /// Root lifted the killswitch, so DNS works again and the pin would only hide a move.
+    pub fn with_pinned_peer_hosts(self, pinned_peer_hosts: BTreeMap<String, Vec<Ipv4Addr>>) -> Self {
+        Self {
+            pinned_peer_hosts,
+            ..self
+        }
+    }
+
+    /// Root lifted the killswitch, so DNS works again and the pins would only hide a move.
     pub fn without_pin(self) -> Self {
         Self {
             pinned_blokli_ip: None,
+            pinned_peer_hosts: BTreeMap::new(),
             ..self
         }
     }
@@ -150,7 +156,7 @@ impl SpawnParams {
         let blokli_ip = match self.pinned_blokli_ip {
             Some(pinned) => pinned,
             None => {
-                let ips = resolve_blokli_ips(&self.blokli_url, resolve_timeout).await?;
+                let ips = remote_data::resolve_blokli_ips(&self.blokli_url, resolve_timeout).await?;
                 ips.first().copied().ok_or(remote_data::Error::NoIpv4)?
             }
         };
@@ -170,6 +176,7 @@ impl WorkerParams {
             allow_experimental,
             blokli_url,
             pinned_blokli_ip,
+            pinned_peer_hosts,
             user_dirs,
         } = spawn;
         Ok(Self {
@@ -178,6 +185,7 @@ impl WorkerParams {
             blokli_url,
             blokli_ip,
             spawned_armed: pinned_blokli_ip.is_some(),
+            pinned_peer_hosts,
             user_dirs,
             network,
         })
@@ -301,9 +309,14 @@ impl WorkerParams {
         self.spawned_armed
     }
 
+    /// What the previous worker's peer hostnames resolved to, as this one cannot look them up while armed.
+    pub fn pinned_peer_hosts(&self) -> HashMap<String, Vec<Ipv4Addr>> {
+        self.pinned_peer_hosts.clone().into_iter().collect()
+    }
+
     /// Only meaningful while DNS is open; a failed lookup keeps the current address.
     pub async fn blokli_moved(&self, resolve_timeout: Duration) -> bool {
-        match resolve_blokli_ips(&self.blokli_url, resolve_timeout).await {
+        match remote_data::resolve_blokli_ips(&self.blokli_url, resolve_timeout).await {
             Ok(ips) if ips.is_empty() || ips.contains(&self.blokli_ip) => false,
             Ok(ips) => {
                 tracing::info!(old = %self.blokli_ip, new = ?ips, "blokli address changed");
@@ -447,6 +460,23 @@ mod tests {
         let restored: SpawnParams = serde_json::from_str(&json).unwrap();
 
         assert_eq!(restored.pinned_blokli_ip, Some(BLOKLI_IP));
+    }
+
+    /// The peer host answers ride the same hop, and only while DNS is blocked.
+    #[test]
+    fn pinned_peer_hosts_survive_a_serde_roundtrip_until_the_pins_are_lifted() {
+        let hosts = BTreeMap::from([("relay.example.com".to_string(), vec![Ipv4Addr::new(79, 184, 15, 90)])]);
+        let spawn = spawn(
+            url("https://blokli.example.com/"),
+            dirs::user_dirs(std::path::Path::new("/tmp")),
+        )
+        .with_pinned_peer_hosts(hosts.clone());
+
+        let json = serde_json::to_string(&spawn).unwrap();
+        let restored: SpawnParams = serde_json::from_str(&json).unwrap();
+
+        assert_eq!(restored.pinned_peer_hosts, hosts);
+        assert!(restored.without_pin().pinned_peer_hosts.is_empty());
     }
 
     #[test]

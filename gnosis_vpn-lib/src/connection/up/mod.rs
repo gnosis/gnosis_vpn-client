@@ -35,7 +35,6 @@ pub enum SessionKind {
 
 #[derive(Clone, Debug)]
 pub enum Progress {
-    PeerIps,
     /// Relayer calls now reach the Curvy relayer through this exit, outside the tunnel.
     RelayerSidecar(RelayerSidecarHandle),
     KillswitchLockdown,
@@ -643,7 +642,6 @@ impl Up {
                 // The runner offers the pseudonym next; refused or not, it gets only this one try.
                 self.unoffered_paid_pseudonym = None;
             }
-            Progress::PeerIps => self.phase = (now, Phase::GatherPeerIps),
             Progress::RelayerSidecar(sidecar) => self.relayer_sidecar = Some(sidecar),
             Progress::KillswitchLockdown => self.phase = (now, Phase::KillswitchLockdown),
             Progress::StaticWgTunnel(session) => {
@@ -676,7 +674,7 @@ impl Up {
             Some(PixPhase::Free) | None => None,
         };
         match (&self.phase.1, payment) {
-            (Phase::Init | Phase::GatherPeerIps, _) => ConnectStep::CheckingExit,
+            (Phase::Init, _) => ConnectStep::CheckingExit,
             (Phase::KillswitchLockdown | Phase::GeneratingWg | Phase::RegisterWg, _) => ConnectStep::Securing,
             (Phase::AwaitingPayment, payment) => ConnectStep::Paying {
                 payment: payment.unwrap_or(PaymentProgress::Requested),
@@ -759,7 +757,6 @@ impl Display for Progress {
             Progress::WgGenerated(_) => write!(f, "WireGuard keypair generated"),
             Progress::RegisterWg => write!(f, "Registering WireGuard public key"),
             Progress::OpenPing(_) => write!(f, "Opening main connection"),
-            Progress::PeerIps => write!(f, "Retrieving peer IPs"),
             Progress::RelayerSidecar(sidecar) => write!(f, "Relayer side-car {} open", sidecar.number),
             Progress::KillswitchLockdown => write!(f, "Activating killswitch"),
             Progress::StaticWgTunnel(_) => write!(f, "Establishing static WireGuard tunnel"),
