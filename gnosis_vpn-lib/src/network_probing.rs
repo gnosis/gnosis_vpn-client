@@ -41,6 +41,8 @@ pub(crate) enum Activity {
     Idle,
     Connecting(ExitKey),
     Connected(ExitKey),
+    /// Connected, but the tunnel stalls: probe like a connect so a reconnect plans on fresh scores.
+    Degraded(ExitKey),
 }
 
 pub(crate) struct Inputs {
@@ -126,6 +128,7 @@ impl NetworkProbing {
         let (level, reason) = match inputs.activity {
             Activity::Connecting(_) => (ProbingLevel::Ultra, ProbingReason::Connecting),
             Activity::Connected(_) => (ProbingLevel::Low, ProbingReason::Connected),
+            Activity::Degraded(_) => (ProbingLevel::Ultra, ProbingReason::Connected),
             Activity::Idle => self.step(inputs.any_ready, now),
         };
         if inputs.activity != Activity::Idle {
@@ -167,7 +170,7 @@ impl NetworkProbing {
     /// The probed exit and recent exits first, the rest of the slots rotate through every other selectable exit.
     fn focus(&mut self, inputs: &Inputs, now: Instant) -> Vec<ExitKey> {
         let connected = match inputs.activity {
-            Activity::Connecting(target) => return vec![target],
+            Activity::Connecting(target) | Activity::Degraded(target) => return vec![target],
             Activity::Connected(key) => Some(key),
             Activity::Idle => None,
         };
@@ -450,6 +453,47 @@ mod tests {
         let (_, at) = run(&mut probing, &connected, at + secs(5), secs(300));
         assert_eq!(probing.decide(&idle(true), at + secs(5)).level, ProbingLevel::Low);
         assert_eq!(probing.decide(&idle(false), at + secs(10)).level, ProbingLevel::Medium);
+    }
+
+    #[test]
+    fn degraded_is_ultra_and_focuses_on_the_connected_exit_only() {
+        let mut probing = NetworkProbing::new(vec![key(2)]);
+        let inputs = Inputs {
+            activity: Activity::Degraded(key(1)),
+            ..idle(true)
+        };
+        let plan = probing.decide(&inputs, Instant::now());
+        assert_eq!(plan.level, ProbingLevel::Ultra);
+        assert_eq!(plan.reason, ProbingReason::Connected);
+        assert_eq!(plan.focus, vec![key(1)]);
+    }
+
+    #[test]
+    fn recovering_from_degraded_drops_back_to_low_at_once() {
+        let mut probing = NetworkProbing::new(Vec::new());
+        let start = Instant::now();
+        let degraded = Inputs {
+            activity: Activity::Degraded(key(1)),
+            ..idle(true)
+        };
+        let connected = Inputs {
+            activity: Activity::Connected(key(1)),
+            ..idle(true)
+        };
+        probing.decide(&degraded, start);
+        assert_eq!(probing.decide(&connected, start + secs(5)).level, ProbingLevel::Low);
+    }
+
+    #[test]
+    fn degraded_does_not_move_the_idle_staircase() {
+        let mut probing = NetworkProbing::new(Vec::new());
+        let (_, at) = run(&mut probing, &idle(true), Instant::now(), STEP_HOLD);
+        let degraded = Inputs {
+            activity: Activity::Degraded(key(1)),
+            ..idle(false)
+        };
+        let (_, at) = run(&mut probing, &degraded, at + secs(5), secs(60));
+        assert_eq!(probing.decide(&idle(true), at + secs(5)).level, ProbingLevel::Low);
     }
 
     #[test]
