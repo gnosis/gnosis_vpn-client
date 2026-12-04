@@ -315,7 +315,6 @@ impl Display for ConnectPhase {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         let text = match self {
             ConnectPhase::Init => "Init",
-            ConnectPhase::GatherPeerIps => "Retrieving peer IPs",
             ConnectPhase::KillswitchLockdown => "Activating killswitch",
             ConnectPhase::GeneratingWg => "Generating WireGuard keypairs",
             ConnectPhase::RegisterWg => "Registering WireGuard public key",
@@ -349,6 +348,7 @@ impl Display for ConnectIssue {
 impl Display for ConnectIssueKind {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
+            ConnectIssueKind::PeersUnavailable => write!(f, "peer list unavailable"),
             ConnectIssueKind::ExitUnreachable => write!(f, "exit unreachable"),
             ConnectIssueKind::PaymentRouteUnavailable => write!(f, "payment route unavailable"),
             ConnectIssueKind::RegistrationFailed { .. } => write!(f, "registration failed"),
