@@ -162,14 +162,14 @@ impl Runner {
                 &results_sender,
             )
             .await?;
-            tracing::info!(elapsed_ms = started.elapsed().as_millis(), "wg session open");
-            let _ = results_sender
-                .send(progress(Progress::MainSessionOpen(metadata.clone())))
-                .await;
             // Split now so the guard owns the write half from the open on: a failed sibling step must not leak the session.
             let (read_half, write_half) = tokio::io::split(hopr_session);
             let net_tx = wg_tunnel::SessionSender::new(wg_tunnel::CloseOnDrop::new(write_half));
             let net_rx = wg_tunnel::SessionReceiver::new(read_half);
+            tracing::info!(elapsed_ms = started.elapsed().as_millis(), "wg session open");
+            let _ = results_sender
+                .send(progress(Progress::MainSessionOpen(metadata.clone())))
+                .await;
             Ok((net_tx, net_rx, configurator, metadata))
         };
         let (registration, (net_tx, net_rx, configurator, session)) =
