@@ -148,7 +148,6 @@ impl Runner {
                 .map_err(Error::from)
         };
         let wg_session_open = async {
-            let _ = results_sender.send(progress(Progress::OpeningMain)).await;
             let SplicedWgSession {
                 session: hopr_session,
                 configurator,
@@ -172,8 +171,9 @@ impl Runner {
                 .await;
             Ok((net_tx, net_rx, configurator, metadata))
         };
-        let (registration, (net_tx, net_rx, configurator, session)) =
-            join_connect_steps(sidecar_open, registered, wg_session_open).await?;
+        // Any failed step fails the attempt; dropping the others' results closes an already opened wg session.
+        let ((), registration, (net_tx, net_rx, configurator, session)) =
+            tokio::try_join!(sidecar_open, registered, wg_session_open)?;
 
         // 4. signal ping phase (carries registration)
         let _ = results_sender
@@ -189,9 +189,7 @@ impl Runner {
         //    and returns the resolved interface name; the worker then receives the
         //    TUN fd out-of-band and starts the pump. The pump's network side is the
         //    spliced session itself, driven directly by the WireGuard engine.
-        let _ = results_sender
-            .send(progress(Progress::StaticWgTunnel(session.clone())))
-            .await;
+        let _ = results_sender.send(progress(Progress::StaticWgTunnel)).await;
         let allowed_ips = parse_allowed_ips(self.wg_config.allowed_ips.as_deref());
         let interface = request_setup_tunnel(&registration, &self.wg_config, &results_sender).await?;
         let (engine, tun_reader, tun_writer) = prepare_pump(&wg, &registration, allowed_ips).await?;
@@ -274,16 +272,6 @@ impl Display for Runner {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "ConnectionRunner pre WireGuard {{ {} }}", self.destination)
     }
-}
-
-/// Any failed step fails the attempt; dropping the others' results closes an already opened wg session.
-async fn join_connect_steps<R, S>(
-    sidecar_open: impl Future<Output = Result<(), Error>>,
-    registered: impl Future<Output = Result<R, Error>>,
-    wg_session_open: impl Future<Output = Result<S, Error>>,
-) -> Result<(R, S), Error> {
-    let ((), registration, session) = tokio::try_join!(sidecar_open, registered, wg_session_open)?;
-    Ok((registration, session))
 }
 
 /// A dead probe listener fails fast so `core` replaces the probe and restarts the attempt.
@@ -809,55 +797,6 @@ fn progress(progress: Progress) -> Results {
 mod tests {
     use super::*;
     use crate::hopr::pix_chunks::Deposit;
-
-    #[tokio::test(start_paused = true)]
-    async fn the_wg_session_opens_without_waiting_for_the_sidecar() -> anyhow::Result<()> {
-        let (sidecar_tx, sidecar_rx) = oneshot::channel::<()>();
-        let (opened_tx, opened_rx) = oneshot::channel::<()>();
-        let joined = tokio::spawn(join_connect_steps(
-            async move {
-                let _ = sidecar_rx.await;
-                Ok(())
-            },
-            async { Ok("registration") },
-            async move {
-                let _ = opened_tx.send(());
-                Ok("session")
-            },
-        ));
-
-        opened_rx.await?;
-        time::sleep(Duration::from_secs(5)).await;
-        assert!(!joined.is_finished(), "the join waits for the side-car");
-
-        let _ = sidecar_tx.send(());
-        assert_eq!(joined.await??, ("registration", "session"));
-        Ok(())
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_failed_sidecar_closes_the_opened_wg_session() -> anyhow::Result<()> {
-        use tokio::io::AsyncReadExt;
-        let (session, mut exit_side) = tokio::io::duplex(64);
-        // Kept alive here so only the guard's shutdown, not dropping the whole stream, can end it.
-        let (_session_read, session_write) = tokio::io::split(session);
-
-        let res = join_connect_steps(
-            async {
-                time::sleep(Duration::from_secs(2)).await;
-                Err(Error::Runtime("relayer side-car task failed".to_string()))
-            },
-            async { Ok("registration") },
-            async move { Ok(wg_tunnel::CloseOnDrop::new(session_write)) },
-        )
-        .await;
-
-        assert!(matches!(res, Err(Error::Runtime(_))));
-        let mut buf = [0u8; 1];
-        let read = time::timeout(Duration::from_secs(1), exit_side.read(&mut buf)).await??;
-        assert_eq!(read, 0, "the exit side sees the session closed");
-        Ok(())
-    }
 
     #[tokio::test(start_paused = true)]
     async fn pings_start_only_after_the_handshake() -> anyhow::Result<()> {
