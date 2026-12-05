@@ -107,7 +107,8 @@ impl Runner {
     }
 
     async fn run(&self, results_sender: mpsc::Sender<Results>) -> Result<SessionClientMetadata, Error> {
-        // 0. the relayer side-car first, alongside steps 1-4: the PIX deposit for the step 5 session goes through it
+        let started = Instant::now();
+        // 0. the relayer side-car first, alongside steps 1-3: the PIX deposit for the step 3 session goes through it
         let sidecar = AbortOnDropHandle::new(tokio::spawn(open_relayer_sidecar(
             self.hopr.clone(),
             self.destination.clone(),
@@ -115,7 +116,7 @@ impl Runner {
             results_sender.clone(),
         )));
 
-        // 1. arm the killswitch first so leaks stop as the attempt starts; the tunnel opens in steps 7 and 9
+        // 1. arm the killswitch first so leaks stop as the attempt starts; it also holds PIX deposits until the side-car is open
         let _ = results_sender.send(progress(Progress::KillswitchLockdown)).await;
         request_killswitch_lockdown(TunnelAccess::Closed, &results_sender).await?;
 
@@ -132,49 +133,56 @@ impl Runner {
 
         let _ = results_sender.send(progress(Progress::WgGenerated(wg.clone()))).await;
 
-        // 3. register wg public key over the probe's bridge session
+        // 3. register and open the wg session beside the side-car: the exit asks for the deposit at open, the hold keeps it off the relayer until the side-car is up
         let _ = results_sender.send(progress(Progress::RegisterWg)).await;
-        let registration = register(&self.options, &self.bridge_session, public_key, &results_sender).await?;
-
-        // No session without a side-car (its deposit would be paid after it was abandoned); before OpenPing, which spends the carried-over pseudonym.
-        sidecar
-            .await
-            .map_err(|e| Error::Runtime(format!("relayer side-car task failed: {e}")))??;
+        let ping_surb = surb_config_for(&self.options.surb_balancing.ping)?;
+        let ping_surb_management = ping_surb.management;
+        let sidecar_open = async {
+            sidecar
+                .await
+                .map_err(|e| Error::Runtime(format!("relayer side-car task failed: {e}")))?
+        };
+        let registered = async {
+            register(&self.options, &self.bridge_session, public_key, &results_sender)
+                .await
+                .map_err(Error::from)
+        };
+        let wg_session_open = async {
+            let _ = results_sender.send(progress(Progress::OpeningMain)).await;
+            let SplicedWgSession {
+                session: hopr_session,
+                configurator,
+                metadata,
+            } = open_spliced_wg_session(
+                &self.hopr,
+                &self.destination,
+                &self.options,
+                ping_surb,
+                self.prev_conn.resume.as_ref().and_then(|r| r.paid_pseudonym),
+                &results_sender,
+            )
+            .await?;
+            tracing::info!(elapsed_ms = started.elapsed().as_millis(), "wg session open");
+            // Split now so the guard owns the write half from the open on: a failed sibling step must not leak the session.
+            let (read_half, write_half) = tokio::io::split(hopr_session);
+            let net_tx = wg_tunnel::SessionSender::new(wg_tunnel::CloseOnDrop::new(write_half));
+            let net_rx = wg_tunnel::SessionReceiver::new(read_half);
+            Ok((net_tx, net_rx, configurator, metadata))
+        };
+        let (registration, (net_tx, net_rx, configurator, session)) =
+            join_connect_steps(sidecar_open, registered, wg_session_open).await?;
 
         // 4. signal ping phase (carries registration)
         let _ = results_sender
             .send(progress(Progress::OpenPing(registration.clone())))
             .await;
-
-        // 5. open the wg session (also carries the in-tunnel verification ping). The
-        //    raw session is spliced directly into the pump - no local listener and no
-        //    loopback hop.
-        let ping_surb = surb_config_for(&self.options.surb_balancing.ping)?;
-        let ping_surb_management = ping_surb.management;
-        let SplicedWgSession {
-            session: hopr_session,
-            configurator,
-            metadata: session,
-        } = open_spliced_wg_session(
-            &self.hopr,
-            &self.destination,
-            &self.options,
-            ping_surb,
-            self.prev_conn.resume.as_ref().and_then(|r| r.paid_pseudonym),
-            &results_sender,
-        )
-        .await?;
-        // Split now so the guard owns the write half from the open on: an abort before the pump must not leak the session.
-        let (read_half, write_half) = tokio::io::split(hopr_session);
-        let net_tx = wg_tunnel::SessionSender::new(wg_tunnel::CloseOnDrop::new(write_half));
-        let net_rx = wg_tunnel::SessionReceiver::new(read_half);
         // Retain the configurator on `Up` (not just used once below) so core can
         // reconfigure the SURB balancer later from live telemetry.
         let _ = results_sender
             .send(progress(Progress::SessionConfigurator(configurator.clone())))
             .await;
 
-        // 6. set up the NepTUN data plane — root provisions the TUN device + routing
+        // 5. set up the NepTUN data plane — root provisions the TUN device + routing
         //    and returns the resolved interface name; the worker then receives the
         //    TUN fd out-of-band and starts the pump. The pump's network side is the
         //    spliced session itself, driven directly by the WireGuard engine.
@@ -194,14 +202,14 @@ impl Runner {
             pump_exited.clone(),
         );
 
-        // 7. let only the gateway through: user traffic must not run on a session the exit does not serve yet
+        // 6. let only the gateway through: user traffic must not run on a session the exit does not serve yet
         let gateway_only = TunnelAccess::GatewayOnly {
             interface: interface.clone(),
             gateway: self.options.ping_options.address,
         };
         request_killswitch_lockdown(gateway_only, &results_sender).await?;
 
-        // 8. after the first WireGuard handshake, ping until the exit serves: under strict prepay the first answer confirms the payment; a closed session ends it
+        // 7. after the first WireGuard handshake, ping until the exit serves: under strict prepay the first answer confirms the payment; a closed session ends it
         let _ = results_sender.send(progress(Progress::Ping)).await;
         let main_session_id = session
             .active_clients
@@ -219,10 +227,10 @@ impl Runner {
             .await
             .ok_or_else(|| Error::Runtime("wg pump exited during tunnel verification".to_string()))??;
 
-        // 9. let user traffic through the tunnel
+        // 8. let user traffic through the tunnel
         request_killswitch_lockdown(TunnelAccess::Open { interface }, &results_sender).await?;
 
-        // 10. adjust to main session
+        // 9. adjust to main session
         let _ = results_sender
             .send(progress(Progress::AdjustToMain(round_trip_time)))
             .await;
@@ -263,6 +271,16 @@ impl Display for Runner {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "ConnectionRunner pre WireGuard {{ {} }}", self.destination)
     }
+}
+
+/// Any failed step fails the attempt; dropping the others' results closes an already opened wg session.
+async fn join_connect_steps<R, S>(
+    sidecar_open: impl Future<Output = Result<(), Error>>,
+    registered: impl Future<Output = Result<R, Error>>,
+    wg_session_open: impl Future<Output = Result<S, Error>>,
+) -> Result<(R, S), Error> {
+    let ((), registration, session) = tokio::try_join!(sidecar_open, registered, wg_session_open)?;
+    Ok((registration, session))
 }
 
 /// A dead probe listener fails fast so `core` replaces the probe and restarts the attempt.
@@ -788,6 +806,53 @@ fn progress(progress: Progress) -> Results {
 mod tests {
     use super::*;
     use crate::hopr::pix_chunks::Deposit;
+
+    #[tokio::test(start_paused = true)]
+    async fn the_wg_session_opens_without_waiting_for_the_sidecar() -> anyhow::Result<()> {
+        let (sidecar_tx, sidecar_rx) = oneshot::channel::<()>();
+        let (opened_tx, opened_rx) = oneshot::channel::<()>();
+        let joined = tokio::spawn(join_connect_steps(
+            async move {
+                let _ = sidecar_rx.await;
+                Ok(())
+            },
+            async { Ok("registration") },
+            async move {
+                let _ = opened_tx.send(());
+                Ok("session")
+            },
+        ));
+
+        opened_rx.await?;
+        time::sleep(Duration::from_secs(5)).await;
+        assert!(!joined.is_finished(), "the join waits for the side-car");
+
+        let _ = sidecar_tx.send(());
+        assert_eq!(joined.await??, ("registration", "session"));
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_sidecar_closes_the_opened_wg_session() -> anyhow::Result<()> {
+        use tokio::io::AsyncReadExt;
+        let (session, mut exit_side) = tokio::io::duplex(64);
+
+        let res = join_connect_steps(
+            async {
+                time::sleep(Duration::from_secs(2)).await;
+                Err(Error::Runtime("relayer side-car task failed".to_string()))
+            },
+            async { Ok("registration") },
+            async move { Ok(wg_tunnel::CloseOnDrop::new(session)) },
+        )
+        .await;
+
+        assert!(matches!(res, Err(Error::Runtime(_))));
+        let mut buf = [0u8; 1];
+        let read = time::timeout(Duration::from_secs(1), exit_side.read(&mut buf)).await??;
+        assert_eq!(read, 0, "the exit side sees the session closed");
+        Ok(())
+    }
 
     #[tokio::test(start_paused = true)]
     async fn pings_start_only_after_the_handshake() -> anyhow::Result<()> {

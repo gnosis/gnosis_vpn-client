@@ -41,6 +41,8 @@ pub enum Progress {
     GenerateWg,
     WgGenerated(WireGuard),
     RegisterWg,
+    /// The wg session is opening and offers the carried-over paid pseudonym, if any.
+    OpeningMain,
     OpenPing(Registration),
     StaticWgTunnel(SessionClientMetadata),
     /// Handle to adjust the active session's SURB balancer, retained on `Up`
@@ -641,11 +643,11 @@ impl Up {
             Progress::GenerateWg => self.phase = (now, Phase::GeneratingWg),
             Progress::WgGenerated(wg) => self.wireguard = Some(wg),
             Progress::RegisterWg => self.phase = (now, Phase::RegisterWg),
+            // Refused or not, the pseudonym gets only this one try.
+            Progress::OpeningMain => self.unoffered_paid_pseudonym = None,
             Progress::OpenPing(reg) => {
                 self.phase = (now, Phase::OpeningPing);
                 self.registration = Some(reg);
-                // The runner offers the pseudonym next; refused or not, it gets only this one try.
-                self.unoffered_paid_pseudonym = None;
             }
             Progress::RelayerSidecar(sidecar) => self.relayer_sidecar = Some(sidecar),
             Progress::KillswitchLockdown => self.phase = (now, Phase::KillswitchLockdown),
@@ -761,7 +763,8 @@ impl Display for Progress {
             Progress::GenerateWg => write!(f, "Generating WireGuard keypairs"),
             Progress::WgGenerated(_) => write!(f, "WireGuard keypair generated"),
             Progress::RegisterWg => write!(f, "Registering WireGuard public key"),
-            Progress::OpenPing(_) => write!(f, "Opening main connection"),
+            Progress::OpeningMain => write!(f, "Opening main connection"),
+            Progress::OpenPing(_) => write!(f, "Main connection registered"),
             Progress::RelayerSidecar(sidecar) => write!(f, "Relayer side-car {} open", sidecar.number),
             Progress::KillswitchLockdown => write!(f, "Activating killswitch"),
             Progress::StaticWgTunnel(_) => write!(f, "Establishing static WireGuard tunnel"),

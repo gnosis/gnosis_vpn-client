@@ -3866,6 +3866,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_failed_attempt_holds_its_deposit_until_the_retry_drops_it() {
+        let TestCore { mut core, results, .. } = fresh_core().await;
+        let conn = with_sidecar(attempt("exit", UpPhase::RegisterWg));
+        core.route_healths
+            .insert(conn.destination.key(), tracker(&conn.destination));
+        core.target = Some(conn.destination.connect_id.clone());
+        core.killswitch_armed = true;
+        core.phase = Phase::Connecting(conn);
+        assert!(!pix_deposits_held(&core.phase, core.killswitch_armed));
+
+        core.on_results(
+            Results::ConnectionResult {
+                res: Err(connection::up::Error::Runtime(
+                    "relayer side-car task failed".to_string(),
+                )),
+            },
+            &results,
+        )
+        .await;
+
+        // The wg session may already have asked for its deposit; it must not reach the relayer before the retry drops it.
+        assert!(matches!(core.phase, Phase::Connecting(_)), "retrying in place");
+        assert!(pix_deposits_held(&core.phase, core.killswitch_armed));
+        core.cancel_on_shutdown.cancel();
+    }
+
+    #[tokio::test]
     async fn a_pump_exit_before_the_connect_result_fails_the_attempt() {
         let TestCore { mut core, results, .. } = fresh_core().await;
         let conn = attempt("exit", UpPhase::ConnectionEstablished);
@@ -4011,15 +4038,7 @@ mod tests {
 
         let mut offered = connected_with_key("exit");
         offered.unoffered_paid_pseudonym = Some(pseudonym);
-        let registration = serde_json::from_value(serde_json::json!({
-            "public_key": "pub",
-            "ip": "10.128.0.5",
-            "newly_registered": false,
-            "server_public_key": "srv",
-            "preshared_key": "psk",
-        }))
-        .expect("valid registration");
-        offered.connect_progress(connection::up::Progress::OpenPing(registration));
+        offered.connect_progress(connection::up::Progress::OpeningMain);
 
         core.reconnect_in_place(offered, true, &results).await;
 
