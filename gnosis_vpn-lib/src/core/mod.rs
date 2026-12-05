@@ -480,6 +480,8 @@ impl Core {
                 match resp {
                     ResponseFromRoot::KillswitchLockdown { request_id, res } => {
                         self.killswitch_armed |= res.is_ok();
+                        // Before the runner wakes: it opens the wg session right after, and that session's deposit must already be held.
+                        self.sync_pix_deposit_hold();
                         if let Some(Responder::Unit(tx)) = self.responders.remove(&request_id) {
                             let _ = tx.send(res).map_err(|_| {
                                 tracing::warn!("responder channel closed for killswitch lockdown response");
@@ -3866,7 +3868,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_failed_attempt_holds_its_deposit_until_the_retry_drops_it() {
+    async fn a_failed_attempt_reengages_the_deposit_hold() {
         let TestCore { mut core, results, .. } = fresh_core().await;
         let conn = with_sidecar(attempt("exit", UpPhase::RegisterWg));
         core.route_healths
@@ -3886,10 +3888,24 @@ mod tests {
         )
         .await;
 
-        // The wg session may already have asked for its deposit; it must not reach the relayer before the retry drops it.
+        // The wg session may already have asked for its deposit; it must wait in the hold through the retry delay.
         assert!(matches!(core.phase, Phase::Connecting(_)), "retrying in place");
         assert!(pix_deposits_held(&core.phase, core.killswitch_armed));
         core.cancel_on_shutdown.cancel();
+    }
+
+    #[test]
+    fn an_opened_wg_session_is_kept_before_registration_finishes() {
+        let mut conn = attempt("exit", UpPhase::RegisterWg);
+
+        conn.connect_progress(connection::up::Progress::MainSessionOpen(session_metadata()));
+
+        // A register failure now still finds the session whose payment a retry can reuse.
+        assert!(matches!(
+            conn.ping_session,
+            Some((connection::up::SessionKind::Ping, _))
+        ));
+        assert!(matches!(conn.phase.1, UpPhase::RegisterWg));
     }
 
     #[tokio::test]

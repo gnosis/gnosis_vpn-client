@@ -43,6 +43,8 @@ pub enum Progress {
     RegisterWg,
     /// The wg session is opening and offers the carried-over paid pseudonym, if any.
     OpeningMain,
+    /// Published before the join so a failed registration still finds the session's paid pseudonym.
+    MainSessionOpen(SessionClientMetadata),
     OpenPing(Registration),
     StaticWgTunnel(SessionClientMetadata),
     /// Handle to adjust the active session's SURB balancer, retained on `Up`
@@ -645,6 +647,7 @@ impl Up {
             Progress::RegisterWg => self.phase = (now, Phase::RegisterWg),
             // Refused or not, the pseudonym gets only this one try.
             Progress::OpeningMain => self.unoffered_paid_pseudonym = None,
+            Progress::MainSessionOpen(session) => self.ping_session = Some((SessionKind::Ping, session)),
             Progress::OpenPing(reg) => {
                 self.phase = (now, Phase::OpeningPing);
                 self.registration = Some(reg);
@@ -764,6 +767,7 @@ impl Display for Progress {
             Progress::WgGenerated(_) => write!(f, "WireGuard keypair generated"),
             Progress::RegisterWg => write!(f, "Registering WireGuard public key"),
             Progress::OpeningMain => write!(f, "Opening main connection"),
+            Progress::MainSessionOpen(_) => write!(f, "Main connection open"),
             Progress::OpenPing(_) => write!(f, "Main connection registered"),
             Progress::RelayerSidecar(sidecar) => write!(f, "Relayer side-car {} open", sidecar.number),
             Progress::KillswitchLockdown => write!(f, "Activating killswitch"),

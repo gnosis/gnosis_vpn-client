@@ -163,6 +163,9 @@ impl Runner {
             )
             .await?;
             tracing::info!(elapsed_ms = started.elapsed().as_millis(), "wg session open");
+            let _ = results_sender
+                .send(progress(Progress::MainSessionOpen(metadata.clone())))
+                .await;
             // Split now so the guard owns the write half from the open on: a failed sibling step must not leak the session.
             let (read_half, write_half) = tokio::io::split(hopr_session);
             let net_tx = wg_tunnel::SessionSender::new(wg_tunnel::CloseOnDrop::new(write_half));
@@ -836,6 +839,8 @@ mod tests {
     async fn a_failed_sidecar_closes_the_opened_wg_session() -> anyhow::Result<()> {
         use tokio::io::AsyncReadExt;
         let (session, mut exit_side) = tokio::io::duplex(64);
+        // Kept alive here so only the guard's shutdown, not dropping the whole stream, can end it.
+        let (_session_read, session_write) = tokio::io::split(session);
 
         let res = join_connect_steps(
             async {
@@ -843,7 +848,7 @@ mod tests {
                 Err(Error::Runtime("relayer side-car task failed".to_string()))
             },
             async { Ok("registration") },
-            async move { Ok(wg_tunnel::CloseOnDrop::new(session)) },
+            async move { Ok(wg_tunnel::CloseOnDrop::new(session_write)) },
         )
         .await;
 
