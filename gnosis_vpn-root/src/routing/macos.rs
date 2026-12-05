@@ -42,7 +42,7 @@ pub fn static_router(
         interface_address,
         mtu,
         dns,
-        dns_mechanism: None,
+        dns_guard: None,
         peer_ips,
         blokli_ip,
         route_ops: DarwinRouteOps,
@@ -67,7 +67,7 @@ struct StaticRouter {
     /// DNS servers to push (comma-separated), or `None` to leave DNS unmanaged.
     dns: Option<String>,
     /// Resolver mechanism that took effect at setup; teardown reverses exactly this one.
-    dns_mechanism: Option<dns::Mechanism>,
+    dns_guard: Option<dns::TemporaryDnsGuard>,
     peer_ips: Vec<Ipv4Addr>,
     /// Real WAN-bound destination whose route picks the bypass device; a lookup key, never contacted.
     blokli_ip: Ipv4Addr,
@@ -97,7 +97,7 @@ impl StaticRouter {
     fn persist_teardown_state(&self) {
         sweep::record(&sweep::TeardownState {
             interface_name: self.wg_interface_name.clone(),
-            dns_mechanism_applied: self.dns_mechanism,
+            dns_mechanism_applied: None, // Session-owned DNS needs no crash sweep.
             blackholes_added: self.blackholes_added,
             bypass_routes: self.active_bypass_routes.clone(),
             ..sweep::TeardownState::default()
@@ -247,7 +247,7 @@ impl Routing for StaticRouter {
         // protection; DNS waits here because it needs the resolved interface name).
         match self.dns.clone() {
             Some(servers) => match dns::set(&interface_name, &servers).await {
-                Ok(diversion) => self.dns_mechanism = Some(diversion.mechanism),
+                Ok(diversion) => self.dns_guard = Some(diversion.session),
                 Err(e) => {
                     tracing::error!(%e, "refusing to connect without DNS diversion");
                     self.remove_vpn_routes().await;
@@ -258,7 +258,7 @@ impl Routing for StaticRouter {
             },
             None => {
                 tracing::info!("DNS diversion disabled by config");
-                self.dns_mechanism = None;
+                self.dns_guard = None;
             }
         }
         // Record what was applied so a SIGKILLed root can be swept at next start.
@@ -280,21 +280,8 @@ impl Routing for StaticRouter {
         if self.blackholes_added && ipv6_blackhole::remove().await {
             self.blackholes_added = false;
         }
-        // DNS restore must target the recorded utunN name: the compile-time fallback
-        // from vpn_interface() can never exist as a scutil service key on macOS.
-        match (self.wg_interface_name.clone(), self.dns_mechanism) {
-            (Some(iface), Some(mechanism)) => {
-                if dns::restore(&iface, mechanism).await {
-                    self.dns_mechanism = None;
-                } else {
-                    // Keep dns_mechanism recorded so the startup sweep retries; a
-                    // swallowed failure would leave DNS pointed at a dead interface.
-                    tracing::warn!(%iface, "failed to restore DNS on teardown; leaving it recorded for the startup sweep");
-                }
-            }
-            (None, Some(_)) => tracing::warn!("skipping DNS restore: utun interface name not recorded"),
-            (_, None) => {}
-        }
+        // Close the owning session; never remove another VPN's key by interface name.
+        self.dns_guard = None;
         // Drop root's fd last so routes are removed before the interface can vanish.
         self.tun = None;
         let mut failed = Vec::new();
