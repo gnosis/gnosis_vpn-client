@@ -45,7 +45,9 @@ pub enum Progress {
     OpeningMain,
     /// Published before the join so a failed registration still finds the session's paid pseudonym.
     MainSessionOpen(SessionClientMetadata),
-    OpenPing(Registration),
+    /// Sent as soon as registration succeeds, so core stops treating the probe session as needed.
+    Registered(Registration),
+    OpenPing,
     StaticWgTunnel,
     /// Handle to adjust the active session's SURB balancer, retained on `Up`
     /// so `core` can reconfigure it from live telemetry, not just once here.
@@ -346,7 +348,7 @@ impl Progress {
     pub fn resolves(&self, issue: ConnectIssueKind) -> bool {
         match self {
             Progress::RelayerSidecar(_) => issue == ConnectIssueKind::PaymentRouteUnavailable,
-            Progress::OpenPing(_) => matches!(issue, ConnectIssueKind::RegistrationFailed { .. }),
+            Progress::Registered(_) => matches!(issue, ConnectIssueKind::RegistrationFailed { .. }),
             Progress::StaticWgTunnel => issue == ConnectIssueKind::ExitUnreachable,
             // The exit answers on the session, so failing pings are the payment wait.
             Progress::AwaitingPayment => issue == ConnectIssueKind::TunnelUnverified,
@@ -648,10 +650,8 @@ impl Up {
             // Refused or not, the pseudonym gets only this one try.
             Progress::OpeningMain => self.unoffered_paid_pseudonym = None,
             Progress::MainSessionOpen(session) => self.ping_session = Some((SessionKind::Ping, session)),
-            Progress::OpenPing(reg) => {
-                self.phase = (now, Phase::OpeningPing);
-                self.registration = Some(reg);
-            }
+            Progress::Registered(reg) => self.registration = Some(reg),
+            Progress::OpenPing => self.phase = (now, Phase::OpeningPing),
             Progress::RelayerSidecar(sidecar) => self.relayer_sidecar = Some(sidecar),
             Progress::KillswitchLockdown => self.phase = (now, Phase::KillswitchLockdown),
             Progress::StaticWgTunnel => self.phase = (now, Phase::EstablishWgTunnel),
@@ -763,7 +763,8 @@ impl Display for Progress {
             Progress::RegisterWg => write!(f, "Registering WireGuard public key"),
             Progress::OpeningMain => write!(f, "Opening main connection"),
             Progress::MainSessionOpen(_) => write!(f, "Main connection open"),
-            Progress::OpenPing(_) => write!(f, "Main connection registered"),
+            Progress::Registered(_) => write!(f, "Main connection registered"),
+            Progress::OpenPing => write!(f, "Main connection registered and open"),
             Progress::RelayerSidecar(sidecar) => write!(f, "Relayer side-car {} open", sidecar.number),
             Progress::KillswitchLockdown => write!(f, "Activating killswitch"),
             Progress::StaticWgTunnel => write!(f, "Establishing static WireGuard tunnel"),

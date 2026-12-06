@@ -143,9 +143,11 @@ impl Runner {
                 .map_err(|e| Error::Runtime(format!("relayer side-car task failed: {e}")))?
         };
         let registered = async {
-            register(&self.options, &self.bridge_session, public_key, &results_sender)
-                .await
-                .map_err(Error::from)
+            let registration = register(&self.options, &self.bridge_session, public_key, &results_sender).await?;
+            let _ = results_sender
+                .send(progress(Progress::Registered(registration.clone())))
+                .await;
+            Ok::<_, Error>(registration)
         };
         let wg_session_open = async {
             let _ = results_sender.send(progress(Progress::OpeningMain)).await;
@@ -175,10 +177,8 @@ impl Runner {
         let (registration, (net_tx, net_rx, configurator, session)) =
             join_connect_steps(sidecar_open, registered, wg_session_open).await?;
 
-        // 4. signal ping phase (carries registration)
-        let _ = results_sender
-            .send(progress(Progress::OpenPing(registration.clone())))
-            .await;
+        // 4. signal ping phase
+        let _ = results_sender.send(progress(Progress::OpenPing)).await;
         // Retain the configurator on `Up` (not just used once below) so core can
         // reconfigure the SURB balancer later from live telemetry.
         let _ = results_sender
