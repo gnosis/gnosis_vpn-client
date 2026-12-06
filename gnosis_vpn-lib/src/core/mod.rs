@@ -3206,13 +3206,15 @@ fn nerd_stats_telemetry() -> Option<String> {
     }
 }
 
-/// The armed killswitch blocks every relayer route but the attempt's side-car, so deposits wait for it.
+/// Deposits wait for the side-car (the only relayer route past the killswitch) and the registration (a failed one drops the session).
 fn pix_deposits_held(phase: &Phase, killswitch_armed: bool) -> bool {
-    let sidecar_open = match phase {
-        Phase::Connecting(conn) | Phase::Connected(conn) => conn.relayer_sidecar.is_some(),
+    let ready_to_pay = match phase {
+        Phase::Connecting(conn) | Phase::Connected(conn) => {
+            conn.relayer_sidecar.is_some() && conn.registration.is_some()
+        }
         _ => false,
     };
-    killswitch_armed && !sidecar_open
+    killswitch_armed && !ready_to_pay
 }
 
 /// The pump can die after the runner's last ping, so the runner's Ok would describe a dead tunnel.
@@ -3870,7 +3872,7 @@ mod tests {
     #[tokio::test]
     async fn a_failed_attempt_reengages_the_deposit_hold() {
         let TestCore { mut core, results, .. } = fresh_core().await;
-        let conn = with_sidecar(attempt("exit", UpPhase::RegisterWg));
+        let conn = ready_to_pay(attempt("exit", UpPhase::RegisterWg));
         core.route_healths
             .insert(conn.destination.key(), tracker(&conn.destination));
         core.target = Some(conn.destination.connect_id.clone());
@@ -4256,10 +4258,30 @@ mod tests {
         conn
     }
 
+    fn ready_to_pay(conn: connection::up::Up) -> connection::up::Up {
+        let mut conn = with_sidecar(conn);
+        conn.registration = Some(
+            serde_json::from_value(serde_json::json!({
+                "public_key": "pub",
+                "ip": "10.128.0.5",
+                "newly_registered": false,
+                "server_public_key": "srv",
+                "preshared_key": "psk",
+            }))
+            .expect("valid registration"),
+        );
+        conn
+    }
+
     #[test]
-    fn pix_deposits_wait_while_the_armed_killswitch_has_no_sidecar() {
+    fn pix_deposits_wait_for_the_sidecar_and_the_registration() {
         assert!(pix_deposits_held(
             &Phase::Connecting(attempt("exit", UpPhase::KillswitchLockdown)),
+            true
+        ));
+        // A registration that then fails drops the session, so its deposit must not be in flight.
+        assert!(pix_deposits_held(
+            &Phase::Connecting(with_sidecar(attempt("exit", UpPhase::RegisterWg))),
             true
         ));
         // Without its side-car a connected session's relayer calls would ride the tunnel they pay for.
@@ -4272,13 +4294,13 @@ mod tests {
     }
 
     #[test]
-    fn pix_deposits_flow_once_the_sidecar_is_open_or_the_killswitch_is_lifted() {
+    fn pix_deposits_flow_once_ready_to_pay_or_the_killswitch_is_lifted() {
         assert!(!pix_deposits_held(
-            &Phase::Connecting(with_sidecar(attempt("exit", UpPhase::KillswitchLockdown))),
+            &Phase::Connecting(ready_to_pay(attempt("exit", UpPhase::KillswitchLockdown))),
             true
         ));
         assert!(!pix_deposits_held(
-            &Phase::Connected(with_sidecar(attempt("exit", UpPhase::AdjustToMain))),
+            &Phase::Connected(ready_to_pay(attempt("exit", UpPhase::AdjustToMain))),
             true
         ));
         assert!(!pix_deposits_held(
