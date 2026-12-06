@@ -4039,24 +4039,24 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_reconnect_keeps_the_paid_pseudonym_until_it_was_offered() {
+    async fn a_reconnect_keeps_the_paid_pseudonym_until_the_exit_refused_it() {
         use edgli::hopr_lib::api::types::crypto_random::Randomizable;
         let TestCore { mut core, results, .. } = fresh_core().await;
         let pseudonym = HoprPseudonym::random();
-        let mut never_offered = connected_with_key("exit");
-        never_offered.unoffered_paid_pseudonym = Some(pseudonym);
-        never_offered.connect_progress(connection::up::Progress::RegisterWg);
+        let mut not_refused = connected_with_key("exit");
+        not_refused.unoffered_paid_pseudonym = Some(pseudonym);
+        not_refused.connect_progress(connection::up::Progress::RegisterWg);
 
-        core.reconnect_in_place(never_offered, true, &results).await;
+        core.reconnect_in_place(not_refused, true, &results).await;
 
         let resume = core.resume.take().expect("key kept");
         assert_eq!(resume.paid_pseudonym, Some(pseudonym));
 
-        let mut offered = connected_with_key("exit");
-        offered.unoffered_paid_pseudonym = Some(pseudonym);
-        offered.connect_progress(connection::up::Progress::OpeningMain);
+        let mut refused = connected_with_key("exit");
+        refused.unoffered_paid_pseudonym = Some(pseudonym);
+        refused.connect_progress(connection::up::Progress::PaidPseudonymRefused);
 
-        core.reconnect_in_place(offered, true, &results).await;
+        core.reconnect_in_place(refused, true, &results).await;
 
         let resume = core.resume.take().expect("key kept");
         assert_eq!(resume.paid_pseudonym, None);

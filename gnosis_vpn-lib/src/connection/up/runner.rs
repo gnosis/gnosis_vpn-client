@@ -338,7 +338,6 @@ async fn open_wg_session(
     started: Instant,
     results_sender: &mpsc::Sender<Results>,
 ) -> Result<GuardedWgSession, Error> {
-    let _ = results_sender.send(progress(Progress::OpeningMain)).await;
     let cfg = HoprSessionClientConfig {
         capabilities: options.sessions.wg.capabilities,
         forward_path: destination.routing,
@@ -371,6 +370,7 @@ async fn open_wg_session(
                 }
                 Err(err) => {
                     tracing::info!(%pseudonym, error = %err, "exit refused paid session pseudonym - opening a fresh session");
+                    let _ = results_sender.send(progress(Progress::PaidPseudonymRefused)).await;
                     None
                 }
             }
