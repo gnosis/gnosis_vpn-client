@@ -4045,7 +4045,7 @@ mod tests {
         let pseudonym = HoprPseudonym::random();
         let mut never_offered = connected_with_key("exit");
         never_offered.unoffered_paid_pseudonym = Some(pseudonym);
-        never_offered.connect_progress(connection::up::Progress::KillswitchLockdown);
+        never_offered.connect_progress(connection::up::Progress::RegisterWg);
 
         core.reconnect_in_place(never_offered, true, &results).await;
 
@@ -4054,7 +4054,7 @@ mod tests {
 
         let mut offered = connected_with_key("exit");
         offered.unoffered_paid_pseudonym = Some(pseudonym);
-        offered.connect_progress(connection::up::Progress::RegisterWg);
+        offered.connect_progress(connection::up::Progress::OpeningMain);
 
         core.reconnect_in_place(offered, true, &results).await;
 

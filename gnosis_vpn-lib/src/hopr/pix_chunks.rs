@@ -199,7 +199,16 @@ impl PixChunks {
 
     /// Whether any chunk of this session was paid.
     pub fn has_paid(&self, session_id: &str) -> bool {
-        let ledger = self.ledger.lock().expect("pix chunks lock poisoned");
+        // Fresh: a failed attempt asks right away, before any status poll settled its latest deposit.
+        let telemetry = super::telemetry()
+            .inspect_err(|err| tracing::warn!(%err, "no telemetry for PIX paid check"))
+            .unwrap_or_default();
+        self.has_paid_with(session_id, &telemetry)
+    }
+
+    fn has_paid_with(&self, session_id: &str, telemetry: &str) -> bool {
+        let mut ledger = self.ledger.lock().expect("pix chunks lock poisoned");
+        ledger.settle(telemetry);
         ledger
             .sessions
             .iter()
@@ -450,14 +459,22 @@ mod tests {
     #[test]
     fn a_session_has_paid_once_a_deposit_settles_as_paid() {
         let chunks = PixChunks::default();
-        assert!(!chunks.has_paid("s1"));
+        assert!(!chunks.has_paid_with("s1", ""));
 
         chunks.record("s1", 1, CHUNK, &telemetry(0, 0.0, 0, 0));
-        assert!(!chunks.has_paid("s1"), "a requested chunk is not paid yet");
+        assert!(!chunks.has_paid_with("s1", ""), "a requested chunk is not paid yet");
 
         stats_with(&chunks, "s1", &telemetry(0, 0.0, 1, 0));
-        assert!(chunks.has_paid("s1"));
-        assert!(!chunks.has_paid("s2"));
+        assert!(chunks.has_paid_with("s1", ""));
+        assert!(!chunks.has_paid_with("s2", ""));
+    }
+
+    #[test]
+    fn a_deposit_sent_since_the_last_settle_counts_as_paid() {
+        let chunks = PixChunks::default();
+        chunks.record("s1", 1, CHUNK, &telemetry(0, 0.0, 0, 0));
+
+        assert!(chunks.has_paid_with("s1", &telemetry(0, 0.0, 1, 0)));
     }
 
     #[test]
@@ -465,7 +482,7 @@ mod tests {
         let chunks = PixChunks::default();
         chunks.record("s1", 1, CHUNK, &telemetry(0, 0.0, 0, 0));
         stats_with(&chunks, "s1", &telemetry(0, 0.0, 0, 1));
-        assert!(!chunks.has_paid("s1"));
+        assert!(!chunks.has_paid_with("s1", ""));
     }
 
     #[test]
