@@ -356,13 +356,8 @@ impl Default for SurbBalancing {
                 max_surb_upstream: Bandwidth::from_kbps(128),
                 always_max_out_surbs: false,
             },
-            // The relayer's largest replies (/networks ~31 KB, /protocol ~8 KB) can arrive together, plus TLS.
-            relayer: SessionSurbOptions {
-                enabled: true,
-                buffer: ByteSize::kb(48),
-                max_surb_upstream: Bandwidth::from_kbps(128),
-                always_max_out_surbs: false,
-            },
+            // Target 16 holds the ~11.5 KB pre-proof burst and is ready on one keep-alive; maxed-out ACKs refill it.
+            relayer: SessionSurbOptions::new(true, ByteSize::kb(24), Bandwidth::from_kbps(128)),
             ramp: SurbRampOptions::default(),
         }
     }
