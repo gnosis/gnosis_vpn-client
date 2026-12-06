@@ -328,8 +328,7 @@ struct GuardedWgSession {
     metadata: SessionClientMetadata,
 }
 
-/// Open the raw WireGuard session for the pump: the in-tunnel verification ping's
-/// session, spliced directly instead of binding a local listener.
+/// Spliced straight into the pump, so no local listener and no loopback hop.
 async fn open_wg_session(
     hopr: &Hopr,
     destination: &Destination,
