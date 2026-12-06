@@ -6,10 +6,11 @@ use edgli::hopr_lib::exports::transport::session::PIX_QUOTA_BYTES_PER_SHARE;
 use futures_util::StreamExt;
 use gnosis_vpn_ipc as ipc;
 
+use parking_lot::Mutex;
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::ops::Bound::{Excluded, Included};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::hopr::metrics::{gauge_u64, gauge_value, unlabeled_u64};
@@ -149,7 +150,7 @@ impl PixChunks {
 
     fn record(&self, session_id: &str, chunk_index: u32, chunk_bytes: u64, telemetry: &str) {
         tracing::debug!(%session_id, chunk_index, chunk_bytes, "exit asked for a PIX chunk");
-        let mut ledger = self.ledger.lock().expect("pix chunks lock poisoned");
+        let mut ledger = self.ledger.lock();
         // Settled first, so deposits counted before this chunk can't be credited to it.
         ledger.settle(telemetry);
         let entry = (session_id.to_string(), chunk_index);
@@ -189,7 +190,7 @@ impl PixChunks {
 
     /// Whether the exit asked this session for a chunk and hasn't been seen serving since.
     pub fn awaiting_payment(&self, session_id: &str) -> bool {
-        let ledger = self.ledger.lock().expect("pix chunks lock poisoned");
+        let ledger = self.ledger.lock();
         ledger
             .sessions
             .iter()
@@ -199,7 +200,16 @@ impl PixChunks {
 
     /// Whether any chunk of this session was paid.
     pub fn has_paid(&self, session_id: &str) -> bool {
-        let ledger = self.ledger.lock().expect("pix chunks lock poisoned");
+        // Fresh: a failed attempt asks right away, before any status poll settled its latest deposit.
+        let telemetry = super::telemetry()
+            .inspect_err(|err| tracing::warn!(%err, "no telemetry for PIX paid check"))
+            .unwrap_or_default();
+        self.has_paid_with(session_id, &telemetry)
+    }
+
+    fn has_paid_with(&self, session_id: &str, telemetry: &str) -> bool {
+        let mut ledger = self.ledger.lock();
+        ledger.settle(telemetry);
         ledger
             .sessions
             .iter()
@@ -213,7 +223,7 @@ impl PixChunks {
     /// because another chunk failed: without the exit's front index, wait for all known
     /// unconfirmed requests to settle before allowing early recovery.
     pub fn payment_outcome(&self, session_id: &str) -> (Option<Deposit>, bool) {
-        let ledger = self.ledger.lock().expect("pix chunks lock poisoned");
+        let ledger = self.ledger.lock();
         let Some(session) = ledger.sessions.iter().find(|s| s.session_id == session_id) else {
             return (None, false);
         };
@@ -228,7 +238,7 @@ impl PixChunks {
 
     /// The exit served the session again after a payment hold, so every chunk asked for so far is funded.
     pub fn confirm(&self, session_id: &str) {
-        let mut ledger = self.ledger.lock().expect("pix chunks lock poisoned");
+        let mut ledger = self.ledger.lock();
         if let Some(session) = ledger.sessions.iter_mut().find(|s| s.session_id == session_id) {
             session.confirmed = session.committed;
         }
@@ -244,7 +254,7 @@ impl PixChunks {
 
     fn surbs_consumed_with(&self, session_id: &str, telemetry: &str) -> Option<u64> {
         if !telemetry.is_empty() {
-            self.ledger.lock().expect("pix chunks lock poisoned").settle(telemetry);
+            self.ledger.lock().settle(telemetry);
         }
         gauge_u64(telemetry, SURBS_CONSUMED, session_id)
     }
@@ -252,14 +262,14 @@ impl PixChunks {
     /// Reads telemetry only once the session has chunks, and at most every `TELEMETRY_MAX_AGE`.
     pub fn stats(&self, session_id: &str, price_per_byte: HoprBalance) -> ipc::PixChunkStats {
         let has_chunks = {
-            let ledger = self.ledger.lock().expect("pix chunks lock poisoned");
+            let ledger = self.ledger.lock();
             ledger.sessions.iter().any(|s| s.session_id == session_id)
         };
         if !has_chunks {
             return free();
         }
         let telemetry = self.recent_telemetry();
-        let mut ledger = self.ledger.lock().expect("pix chunks lock poisoned");
+        let mut ledger = self.ledger.lock();
         ledger.settle(&telemetry);
         match take(&mut ledger.sessions, session_id) {
             Some(session) => {
@@ -272,7 +282,7 @@ impl PixChunks {
     }
 
     fn recent_telemetry(&self) -> String {
-        let mut cached = self.telemetry.lock().expect("pix telemetry lock poisoned");
+        let mut cached = self.telemetry.lock();
         if let Some((at, text)) = cached.as_ref()
             && at.elapsed() < TELEMETRY_MAX_AGE
         {
@@ -421,7 +431,7 @@ mod tests {
 
     /// `PixChunks::stats` with a given scrape instead of the live registry.
     fn stats_with(chunks: &PixChunks, session_id: &str, telemetry: &str) -> ipc::PixChunkStats {
-        let mut ledger = chunks.ledger.lock().expect("pix chunks lock poisoned");
+        let mut ledger = chunks.ledger.lock();
         ledger.settle(telemetry);
         match ledger.sessions.iter().find(|s| s.session_id == session_id) {
             Some(session) => derive(session, telemetry, price()),
@@ -450,14 +460,22 @@ mod tests {
     #[test]
     fn a_session_has_paid_once_a_deposit_settles_as_paid() {
         let chunks = PixChunks::default();
-        assert!(!chunks.has_paid("s1"));
+        assert!(!chunks.has_paid_with("s1", ""));
 
         chunks.record("s1", 1, CHUNK, &telemetry(0, 0.0, 0, 0));
-        assert!(!chunks.has_paid("s1"), "a requested chunk is not paid yet");
+        assert!(!chunks.has_paid_with("s1", ""), "a requested chunk is not paid yet");
 
         stats_with(&chunks, "s1", &telemetry(0, 0.0, 1, 0));
-        assert!(chunks.has_paid("s1"));
-        assert!(!chunks.has_paid("s2"));
+        assert!(chunks.has_paid_with("s1", ""));
+        assert!(!chunks.has_paid_with("s2", ""));
+    }
+
+    #[test]
+    fn a_deposit_sent_since_the_last_settle_counts_as_paid() {
+        let chunks = PixChunks::default();
+        chunks.record("s1", 1, CHUNK, &telemetry(0, 0.0, 0, 0));
+
+        assert!(chunks.has_paid_with("s1", &telemetry(0, 0.0, 1, 0)));
     }
 
     #[test]
@@ -465,7 +483,7 @@ mod tests {
         let chunks = PixChunks::default();
         chunks.record("s1", 1, CHUNK, &telemetry(0, 0.0, 0, 0));
         stats_with(&chunks, "s1", &telemetry(0, 0.0, 0, 1));
-        assert!(!chunks.has_paid("s1"));
+        assert!(!chunks.has_paid_with("s1", ""));
     }
 
     #[test]
@@ -485,7 +503,7 @@ mod tests {
         assert_eq!(stats.phase, ipc::PixPhase::PaymentFailed);
         assert_eq!(stats.chunks_failed, 3);
         assert_eq!(
-            chunks.ledger.lock().unwrap().sessions[0].outcomes,
+            chunks.ledger.lock().sessions[0].outcomes,
             BTreeMap::from([(1, Deposit::Failed), (2, Deposit::Refused), (3, Deposit::Refused)])
         );
 
@@ -577,7 +595,7 @@ mod tests {
             chunks.record("s1", 1, CHUNK, &scrape);
             assert_eq!(chunks.payment_outcome("s1").0, None);
             assert_eq!(stats_with(&chunks, "s1", &scrape).phase, ipc::PixPhase::PaymentPending);
-            let ledger = chunks.ledger.lock().unwrap();
+            let ledger = chunks.ledger.lock();
             assert!(ledger.sessions[0].outcomes.is_empty());
             assert_eq!(ledger.unsettled, VecDeque::from([("s1".to_string(), 1)]));
         }
