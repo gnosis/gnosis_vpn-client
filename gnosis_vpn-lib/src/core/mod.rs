@@ -480,6 +480,8 @@ impl Core {
                 match resp {
                     ResponseFromRoot::KillswitchLockdown { request_id, res } => {
                         self.killswitch_armed |= res.is_ok();
+                        // Before the runner wakes: it opens the wg session right after, and that session's deposit must already be held.
+                        self.sync_pix_deposit_hold();
                         if let Some(Responder::Unit(tx)) = self.responders.remove(&request_id) {
                             let _ = tx.send(res).map_err(|_| {
                                 tracing::warn!("responder channel closed for killswitch lockdown response");
@@ -3204,13 +3206,15 @@ fn nerd_stats_telemetry() -> Option<String> {
     }
 }
 
-/// The armed killswitch blocks every relayer route but the attempt's side-car, so deposits wait for it.
+/// Deposits wait for the side-car (the only relayer route past the killswitch) and the registration (a failed one drops the session).
 fn pix_deposits_held(phase: &Phase, killswitch_armed: bool) -> bool {
-    let sidecar_open = match phase {
-        Phase::Connecting(conn) | Phase::Connected(conn) => conn.relayer_sidecar.is_some(),
+    let ready_to_pay = match phase {
+        Phase::Connecting(conn) | Phase::Connected(conn) => {
+            conn.relayer_sidecar.is_some() && conn.registration.is_some()
+        }
         _ => false,
     };
-    killswitch_armed && !sidecar_open
+    killswitch_armed && !ready_to_pay
 }
 
 /// The pump can die after the runner's last ping, so the runner's Ok would describe a dead tunnel.
@@ -3866,6 +3870,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_failed_attempt_reengages_the_deposit_hold() {
+        let TestCore { mut core, results, .. } = fresh_core().await;
+        let conn = ready_to_pay(attempt("exit", UpPhase::RegisterWg));
+        core.route_healths
+            .insert(conn.destination.key(), tracker(&conn.destination));
+        core.target = Some(conn.destination.connect_id.clone());
+        core.killswitch_armed = true;
+        core.phase = Phase::Connecting(conn);
+        assert!(!pix_deposits_held(&core.phase, core.killswitch_armed));
+
+        core.on_results(
+            Results::ConnectionResult {
+                res: Err(connection::up::Error::Runtime(
+                    "relayer side-car task failed".to_string(),
+                )),
+            },
+            &results,
+        )
+        .await;
+
+        // The wg session may already have asked for its deposit; it must wait in the hold through the retry delay.
+        assert!(matches!(core.phase, Phase::Connecting(_)), "retrying in place");
+        assert!(pix_deposits_held(&core.phase, core.killswitch_armed));
+        core.cancel_on_shutdown.cancel();
+    }
+
+    #[test]
+    fn an_opened_wg_session_is_kept_before_registration_finishes() {
+        let mut conn = attempt("exit", UpPhase::RegisterWg);
+
+        conn.connect_progress(connection::up::Progress::MainSessionOpen(session_metadata()));
+
+        // A register failure now still finds the session whose payment a retry can reuse.
+        assert!(matches!(
+            conn.ping_session,
+            Some((connection::up::SessionKind::Ping, _))
+        ));
+        assert!(matches!(conn.phase.1, UpPhase::RegisterWg));
+    }
+
+    #[tokio::test]
     async fn a_pump_exit_before_the_connect_result_fails_the_attempt() {
         let TestCore { mut core, results, .. } = fresh_core().await;
         let conn = attempt("exit", UpPhase::ConnectionEstablished);
@@ -3996,32 +4041,24 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_reconnect_keeps_the_paid_pseudonym_until_it_was_offered() {
+    async fn a_reconnect_keeps_the_paid_pseudonym_until_the_exit_refused_it() {
         use edgli::hopr_lib::api::types::crypto_random::Randomizable;
         let TestCore { mut core, results, .. } = fresh_core().await;
         let pseudonym = HoprPseudonym::random();
-        let mut never_offered = connected_with_key("exit");
-        never_offered.unoffered_paid_pseudonym = Some(pseudonym);
-        never_offered.connect_progress(connection::up::Progress::RegisterWg);
+        let mut not_refused = connected_with_key("exit");
+        not_refused.unoffered_paid_pseudonym = Some(pseudonym);
+        not_refused.connect_progress(connection::up::Progress::RegisterWg);
 
-        core.reconnect_in_place(never_offered, true, &results).await;
+        core.reconnect_in_place(not_refused, true, &results).await;
 
         let resume = core.resume.take().expect("key kept");
         assert_eq!(resume.paid_pseudonym, Some(pseudonym));
 
-        let mut offered = connected_with_key("exit");
-        offered.unoffered_paid_pseudonym = Some(pseudonym);
-        let registration = serde_json::from_value(serde_json::json!({
-            "public_key": "pub",
-            "ip": "10.128.0.5",
-            "newly_registered": false,
-            "server_public_key": "srv",
-            "preshared_key": "psk",
-        }))
-        .expect("valid registration");
-        offered.connect_progress(connection::up::Progress::OpenPing(registration));
+        let mut refused = connected_with_key("exit");
+        refused.unoffered_paid_pseudonym = Some(pseudonym);
+        refused.connect_progress(connection::up::Progress::PaidPseudonymRefused);
 
-        core.reconnect_in_place(offered, true, &results).await;
+        core.reconnect_in_place(refused, true, &results).await;
 
         let resume = core.resume.take().expect("key kept");
         assert_eq!(resume.paid_pseudonym, None);
@@ -4221,10 +4258,30 @@ mod tests {
         conn
     }
 
+    fn ready_to_pay(conn: connection::up::Up) -> connection::up::Up {
+        let mut conn = with_sidecar(conn);
+        conn.registration = Some(
+            serde_json::from_value(serde_json::json!({
+                "public_key": "pub",
+                "ip": "10.128.0.5",
+                "newly_registered": false,
+                "server_public_key": "srv",
+                "preshared_key": "psk",
+            }))
+            .expect("valid registration"),
+        );
+        conn
+    }
+
     #[test]
-    fn pix_deposits_wait_while_the_armed_killswitch_has_no_sidecar() {
+    fn pix_deposits_wait_for_the_sidecar_and_the_registration() {
         assert!(pix_deposits_held(
             &Phase::Connecting(attempt("exit", UpPhase::KillswitchLockdown)),
+            true
+        ));
+        // A registration that then fails drops the session, so its deposit must not be in flight.
+        assert!(pix_deposits_held(
+            &Phase::Connecting(with_sidecar(attempt("exit", UpPhase::RegisterWg))),
             true
         ));
         // Without its side-car a connected session's relayer calls would ride the tunnel they pay for.
@@ -4237,13 +4294,13 @@ mod tests {
     }
 
     #[test]
-    fn pix_deposits_flow_once_the_sidecar_is_open_or_the_killswitch_is_lifted() {
+    fn pix_deposits_flow_once_ready_to_pay_or_the_killswitch_is_lifted() {
         assert!(!pix_deposits_held(
-            &Phase::Connecting(with_sidecar(attempt("exit", UpPhase::KillswitchLockdown))),
+            &Phase::Connecting(ready_to_pay(attempt("exit", UpPhase::KillswitchLockdown))),
             true
         ));
         assert!(!pix_deposits_held(
-            &Phase::Connected(with_sidecar(attempt("exit", UpPhase::AdjustToMain))),
+            &Phase::Connected(ready_to_pay(attempt("exit", UpPhase::AdjustToMain))),
             true
         ));
         assert!(!pix_deposits_held(
