@@ -61,6 +61,10 @@ pub struct Cli {
     /// Allow experimental multi-hop connections with 2+ hops (only for testing purposes)
     #[arg(long)]
     pub allow_experimental: bool,
+
+    /// Trust the cached Safe as is and never deploy one: for test nodes in a Safe they do not own
+    #[arg(long)]
+    pub use_shared_safe: bool,
 }
 
 pub fn parse() -> Cli {
@@ -73,6 +77,7 @@ impl Cli {
         let allow = worker_params::AllowFlags {
             insecure: self.allow_insecure,
             experimental: self.allow_experimental,
+            shared_safe: self.use_shared_safe,
         };
 
         SpawnParams::new(allow, self.hopr_blokli_url.clone(), pinned_blokli_ip, user_dirs)
@@ -115,5 +120,33 @@ mod tests {
             "/tmp/gnosis.toml",
         ];
         assert!(Cli::try_parse_from(args).is_err());
+    }
+
+    fn worker_params(args: Vec<&str>) -> anyhow::Result<worker_params::WorkerParams> {
+        let cli = Cli::try_parse_from(args)?;
+        let dirs = gnosis_vpn_lib::dirs::user_dirs(std::path::Path::new("/tmp"));
+        let spawn = cli.spawn_params(None, dirs);
+        Ok(worker_params::WorkerParams::new(
+            spawn,
+            Ipv4Addr::LOCALHOST,
+            "jura-dev".to_string(),
+        )?)
+    }
+
+    #[test]
+    fn the_cached_safe_is_checked_on_chain_by_default() -> anyhow::Result<()> {
+        assert!(!worker_params(base_args())?.use_shared_safe());
+
+        Ok(())
+    }
+
+    #[test]
+    fn use_shared_safe_reaches_the_worker() -> anyhow::Result<()> {
+        let mut args = base_args();
+        args.push("--use-shared-safe");
+
+        assert!(worker_params(args)?.use_shared_safe());
+
+        Ok(())
     }
 }

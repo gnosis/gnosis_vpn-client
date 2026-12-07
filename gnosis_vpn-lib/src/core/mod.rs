@@ -50,6 +50,7 @@ enum Responder {
 }
 
 const NODE_WXHOPR_WITHDRAW_INTERVAL: Duration = Duration::from_secs(45);
+const SHARED_SAFE_RETRY_DELAY: Duration = Duration::from_secs(10);
 /// Slowest graph walk cadence while a destination is not routable yet or a target is pending.
 const ROUTABILITY_EAGER_INTERVAL: Duration = Duration::from_secs(10);
 /// The probing policy is time-driven, and without an app nothing else wakes Core.
@@ -880,12 +881,19 @@ impl Core {
                         self.spawn_strategy_sample_runner(results_sender, Duration::ZERO);
                         self.spawn_wait_for_running(results_sender, Duration::from_secs(1));
                     }
-                    Err(err) => {
-                        // Safety net when the cached safe check never got an answer.
-                        tracing::error!(?err, "hopr runner failed to start - re-checking safe on chain");
-                        self.set_aside_cached_safe().await;
-                        self.check_safe_on_chain(results_sender);
-                    }
+                    Err(err) => match (self.worker_params.use_shared_safe(), self.phase.clone()) {
+                        // The owner lookup cannot find a shared Safe, so the chain re-check would only deploy one.
+                        (true, Phase::Starting { safe_module, .. }) => {
+                            tracing::error!(?err, "hopr runner failed to start with the shared safe - retrying");
+                            self.start_hopr_runner(safe_module, results_sender, SHARED_SAFE_RETRY_DELAY);
+                        }
+                        _ => {
+                            // Safety net when the cached safe check never got an answer.
+                            tracing::error!(?err, "hopr runner failed to start - re-checking safe on chain");
+                            self.set_aside_cached_safe().await;
+                            self.check_safe_on_chain(results_sender);
+                        }
+                    },
                 }
             }
 
@@ -1598,6 +1606,10 @@ impl Core {
     }
 
     fn trigger_deploy_safe(&mut self, results_sender: &mpsc::Sender<Results>) {
+        if self.worker_params.use_shared_safe() {
+            tracing::warn!("no cached safe in shared safe mode - waiting, a safe is never deployed in this mode");
+            return;
+        }
         if let Phase::CheckingSafe {
             node_balance: Querying::Success(presafe),
             query_safe: Querying::Success(None),
@@ -1739,7 +1751,11 @@ impl Core {
                 tracing::debug!(?safe_module, "found existing safe module - starting hopr runner");
                 // The cache may belong to another network or identity, so the chain gets asked meanwhile.
                 self.start_hopr_runner(safe_module, results_sender, Duration::ZERO);
-                self.spawn_cached_safe_check_runner(results_sender);
+                if self.worker_params.use_shared_safe() {
+                    tracing::info!("using the cached safe as shared safe - skipping its on-chain owner check");
+                } else {
+                    self.spawn_cached_safe_check_runner(results_sender);
+                }
             }
             Err(err) => {
                 if matches!(err, hopr_config::Error::NoFile) {
@@ -3456,10 +3472,11 @@ mod tests {
     }
 
     async fn fresh_core() -> TestCore {
-        core_spawned_with(|spawn| spawn).await
+        core_spawned_with(crate::worker_params::AllowFlags::default(), |spawn| spawn).await
     }
 
     async fn core_spawned_with(
+        allow: crate::worker_params::AllowFlags,
         adjust: impl FnOnce(crate::worker_params::SpawnParams) -> crate::worker_params::SpawnParams,
     ) -> TestCore {
         let state_home = tempfile::tempdir().expect("temp dir");
@@ -3470,7 +3487,7 @@ mod tests {
         tokio::fs::write(&path, toml).await.expect("write config");
         let config = crate::config::read(&path).await.expect("valid config");
         let spawn = crate::worker_params::SpawnParams::new(
-            crate::worker_params::AllowFlags::default(),
+            allow,
             "https://blokli.invalid".parse().expect("valid url"),
             None,
             crate::dirs::user_dirs(state_home.path()),
@@ -3715,6 +3732,83 @@ mod tests {
         assert!(matches!(core.phase, Phase::CheckingSafe { .. }));
         assert!(!hopr_config::safe_file(&cache_dir).exists());
         assert!(cache_dir.join("hopr.safe.stale").exists());
+    }
+
+    async fn shared_safe_core() -> TestCore {
+        let allow = crate::worker_params::AllowFlags {
+            shared_safe: true,
+            ..Default::default()
+        };
+        core_spawned_with(allow, |spawn| spawn).await
+    }
+
+    #[tokio::test]
+    async fn a_failed_start_with_a_shared_safe_retries_it_and_keeps_the_cache() {
+        let TestCore {
+            mut core,
+            results,
+            _state_home,
+            ..
+        } = shared_safe_core().await;
+        let cache_dir = core.worker_params.network_cache_dir();
+        hopr_config::store_safe(&cache_dir, &cached_safe())
+            .await
+            .expect("store cached safe");
+        core.phase = Phase::Starting {
+            safe_module: cached_safe(),
+            edgli_init_state: None,
+            issue: None,
+        };
+
+        core.on_results(
+            Results::Hopr {
+                res: Err(runner::Error::Chain(edgli::errors::EdgliError::OsError(
+                    "safe does not exist".to_string(),
+                ))),
+            },
+            &results,
+        )
+        .await;
+        core.cancel_on_shutdown.cancel();
+
+        let retried_with = starting_safe(&core.phase).expect("still starting");
+        assert!(retried_with.matches(&cached_safe()));
+        assert!(core.hopr_runner.is_some());
+        assert!(hopr_config::safe_file(&cache_dir).exists());
+        assert!(!cache_dir.join("hopr.safe.stale").exists());
+    }
+
+    #[tokio::test]
+    async fn a_funded_node_never_deploys_a_safe_in_shared_safe_mode() {
+        let TestCore {
+            mut core,
+            results,
+            _state_home,
+            ..
+        } = shared_safe_core().await;
+        core.minimum_balance_recommendation = Some(balance::BalanceRecommendation {
+            wxhopr: balance::Balance::<balance::WxHOPR>::zero(),
+            xdai: balance::Balance::<balance::XDai>::zero(),
+            channel_stakes: balance::Balance::<balance::WxHOPR>::zero(),
+            pix_pool: balance::Balance::<balance::WxHOPR>::zero(),
+            fee_to_start: balance::Balance::<balance::WxHOPR>::zero(),
+            txs_to_start: 0,
+            xdai_fee_per_tx: balance::Balance::<balance::XDai>::zero(),
+            topup_headroom: balance::Balance::<balance::WxHOPR>::zero(),
+            pix_top_up: balance::Balance::<balance::WxHOPR>::zero(),
+            pix_min_available: balance::Balance::<balance::WxHOPR>::zero(),
+            channel_max_balance: balance::Balance::<balance::WxHOPR>::zero(),
+        });
+        core.phase = Phase::CheckingSafe {
+            node_balance: Querying::Success(balance::PreSafe::default()),
+            query_safe: Querying::Init,
+            deploy_safe_issue: None,
+        };
+
+        core.on_results(Results::QuerySafe { res: Ok(None) }, &results).await;
+        core.cancel_on_shutdown.cancel();
+
+        assert!(matches!(core.phase, Phase::CheckingSafe { .. }), "{:?}", core.phase);
     }
 
     #[tokio::test]
@@ -4659,7 +4753,10 @@ mod tests {
             mut from_core,
             results,
             ..
-        } = core_spawned_with(|spawn| spawn.with_pinned_peer_hosts(pinned.into_iter().collect())).await;
+        } = core_spawned_with(crate::worker_params::AllowFlags::default(), |spawn| {
+            spawn.with_pinned_peer_hosts(pinned.into_iter().collect())
+        })
+        .await;
 
         core.on_results(
             Results::AnnouncedPeers {

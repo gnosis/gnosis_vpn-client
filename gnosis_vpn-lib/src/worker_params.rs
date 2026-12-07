@@ -45,6 +45,7 @@ pub enum Error {
 pub struct SpawnParams {
     allow_insecure: bool,
     allow_experimental: bool,
+    use_shared_safe: bool,
     blokli_url: Url,
     /// Set while root's killswitch blocks DNS: the address the previous worker used.
     pinned_blokli_ip: Option<Ipv4Addr>,
@@ -57,6 +58,7 @@ pub struct SpawnParams {
 pub struct WorkerParams {
     allow_insecure: bool,
     allow_experimental: bool,
+    use_shared_safe: bool,
     blokli_url: Url,
     /// Fixed for edgli's lifetime; a move is only picked up by a new worker.
     blokli_ip: Ipv4Addr,
@@ -94,6 +96,8 @@ impl NetworkLookupError {
 pub struct AllowFlags {
     pub insecure: bool,
     pub experimental: bool,
+    /// Trust the cached Safe: a shared test Safe is not owned by this node, so Blokli's owner lookup misses it.
+    pub shared_safe: bool,
 }
 
 impl SpawnParams {
@@ -101,6 +105,7 @@ impl SpawnParams {
         Self {
             allow_insecure: allow.insecure,
             allow_experimental: allow.experimental,
+            use_shared_safe: allow.shared_safe,
             blokli_url,
             pinned_blokli_ip,
             pinned_peer_hosts: BTreeMap::new(),
@@ -174,6 +179,7 @@ impl WorkerParams {
         let SpawnParams {
             allow_insecure,
             allow_experimental,
+            use_shared_safe,
             blokli_url,
             pinned_blokli_ip,
             pinned_peer_hosts,
@@ -182,6 +188,7 @@ impl WorkerParams {
         Ok(Self {
             allow_insecure,
             allow_experimental,
+            use_shared_safe,
             blokli_url,
             blokli_ip,
             spawned_armed: pinned_blokli_ip.is_some(),
@@ -294,6 +301,10 @@ impl WorkerParams {
 
     pub fn allow_experimental(&self) -> bool {
         self.allow_experimental
+    }
+
+    pub fn use_shared_safe(&self) -> bool {
+        self.use_shared_safe
     }
 
     pub fn blokli_url(&self) -> Url {
@@ -477,6 +488,26 @@ mod tests {
 
         assert_eq!(restored.pinned_peer_hosts, hosts);
         assert!(restored.without_pin().pinned_peer_hosts.is_empty());
+    }
+
+    #[test]
+    fn use_shared_safe_survives_a_serde_roundtrip() {
+        let allow = AllowFlags {
+            shared_safe: true,
+            ..Default::default()
+        };
+        let spawn = SpawnParams::new(
+            allow,
+            url("https://blokli.example.com/"),
+            None,
+            dirs::user_dirs(std::path::Path::new("/tmp")),
+        );
+
+        let json = serde_json::to_string(&spawn).unwrap();
+        let restored: SpawnParams = serde_json::from_str(&json).unwrap();
+        let params = WorkerParams::new(restored, BLOKLI_IP, "jura-dev".to_string()).unwrap();
+
+        assert!(params.use_shared_safe());
     }
 
     #[test]
