@@ -3709,7 +3709,7 @@ dependencies = [
 [[package]]
 name = "edgli"
 version = "5.4.0"
-source = "git+https://github.com/hoprnet/edge-client.git?branch=mj%2Fcowswap-refuel#93278550147df28678694361c516b38645f0e565"
+source = "git+https://github.com/hoprnet/edge-client.git?branch=mj%2Fcowswap-refuel#6329c58c78e3d16b4b4baa951ce2b59692e3082c"
 dependencies = [
  "anyhow",
  "async-signal",
