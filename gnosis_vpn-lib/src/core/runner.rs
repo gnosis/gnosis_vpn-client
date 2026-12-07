@@ -98,6 +98,7 @@ pub(crate) enum Results {
     Refuel {
         /// The Safe the attempt sold from, so a result outliving it is told apart.
         safe: Address,
+        attempt: u64,
         res: Result<cowswap::Outcome, Error>,
     },
     AnnouncedPeers {
@@ -351,12 +352,14 @@ pub(crate) async fn refuel(
     blokli_timeout: Duration,
     cfg: RefuelConfig,
     safe_address: Address,
+    attempt: u64,
     results_sender: mpsc::Sender<Results>,
 ) {
     let res = run_refuel(&worker_params, blokli_timeout, &cfg, safe_address).await;
     let _ = results_sender
         .send(Results::Refuel {
             safe: safe_address,
+            attempt,
             res,
         })
         .await;

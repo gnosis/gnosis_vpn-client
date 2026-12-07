@@ -135,6 +135,8 @@ pub struct Core {
     /// A permanent failure is a verdict on the Safe that got it, not on its replacement.
     refuel_disabled_safe: Option<Address>,
     cancel_refuel: CancellationToken,
+    /// Numbers the attempt whose result counts; a cancelled one may already have queued its own.
+    refuel_attempt: u64,
     incentive_operations: Option<Arc<dyn IncentiveOperations>>,
     /// Dropping it stops the watch task.
     ticket_params: Option<edgli::TicketParamsWatcher>,
@@ -325,6 +327,7 @@ impl Core {
             refuel_safe: None,
             refuel_disabled_safe: None,
             cancel_refuel: cancel_on_shutdown.child_token(),
+            refuel_attempt: 0,
             hopr: None,
             hopr_runner: None,
             incentive_operations: None,
@@ -870,7 +873,7 @@ impl Core {
                 self.on_results_cached_safe_checked(chain_safe, results_sender).await
             }
             Results::DeploySafe { res } => self.on_results_deploy_safe(res, results_sender).await,
-            Results::Refuel { safe, res } => self.on_results_refuel(safe, res),
+            Results::Refuel { safe, attempt, res } => self.on_results_refuel(safe, attempt, res),
 
             Results::PersistSafe { res, safe_module } => match res {
                 Ok(()) => {
@@ -1631,7 +1634,11 @@ impl Core {
         }
     }
 
-    fn on_results_refuel(&mut self, safe: Address, res: Result<cowswap::Outcome, runner::Error>) {
+    fn on_results_refuel(&mut self, safe: Address, attempt: u64, res: Result<cowswap::Outcome, runner::Error>) {
+        if attempt != self.refuel_attempt {
+            tracing::debug!(%safe, ?res, "ignoring result of a cancelled refuel attempt");
+            return;
+        }
         // Its verdict is about another Safe, e.g. a signature the replaced one rejects for good.
         if self.refuel_safe != Some(safe) {
             tracing::warn!(%safe, ?res, "ignoring refuel result for a replaced safe");
@@ -1677,6 +1684,7 @@ impl Core {
             return;
         };
         self.refuel = cowswap::State::InFlight;
+        self.refuel_attempt += 1;
         tracing::info!(%node_xdai, "gas empty - refueling via cow protocol");
         self.spawn_refuel_runner(safe_address, results_sender);
     }
@@ -1689,12 +1697,14 @@ impl Core {
             tracing::info!("refuel can no longer reach cow - attempt stopped until it can");
             self.cancel_refuel.cancel();
             self.cancel_refuel = self.cancel_on_shutdown.child_token();
+            self.refuel_attempt += 1;
             self.refuel = cowswap::State::Idle;
         }
     }
 
     fn spawn_refuel_runner(&self, safe_address: Address, results_sender: &mpsc::Sender<Results>) {
         let cancel = self.cancel_refuel.clone();
+        let attempt = self.refuel_attempt;
         let worker_params = self.worker_params.clone();
         let blokli_timeout = self.config.blokli.request_timeout;
         let cfg = self.config.refuel.clone();
@@ -1706,6 +1716,7 @@ impl Core {
                     blokli_timeout,
                     cfg,
                     safe_address,
+                    attempt,
                     results_sender,
                 ))
                 .await
@@ -3849,6 +3860,7 @@ mod tests {
         core.refuel = cowswap::State::InFlight;
         core.on_results_refuel(
             safe_address(&cached_safe()),
+            core.refuel_attempt,
             Err(cowswap::Error::UnsupportedChain(1).into()),
         );
 
@@ -3881,6 +3893,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_cancelled_refuel_attempt_cannot_decide_for_the_next_one() {
+        let TestCore {
+            mut core, _state_home, ..
+        } = fresh_core().await;
+        core.refuel_safe = Some(safe_address(&chain_safe()));
+        core.refuel = cowswap::State::InFlight;
+        core.phase = Phase::HoprRunning;
+        core.target = Some("exit".to_string());
+        let cancelled = core.refuel_attempt;
+        core.sync_refuel_reach();
+        core.refuel = cowswap::State::InFlight;
+
+        core.on_results_refuel(
+            safe_address(&chain_safe()),
+            cancelled,
+            Err(cowswap::Error::UnsupportedChain(1).into()),
+        );
+        assert!(matches!(core.refuel, cowswap::State::InFlight));
+    }
+
+    #[tokio::test]
     async fn a_refuel_result_for_a_replaced_safe_does_not_disable_refueling() {
         let TestCore {
             mut core, _state_home, ..
@@ -3890,6 +3923,7 @@ mod tests {
 
         core.on_results_refuel(
             safe_address(&cached_safe()),
+            core.refuel_attempt,
             Err(cowswap::Error::UnsupportedChain(1).into()),
         );
         assert!(matches!(core.refuel, cowswap::State::Idle));
@@ -3897,6 +3931,7 @@ mod tests {
         core.refuel = cowswap::State::InFlight;
         core.on_results_refuel(
             safe_address(&chain_safe()),
+            core.refuel_attempt,
             Err(cowswap::Error::UnsupportedChain(1).into()),
         );
         assert!(matches!(core.refuel, cowswap::State::Disabled));
@@ -3912,7 +3947,7 @@ mod tests {
         core.refuel = cowswap::State::InFlight;
 
         let unreadable = worker_params::Error::PassFileMissing { dir: "identity".into() };
-        core.on_results_refuel(safe_address(&chain_safe()), Err(unreadable.into()));
+        core.on_results_refuel(safe_address(&chain_safe()), core.refuel_attempt, Err(unreadable.into()));
 
         assert!(matches!(core.refuel, cowswap::State::CoolingDown(_)));
     }
