@@ -301,6 +301,14 @@ mod tests {
     }
 
     #[test]
+    fn stats_report_a_handshake_only_once_the_session_exists() {
+        let (mut client, mut server) = tunnel_pair(&["10.0.0.0/24".parse().unwrap()]);
+        assert!(client.stats().time_since_last_handshake.is_none());
+        complete_handshake(&mut client, &mut server);
+        assert!(client.stats().time_since_last_handshake.is_some());
+    }
+
+    #[test]
     fn new_rejects_invalid_key() {
         let all = ["0.0.0.0/0".parse().unwrap()];
         let good = BASE64_STANDARD.encode([7u8; 32]);

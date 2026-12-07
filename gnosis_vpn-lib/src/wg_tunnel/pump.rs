@@ -10,6 +10,7 @@
 //! TUN reader - replacing the old UDP bridge's silent-drop ingress queue.
 
 use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 
 use std::time::Duration;
 
@@ -161,6 +162,8 @@ async fn send_tun<TS: TunSender>(tun_tx: &mut TS, packet: &[u8]) -> Result<Sent,
 /// (head-of-line), which is acceptable since the mixnet, not WG crypto, is the
 /// bottleneck; the send timeout bound guarantees a wedged write can never
 /// stall expiry detection and reconnect forever.
+///
+/// `handshake_done` is cancelled once the first WireGuard session exists.
 pub async fn run<E, NS, NR, TS, TR>(
     mut engine: E,
     mut net_tx: NS,
@@ -168,6 +171,7 @@ pub async fn run<E, NS, NR, TS, TR>(
     mut tun_tx: TS,
     mut tun_rx: TR,
     sample_sender: mpsc::Sender<TunnelStatsSample>,
+    handshake_done: CancellationToken,
 ) -> Result<PumpExit, Error>
 where
     E: TunnelEngine + Send + 'static,
@@ -218,6 +222,12 @@ where
                     Some(n) => {
                         debug_assert!(n <= net_buf.len(), "NetworkReceiver reported oversized read");
                         let outputs = engine.decapsulate(&net_buf[..n])?;
+                        // Only an inbound handshake response can create the session, so checking here is enough.
+                        let first_session =
+                            !handshake_done.is_cancelled() && engine.stats().time_since_last_handshake.is_some();
+                        if first_session {
+                            handshake_done.cancel();
+                        }
                         // Stragglers for a previous incarnation say nothing about this stream's health.
                         if !outputs.stale_receiver {
                             decap_window_total += 1;
@@ -381,6 +391,9 @@ mod tests {
         decap_always_fails: bool,
         /// When set, every `decapsulate` reports a previous incarnation's straggler.
         decap_always_stale: bool,
+        /// The decapsulate count from which `stats` reports a WireGuard session.
+        session_from_decap: Option<usize>,
+        decaps: usize,
     }
     impl TunnelEngine for ScriptedEngine {
         fn handshake_initiation(&mut self) -> Result<Vec<u8>, Error> {
@@ -392,6 +405,7 @@ mod tests {
             Ok(Some(packet.to_vec()))
         }
         fn decapsulate(&mut self, _datagram: &[u8]) -> Result<Outputs, Error> {
+            self.decaps += 1;
             if self.decap_always_fails {
                 return Ok(Outputs {
                     decap_failed: true,
@@ -410,7 +424,11 @@ mod tests {
             Ok(self.ticks.pop_front().unwrap_or_default())
         }
         fn stats(&self) -> crate::wg_tunnel::TunnelStatsSample {
-            crate::wg_tunnel::TunnelStatsSample::default()
+            let has_session = self.session_from_decap.is_some_and(|from| self.decaps >= from);
+            crate::wg_tunnel::TunnelStatsSample {
+                time_since_last_handshake: has_session.then_some(Duration::ZERO),
+                ..Default::default()
+            }
         }
     }
 
@@ -444,6 +462,7 @@ mod tests {
             ChannelTx(tun_out_tx),
             ChannelRx(tun_in),
             stats_sender(),
+            CancellationToken::new(),
         ));
         assert_eq!(net_out.recv().await, Some(vec![0xaa, 0xbb, 0xcc]));
         handle.abort();
@@ -473,10 +492,66 @@ mod tests {
             ChannelTx(tun_out_tx),
             ChannelRx(tun_in),
             stats_sender(),
+            CancellationToken::new(),
         ));
         net_in_tx.send(vec![0x01, 0x02]).await.unwrap();
         assert_eq!(tun_out.recv().await, Some(packet));
         handle.abort();
+    }
+
+    /// Feeds two inbound datagrams and reports whether `handshake_done` was cancelled after each one.
+    async fn handshake_done_after_each_decap(session_from_decap: Option<usize>) -> (bool, bool) {
+        let first = ipv4_packet([10, 128, 0, 1], [10, 0, 0, 2]);
+        let second = ipv4_packet([10, 128, 0, 1], [10, 0, 0, 3]);
+        let engine = ScriptedEngine {
+            init: vec![1],
+            decap: VecDeque::from([
+                Outputs {
+                    to_tun: vec![first.clone()],
+                    ..Default::default()
+                },
+                Outputs {
+                    to_tun: vec![second.clone()],
+                    ..Default::default()
+                },
+            ]),
+            session_from_decap,
+            ..Default::default()
+        };
+        let (net_tx, _net_out) = channel(8);
+        let (tun_out_tx, mut tun_out) = channel(8);
+        let (net_in_tx, net_in) = channel::<Vec<u8>>(8);
+        let (_keep_tun_in, tun_in) = channel::<Vec<u8>>(8);
+        let handshake_done = CancellationToken::new();
+
+        let handle = tokio::spawn(run(
+            engine,
+            ChannelTx(net_tx),
+            ChannelRx(net_in),
+            ChannelTx(tun_out_tx),
+            ChannelRx(tun_in),
+            stats_sender(),
+            handshake_done.clone(),
+        ));
+        // The TUN write follows the session check, so receiving it orders the assertions.
+        net_in_tx.send(vec![0x01]).await.unwrap();
+        assert_eq!(tun_out.recv().await, Some(first));
+        let after_first = handshake_done.is_cancelled();
+        net_in_tx.send(vec![0x02]).await.unwrap();
+        assert_eq!(tun_out.recv().await, Some(second));
+        let after_second = handshake_done.is_cancelled();
+        handle.abort();
+        (after_first, after_second)
+    }
+
+    #[tokio::test]
+    async fn pump_reports_handshake_done_on_the_decap_that_brings_the_session() {
+        assert_eq!(handshake_done_after_each_decap(Some(2)).await, (false, true));
+    }
+
+    #[tokio::test]
+    async fn pump_without_a_session_never_reports_handshake_done() {
+        assert_eq!(handshake_done_after_each_decap(None).await, (false, false));
     }
 
     #[tokio::test]
@@ -497,6 +572,7 @@ mod tests {
             ChannelTx(tun_out_tx),
             ChannelRx(tun_in),
             stats_sender(),
+            CancellationToken::new(),
         ));
         // First datagram out is the handshake init; then our echoed packet.
         assert_eq!(net_out.recv().await, Some(vec![0xff]));
@@ -527,6 +603,7 @@ mod tests {
             ChannelTx(tun_out_tx),
             ChannelRx(tun_in),
             stats_sender(),
+            CancellationToken::new(),
         ));
         assert_eq!(net_out.recv().await, Some(vec![1])); // handshake init
         net_in_tx.send(vec![0xde, 0xad]).await.unwrap(); // dropped datagram
@@ -561,6 +638,7 @@ mod tests {
             ChannelTx(tun_out_tx),
             ChannelRx(tun_in),
             stats_sender(),
+            CancellationToken::new(),
         ));
         // Feed more than a full window; every datagram fails, so the guard fires.
         for _ in 0..(super::DECAP_FAILURE_WINDOW + 16) {
@@ -592,6 +670,7 @@ mod tests {
             ChannelTx(tun_out_tx),
             ChannelRx(tun_in),
             stats_sender(),
+            CancellationToken::new(),
         ));
         assert_eq!(net_out.recv().await, Some(vec![1])); // handshake init
         for _ in 0..(super::DECAP_FAILURE_WINDOW + 16) {
@@ -627,6 +706,7 @@ mod tests {
                 ChannelTx(tun_out_tx),
                 ChannelRx(tun_in),
                 stats_sender(),
+                CancellationToken::new(),
             ),
         )
         .await
@@ -656,6 +736,7 @@ mod tests {
             ChannelTx(tun_out_tx),
             ChannelRx(tun_in),
             stats_sender(),
+            CancellationToken::new(),
         )
         .await
         .expect_err("a wedged write must be fatal");
@@ -687,6 +768,7 @@ mod tests {
             FailingTx(std::io::ErrorKind::PermissionDenied),
             ChannelRx(tun_in),
             stats_sender(),
+            CancellationToken::new(),
         )
         .await
         .expect_err("a TUN write error must be fatal");
@@ -710,6 +792,7 @@ mod tests {
             ChannelTx(tun_out_tx),
             FailingRx(std::io::ErrorKind::PermissionDenied),
             stats_sender(),
+            CancellationToken::new(),
         )
         .await
         .expect_err("a TUN read error must be fatal");
@@ -738,6 +821,7 @@ mod tests {
                 ChannelTx(tun_out_tx),
                 ChannelRx(tun_in),
                 stats_sender(),
+                CancellationToken::new(),
             ),
         )
         .await
@@ -773,6 +857,7 @@ mod tests {
                 ChannelTx(tun_out_tx),
                 ChannelRx(tun_in),
                 stats_sender(),
+                CancellationToken::new(),
             ),
         )
         .await
@@ -802,6 +887,7 @@ mod tests {
                 ChannelTx(tun_out_tx),
                 ChannelRx(tun_in),
                 stats_sender(),
+                CancellationToken::new(),
             ),
         )
         .await
@@ -831,6 +917,7 @@ mod tests {
                 ChannelTx(tun_out_tx),
                 ChannelRx(tun_in),
                 stats_sender(),
+                CancellationToken::new(),
             ),
         )
         .await
@@ -896,6 +983,7 @@ mod tests {
             ChannelTx(tun_out_tx),
             ChannelRx(tun_in_rx),
             stats_sender(),
+            CancellationToken::new(),
         ));
 
         // Inject an outbound packet from the "applications" side of the TUN.
@@ -963,6 +1051,7 @@ mod tests {
             ChannelTx(tun_out_tx),
             ChannelRx(tun_in_rx),
             stats_sender(),
+            CancellationToken::new(),
         ));
 
         // Drive the server inline over the raw session bytes so ordering is fully

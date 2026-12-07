@@ -1,18 +1,19 @@
 //! Various runner tasks that might get extracted into their own modules once applicable.
 //! These function expect to be spawn and will deliver their result or progress via channels.
 
-use backon::{ExponentialBuilder, Retryable};
+use backon::{BackoffBuilder, ExponentialBuilder, Retryable};
 use edgli::blokli::{IncentiveOperations, make_incentive_operations};
 use edgli::cowswap;
 use edgli::hopr_lib::HopRouting;
 use edgli::hopr_lib::api::node::HoprState;
 use edgli::hopr_lib::api::types::primitive::prelude::{Address, HoprBalance};
 use edgli::{BlockchainConnectorConfig, EdgliInitState};
+use futures_util::StreamExt;
 use thiserror::Error;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time;
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt::{self, Display};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -20,6 +21,7 @@ use std::time::Duration;
 
 use crate::compat::SafeModule;
 use crate::connection::destination::{Destination, ExitKey};
+use crate::hopr::api::resolve_peer_host;
 use crate::hopr::blokli_config::BlokliConfig;
 use crate::hopr::types::SessionClientMetadata;
 use crate::hopr::{Hopr, HoprError, PixPool, RefuelConfig, config as hopr_config};
@@ -33,6 +35,8 @@ use super::startup_issue;
 
 /// Announced peers only feed killswitch exemptions, which tolerate a slow refresh.
 const ANNOUNCED_PEERS_INTERVAL: Duration = Duration::from_secs(90);
+/// Announced hostnames looked up at the same time.
+const PEER_HOST_RESOLVE_CONCURRENCY: usize = 16;
 
 /// Results indicate events that arise from concurrent runners.
 /// These runners are usually spawned and want to report data or progress back to the core application loop.
@@ -98,6 +102,11 @@ pub(crate) enum Results {
     },
     AnnouncedPeers {
         res: Result<HashMap<Address, peer::Peer>, Error>,
+    },
+    /// Only the hostnames whose lookup succeeded.
+    PeerHostsResolved {
+        lookup: u64,
+        resolved: HashMap<String, Vec<std::net::Ipv4Addr>>,
     },
     /// One graph walk over every configured destination.
     Routability {
@@ -368,13 +377,50 @@ pub(crate) async fn wait_for_running(hopr: Arc<Hopr>, results_sender: mpsc::Send
 
 pub(crate) async fn announced_peers_loop(hopr: Arc<Hopr>, results_sender: mpsc::Sender<Results>) {
     tracing::debug!("starting announced peers runner");
+    fetch_peers_loop(
+        || async { hopr.announced_peers().await.map_err(Error::from) },
+        results_sender,
+    )
+    .await
+}
+
+/// A failed or empty fetch is retried soon, as a connect waits for the first usable one.
+async fn fetch_peers_loop<F, Fut>(fetch: F, results_sender: mpsc::Sender<Results>)
+where
+    F: Fn() -> Fut,
+    Fut: Future<Output = Result<HashMap<Address, peer::Peer>, Error>>,
+{
+    let mut retry_delays = remote_data::backoff_expo_short_delay().without_max_times().build();
     loop {
-        let res = hopr.announced_peers().await.map_err(Error::from);
+        let res = fetch().await;
+        let is_usable = res.as_ref().is_ok_and(|peers| !peers.is_empty());
         if results_sender.send(Results::AnnouncedPeers { res }).await.is_err() {
             return; // Core is gone
         }
-        time::sleep(ANNOUNCED_PEERS_INTERVAL).await;
+        let delay = if is_usable {
+            retry_delays = remote_data::backoff_expo_short_delay().without_max_times().build();
+            ANNOUNCED_PEERS_INTERVAL
+        } else {
+            retry_delays.next().unwrap_or(ANNOUNCED_PEERS_INTERVAL)
+        };
+        time::sleep(delay).await;
     }
+}
+
+/// Looks up every announced hostname once.
+pub(crate) async fn resolve_peer_hosts(lookup: u64, hosts: BTreeSet<String>, results_sender: mpsc::Sender<Results>) {
+    let resolved = futures_util::stream::iter(hosts)
+        .map(|host| async move {
+            let ipv4_addrs = resolve_peer_host(&host).await;
+            ipv4_addrs.map(|ipv4_addrs| (host, ipv4_addrs))
+        })
+        .buffer_unordered(PEER_HOST_RESOLVE_CONCURRENCY)
+        .filter_map(std::future::ready)
+        .collect()
+        .await;
+    let _ = results_sender
+        .send(Results::PeerHostsResolved { lookup, resolved })
+        .await;
 }
 
 /// Walks the graph once for every target; a failed walk is reported as such, not as not routable.
@@ -782,6 +828,9 @@ impl Display for Results {
                 Ok(peers) => write!(f, "AnnouncedPeers: {}", peers.len()),
                 Err(err) => write!(f, "AnnouncedPeers: Error({})", err),
             },
+            Results::PeerHostsResolved { lookup, resolved } => {
+                write!(f, "PeerHostsResolved {lookup}: {}", resolved.len())
+            }
             Results::Routability { map } => {
                 let routable = map
                     .values()
@@ -863,5 +912,60 @@ impl Display for Results {
                 Err(err) => write!(f, "QuickProbe {destination}: Error({err})"),
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn peers(count: u8) -> HashMap<Address, peer::Peer> {
+        (1..=count)
+            .map(|byte| {
+                let address = Address::from([byte; 20]);
+                let peer = peer::Peer::new(address, vec![std::net::Ipv4Addr::new(1, 2, 3, byte)], BTreeSet::new());
+                (address, peer)
+            })
+            .collect()
+    }
+
+    fn fetch_error() -> Error {
+        Error::Hopr(HoprError::HoprLib(edgli::hopr_lib::errors::HoprLibError::GeneralError(
+            "chain not ready".to_string(),
+        )))
+    }
+
+    // A connect waits for the first usable fetch; a 90 s wait would stall it.
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_or_empty_fetch_is_retried_long_before_the_interval() {
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let fetch = || {
+            let call = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let res = match call {
+                0 => Err(fetch_error()),
+                1 => Ok(HashMap::new()),
+                _ => Ok(peers(1)),
+            };
+            std::future::ready(res)
+        };
+        let (results_sender, mut results) = mpsc::channel(8);
+        let started = time::Instant::now();
+
+        let fetching = fetch_peers_loop(fetch, results_sender);
+        let watching = async {
+            for _ in 0..3 {
+                results.recv().await.expect("a fetch result");
+            }
+            let usable_after = started.elapsed();
+            results.recv().await.expect("the next regular fetch");
+            (usable_after, started.elapsed() - usable_after)
+        };
+        let (usable_after, next_after) = tokio::select! {
+            _ = fetching => panic!("the loop ended"),
+            timings = watching => timings,
+        };
+
+        assert!(usable_after < Duration::from_secs(30), "{usable_after:?}");
+        assert!(next_after >= ANNOUNCED_PEERS_INTERVAL, "{next_after:?}");
     }
 }
