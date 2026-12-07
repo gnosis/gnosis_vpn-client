@@ -832,7 +832,8 @@ impl Core {
                         tracing::info!("hopr runner started successfully");
                         // The cached safe check never answered, but the node now runs on that Safe.
                         if let (None, Phase::Starting { safe_module, .. }) = (self.refuel_safe, &self.phase) {
-                            self.refuel_safe = safe_module.safe_address.parse().ok();
+                            let safe_module = safe_module.clone();
+                            self.watch_gas_for_refuel(&safe_module, results_sender);
                         }
                         self.phase = Phase::HoprSyncing;
                         self.hopr = Some(Arc::new(hopr));

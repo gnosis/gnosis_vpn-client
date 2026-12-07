@@ -92,6 +92,7 @@ impl Cli {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clap::CommandFactory;
 
     fn base_args() -> Vec<&'static str> {
         vec![
@@ -110,9 +111,19 @@ mod tests {
     fn parses_cli_with_minimum_arguments() -> anyhow::Result<()> {
         let args = Cli::try_parse_from(base_args())?;
         assert_eq!(args.hopr_blokli_url.as_str(), "https://blokli.example.com/");
-        assert_eq!(args.cow_api_url.as_str(), hopr::DEFAULT_COW_API_URL);
 
         Ok(())
+    }
+
+    // Read off the definition: a parse would pick up GNOSISVPN_COW_API_URL from the environment.
+    #[test]
+    fn cow_api_url_defaults_to_the_production_orderbook() {
+        let command = Cli::command();
+        let arg = command
+            .get_arguments()
+            .find(|arg| arg.get_id() == "cow_api_url")
+            .expect("cow_api_url argument");
+        assert_eq!(arg.get_default_values(), [hopr::DEFAULT_COW_API_URL]);
     }
 
     /// There is deliberately no fallback Blokli endpoint: a deployment must say which one it talks to.

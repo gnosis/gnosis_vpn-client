@@ -350,7 +350,10 @@ path    = { hops = 1 }
 ## Fires only while gas is Empty (node xDAI below 0.0015). The trade is gasless: the CoW solver
 ## unwraps the wxHOPR and pays itself from the sold xHOPR, the node signs but never sends a
 ## transaction. The refuel waits while a destination is set but the tunnel is down, because the
-## killswitch blocks api.cow.fi then. The orderbook URL comes from --cow-api-url / GNOSISVPN_COW_API_URL.
+## killswitch blocks api.cow.fi then. Exception: a node still starting or syncing has no tunnel yet, so
+## unless the killswitch is armed its refuel goes out directly, even with a destination set - CoW then
+## sees the real IP next to the Safe and node addresses.
+## The orderbook URL comes from --cow-api-url / GNOSISVPN_COW_API_URL.
 
 # [refuel]
 # set to false to never trade Safe wxHOPR; default: true
