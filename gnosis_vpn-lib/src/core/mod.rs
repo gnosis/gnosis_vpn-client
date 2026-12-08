@@ -2575,26 +2575,34 @@ impl Core {
             .strategy_state
             .as_ref()
             .map(|h| command::strategy_stats(telemetry.as_deref().unwrap_or_default(), h.state()));
+        let probing = self.probing_plan.as_ref().map(|plan| self.probing_view(plan));
+        let pix = self.main_session_pix().map(|stats| stats.counters);
         match &self.phase {
             Phase::Connecting(conn) => {
                 let bridge = self.probe_session_for(conn);
-                let conn = command::conn_stats(conn, self.node_address, telemetry.as_deref(), bridge);
+                let conn = command::conn_stats(conn, self.node_address, telemetry.as_deref(), bridge, pix);
                 ipc::NerdStats::Connecting {
                     tickets,
                     strategies,
+                    probing,
                     conn,
                 }
             }
             Phase::Connected(conn) => {
                 let bridge = self.probe_session_for(conn);
-                let conn = command::conn_stats(conn, self.node_address, telemetry.as_deref(), bridge);
+                let conn = command::conn_stats(conn, self.node_address, telemetry.as_deref(), bridge, pix);
                 ipc::NerdStats::Connected {
                     tickets,
                     strategies,
+                    probing,
                     conn,
                 }
             }
-            _ => ipc::NerdStats::NoInfo { tickets, strategies },
+            _ => ipc::NerdStats::NoInfo {
+                tickets,
+                strategies,
+                probing,
+            },
         }
     }
 
@@ -2653,7 +2661,7 @@ impl Core {
         };
 
         let reconnect_at = self.config.connection.health_check_intervals.tunnel_ping_max_failures;
-        let pix = self.main_session_pix();
+        let pix = self.main_session_pix().map(|stats| stats.chunk);
         let checking_exit_since = self.target_since.filter(|_| self.checking_exit());
         let connection = connection_view(
             &self.phase,
@@ -2697,7 +2705,6 @@ impl Core {
             probe: self.probe.as_ref().map(Probe::view),
             pix_chunk_bytes: self.hopr.as_ref().map(|h| h.pix_chunk_bytes()),
             pix_price_per_byte: wire::wxhopr(self.config.pix_strategy.price_per_byte),
-            probing: self.probing_plan.as_ref().map(|plan| self.probing_view(plan)),
             recent: self
                 .network_probing
                 .history()
@@ -2804,7 +2811,7 @@ impl Core {
     }
 
     /// The ping session becomes the main one, so it is the session that pays the exit.
-    fn main_session_pix(&self) -> Option<ipc::PixChunkStats> {
+    fn main_session_pix(&self) -> Option<hopr::pix_chunks::SessionPix> {
         let conn = match &self.phase {
             Phase::Connecting(conn) | Phase::Connected(conn) => conn,
             _ => return None,
