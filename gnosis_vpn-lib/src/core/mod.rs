@@ -2437,6 +2437,7 @@ impl Core {
         let mut resume = self.resume.take();
         if let Some(stale) = resume.take_if(|r| !r.destination.same_exit(&destination)) {
             tracing::warn!(resume = %stale, %destination, "dropping a resume kept for another exit");
+            self.cancel_session_deposits(stale.paid_pseudonym);
             self.spawn_unregister_retry(&stale.into(), results_sender);
         }
         self.retry_pending_unregisters(&destination, results_sender);
@@ -2975,9 +2976,8 @@ impl Core {
 
         match connection::up::Resume::try_from(&conn) {
             Ok(mut resume) => {
-                if let Some(pseudonym) = self.paid_pseudonym(&conn) {
-                    resume.paid_pseudonym = Some(pseudonym);
-                }
+                // The pre-await snapshot: a payment settling during the pump wait must not carry a cancelled session.
+                resume.paid_pseudonym = carried_over;
                 tracing::info!(%resume, keep_device, "reconnecting in place");
                 self.resume = Some(resume);
             }
@@ -3002,6 +3002,7 @@ impl Core {
     async fn abandon_resume(&mut self, results_sender: &mpsc::Sender<Results>) {
         let Some(resume) = self.resume.take() else { return };
         tracing::info!(%resume, "explicit command replaces pending reconnect - new key");
+        self.cancel_session_deposits(resume.paid_pseudonym);
         // Awaited: after a disconnect no later SetupTunnel would replace the kept device.
         if let Err(err) = self
             .outgoing_sender
