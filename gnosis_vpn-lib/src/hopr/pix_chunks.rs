@@ -260,7 +260,7 @@ impl PixChunks {
     }
 
     /// Reads telemetry only once the session has chunks, and at most every `TELEMETRY_MAX_AGE`.
-    pub fn stats(&self, session_id: &str, price_per_byte: HoprBalance) -> ipc::PixChunkStats {
+    pub fn stats(&self, session_id: &str, price_per_byte: HoprBalance) -> SessionPix {
         let has_chunks = {
             let ledger = self.ledger.lock();
             ledger.sessions.iter().any(|s| s.session_id == session_id)
@@ -351,23 +351,34 @@ fn take(sessions: &mut VecDeque<SessionChunks>, session_id: &str) -> Option<Sess
     sessions.remove(index)
 }
 
-fn free() -> ipc::PixChunkStats {
-    ipc::PixChunkStats {
-        phase: ipc::PixPhase::Free,
-        chunks_committed: 0,
-        chunks_paid: 0,
-        chunks_failed: 0,
-        chunk_bytes: 0,
-        bytes_bought: 0,
-        cost: wire::wxhopr(HoprBalance::zero()),
-        bytes_spent: None,
-        bytes_left: None,
-        bytes_received: None,
-        empty_in: None,
+/// One session's chunks, split into what status shows and what nerd-stats adds.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SessionPix {
+    pub chunk: ipc::PixChunkStats,
+    pub counters: ipc::PixCounters,
+}
+
+fn free() -> SessionPix {
+    SessionPix {
+        chunk: ipc::PixChunkStats {
+            phase: ipc::PixPhase::Free,
+            chunk_bytes: 0,
+            bytes_bought: 0,
+            bytes_left: None,
+        },
+        counters: ipc::PixCounters {
+            chunks_committed: 0,
+            chunks_paid: 0,
+            chunks_failed: 0,
+            cost: wire::wxhopr(HoprBalance::zero()),
+            bytes_spent: None,
+            bytes_received: None,
+            empty_in: None,
+        },
     }
 }
 
-fn derive(session: &SessionChunks, telemetry: &str, price_per_byte: HoprBalance) -> ipc::PixChunkStats {
+fn derive(session: &SessionChunks, telemetry: &str, price_per_byte: HoprBalance) -> SessionPix {
     let session_id = session.session_id.as_str();
     let committed = u64::from(session.committed);
     let count = |wanted: Deposit| session.outcomes.values().filter(|outcome| **outcome == wanted).count() as u64;
@@ -395,18 +406,22 @@ fn derive(session: &SessionChunks, telemetry: &str, price_per_byte: HoprBalance)
         _ => None,
     };
 
-    ipc::PixChunkStats {
-        phase,
-        chunks_committed: session.committed,
-        chunks_paid: paid,
-        chunks_failed: failed,
-        chunk_bytes: session.chunk_bytes,
-        bytes_bought,
-        cost: wire::wxhopr(price_per_byte * bytes_bought),
-        bytes_spent,
-        bytes_left,
-        bytes_received,
-        empty_in,
+    SessionPix {
+        chunk: ipc::PixChunkStats {
+            phase,
+            chunk_bytes: session.chunk_bytes,
+            bytes_bought,
+            bytes_left,
+        },
+        counters: ipc::PixCounters {
+            chunks_committed: session.committed,
+            chunks_paid: paid,
+            chunks_failed: failed,
+            cost: wire::wxhopr(price_per_byte * bytes_bought),
+            bytes_spent,
+            bytes_received,
+            empty_in,
+        },
     }
 }
 
@@ -430,7 +445,7 @@ mod tests {
     }
 
     /// `PixChunks::stats` with a given scrape instead of the live registry.
-    fn stats_with(chunks: &PixChunks, session_id: &str, telemetry: &str) -> ipc::PixChunkStats {
+    fn stats_with(chunks: &PixChunks, session_id: &str, telemetry: &str) -> SessionPix {
         let mut ledger = chunks.ledger.lock();
         ledger.settle(telemetry);
         match ledger.sessions.iter().find(|s| s.session_id == session_id) {
@@ -442,8 +457,8 @@ mod tests {
     #[test]
     fn a_session_without_chunks_is_free() {
         let stats = PixChunks::default().stats("s1", price());
-        assert_eq!(stats.phase, ipc::PixPhase::Free);
-        assert_eq!(stats.bytes_bought, 0);
+        assert_eq!(stats.chunk.phase, ipc::PixPhase::Free);
+        assert_eq!(stats.chunk.bytes_bought, 0);
     }
 
     #[test]
@@ -500,8 +515,8 @@ mod tests {
         let deposits = Deposits::read(&scrape);
         assert_eq!((deposits.failed, deposits.refused), (1, 2));
         let stats = stats_with(&chunks, "s1", &scrape);
-        assert_eq!(stats.phase, ipc::PixPhase::PaymentFailed);
-        assert_eq!(stats.chunks_failed, 3);
+        assert_eq!(stats.chunk.phase, ipc::PixPhase::PaymentFailed);
+        assert_eq!(stats.counters.chunks_failed, 3);
         assert_eq!(
             chunks.ledger.lock().sessions[0].outcomes,
             BTreeMap::from([(1, Deposit::Failed), (2, Deposit::Refused), (3, Deposit::Refused)])
@@ -594,7 +609,10 @@ mod tests {
             chunks.record("s1", 1, CHUNK, &scrape);
             chunks.record("s1", 1, CHUNK, &scrape);
             assert_eq!(chunks.payment_outcome("s1").0, None);
-            assert_eq!(stats_with(&chunks, "s1", &scrape).phase, ipc::PixPhase::PaymentPending);
+            assert_eq!(
+                stats_with(&chunks, "s1", &scrape).chunk.phase,
+                ipc::PixPhase::PaymentPending
+            );
             let ledger = chunks.ledger.lock();
             assert!(ledger.sessions[0].outcomes.is_empty());
             assert_eq!(ledger.unsettled, VecDeque::from([("s1".to_string(), 1)]));
@@ -717,11 +735,11 @@ mod tests {
         chunks.record("s1", 1, CHUNK, &telemetry(1_000, 10.0, 4, 0));
 
         let pending = stats_with(&chunks, "s1", &telemetry(1_100, 10.0, 4, 0));
-        assert_eq!(pending.phase, ipc::PixPhase::PaymentPending);
+        assert_eq!(pending.chunk.phase, ipc::PixPhase::PaymentPending);
 
         let funded = stats_with(&chunks, "s1", &telemetry(1_100, 10.0, 5, 0));
-        assert_eq!(funded.phase, ipc::PixPhase::Funded);
-        assert_eq!(funded.chunks_paid, 1);
+        assert_eq!(funded.chunk.phase, ipc::PixPhase::Funded);
+        assert_eq!(funded.counters.chunks_paid, 1);
     }
 
     #[test]
@@ -731,9 +749,9 @@ mod tests {
         chunks.record("s1", 2, CHUNK, &telemetry(0, 0.0, 0, 0));
 
         let stats = stats_with(&chunks, "s1", &telemetry(0, 0.0, 1, 1));
-        assert_eq!(stats.phase, ipc::PixPhase::PaymentFailed);
-        assert_eq!(stats.chunks_committed, 2);
-        assert_eq!((stats.chunks_paid, stats.chunks_failed), (1, 1));
+        assert_eq!(stats.chunk.phase, ipc::PixPhase::PaymentFailed);
+        assert_eq!(stats.counters.chunks_committed, 2);
+        assert_eq!((stats.counters.chunks_paid, stats.counters.chunks_failed), (1, 1));
     }
 
     #[test]
@@ -744,8 +762,8 @@ mod tests {
 
         stats_with(&chunks, "s1", &telemetry(0, 0.0, 0, 1));
         let stats = stats_with(&chunks, "s1", &telemetry(0, 0.0, 1, 1));
-        assert_eq!(stats.phase, ipc::PixPhase::Funded);
-        assert_eq!((stats.chunks_paid, stats.chunks_failed), (1, 1));
+        assert_eq!(stats.chunk.phase, ipc::PixPhase::Funded);
+        assert_eq!((stats.counters.chunks_paid, stats.counters.chunks_failed), (1, 1));
     }
 
     #[test]
@@ -756,8 +774,11 @@ mod tests {
         chunks.record("new", 1, CHUNK, &format!("{}{}", telemetry(0, 0.0, 0, 0), deferred(1)));
 
         let sent = format!("{}{}", telemetry(0, 0.0, 1, 0), deferred(1));
-        assert_eq!(stats_with(&chunks, "new", &sent).phase, ipc::PixPhase::Funded);
-        assert_eq!(stats_with(&chunks, "old", &sent).phase, ipc::PixPhase::PaymentPending);
+        assert_eq!(stats_with(&chunks, "new", &sent).chunk.phase, ipc::PixPhase::Funded);
+        assert_eq!(
+            stats_with(&chunks, "old", &sent).chunk.phase,
+            ipc::PixPhase::PaymentPending
+        );
     }
 
     #[test]
@@ -768,11 +789,11 @@ mod tests {
         chunks.record("s2", 1, CHUNK, &telemetry(0, 0.0, 0, 0));
 
         assert_eq!(
-            stats_with(&chunks, "s1", &telemetry(0, 0.0, 1, 0)).phase,
+            stats_with(&chunks, "s1", &telemetry(0, 0.0, 1, 0)).chunk.phase,
             ipc::PixPhase::Funded
         );
         assert_eq!(
-            stats_with(&chunks, "s2", &telemetry(0, 0.0, 2, 0)).phase,
+            stats_with(&chunks, "s2", &telemetry(0, 0.0, 2, 0)).chunk.phase,
             ipc::PixPhase::Funded
         );
     }
@@ -785,8 +806,11 @@ mod tests {
         chunks.record("s2", 1, CHUNK, &telemetry(0, 0.0, 1, 0));
 
         let stats = stats_with(&chunks, "s2", &telemetry(0, 0.0, 2, 0));
-        assert_eq!(stats.phase, ipc::PixPhase::Funded);
-        assert_eq!(stats_with(&chunks, "s1", &telemetry(0, 0.0, 2, 0)).chunks_paid, 1);
+        assert_eq!(stats.chunk.phase, ipc::PixPhase::Funded);
+        assert_eq!(
+            stats_with(&chunks, "s1", &telemetry(0, 0.0, 2, 0)).counters.chunks_paid,
+            1
+        );
     }
 
     #[test]
@@ -796,8 +820,11 @@ mod tests {
         chunks.record("new", 1, CHUNK, &telemetry(0, 0.0, 0, 0));
 
         let late = telemetry(0, 0.0, 1, 0);
-        assert_eq!(stats_with(&chunks, "new", &late).phase, ipc::PixPhase::PaymentPending);
-        assert_eq!(stats_with(&chunks, "old", &late).phase, ipc::PixPhase::Funded);
+        assert_eq!(
+            stats_with(&chunks, "new", &late).chunk.phase,
+            ipc::PixPhase::PaymentPending
+        );
+        assert_eq!(stats_with(&chunks, "old", &late).chunk.phase, ipc::PixPhase::Funded);
     }
 
     #[test]
@@ -807,8 +834,14 @@ mod tests {
         chunks.record("new", 1, CHUNK, &telemetry(0, 0.0, 0, 0));
 
         let failed = telemetry(0, 0.0, 0, 1);
-        assert_eq!(stats_with(&chunks, "old", &failed).phase, ipc::PixPhase::PaymentFailed);
-        assert_eq!(stats_with(&chunks, "new", &failed).phase, ipc::PixPhase::PaymentPending);
+        assert_eq!(
+            stats_with(&chunks, "old", &failed).chunk.phase,
+            ipc::PixPhase::PaymentFailed
+        );
+        assert_eq!(
+            stats_with(&chunks, "new", &failed).chunk.phase,
+            ipc::PixPhase::PaymentPending
+        );
     }
 
     #[test]
@@ -819,7 +852,7 @@ mod tests {
 
         stats_with(&chunks, "new", &telemetry(0, 0.0, 0, 0));
         let stats = stats_with(&chunks, "new", &telemetry(0, 0.0, 1, 0));
-        assert_eq!(stats.chunks_paid, 0);
+        assert_eq!(stats.counters.chunks_paid, 0);
     }
 
     #[test]
@@ -829,7 +862,7 @@ mod tests {
         chunks.record("new", 1, CHUNK, &telemetry(0, 0.0, 1, 0));
 
         let stats = stats_with(&chunks, "new", &telemetry(0, 0.0, 1, 0));
-        assert_eq!(stats.chunks_paid, 0);
+        assert_eq!(stats.counters.chunks_paid, 0);
     }
 
     #[test]
@@ -851,10 +884,10 @@ mod tests {
 
         let stats = stats_with(&chunks, "s1", &telemetry(1_100, 100.0, 1, 0));
         let spent = 100 * PIX_QUOTA_BYTES_PER_SHARE;
-        assert_eq!(stats.bytes_spent, Some(spent));
-        assert_eq!(stats.bytes_left, Some(CHUNK - spent));
+        assert_eq!(stats.counters.bytes_spent, Some(spent));
+        assert_eq!(stats.chunk.bytes_left, Some(CHUNK - spent));
         let secs = (CHUNK - spent) as f64 / (100.0 * PIX_QUOTA_BYTES_PER_SHARE as f64);
-        assert_eq!(stats.empty_in, Some(Duration::from_secs_f64(secs)));
+        assert_eq!(stats.counters.empty_in, Some(Duration::from_secs_f64(secs)));
     }
 
     #[test]
@@ -864,7 +897,7 @@ mod tests {
 
         // hopr's delta-summed gauge reads ~1e-14 instead of 0 once production stops (GNO-1216)
         let stats = stats_with(&chunks, "s1", &telemetry(1_100, 1.42e-14, 1, 0));
-        assert_eq!(stats.empty_in, None);
+        assert_eq!(stats.counters.empty_in, None);
     }
 
     #[test]
@@ -883,8 +916,8 @@ mod tests {
             "s1",
             &format!("{}{}", telemetry(5_000, 0.0, 1, 0), bytes_in(50)),
         );
-        assert_eq!(stats.bytes_spent, Some(4_000 * PIX_QUOTA_BYTES_PER_SHARE));
-        assert_eq!(stats.bytes_received, Some(10));
+        assert_eq!(stats.counters.bytes_spent, Some(4_000 * PIX_QUOTA_BYTES_PER_SHARE));
+        assert_eq!(stats.counters.bytes_received, Some(10));
     }
 
     #[test]
@@ -895,9 +928,9 @@ mod tests {
         chunks.record("s1", 2, CHUNK, &telemetry(0, 0.0, 0, 0));
 
         let stats = stats_with(&chunks, "s1", &telemetry(0, 0.0, 3, 0));
-        assert_eq!(stats.chunks_committed, 3);
-        assert_eq!(stats.bytes_bought, 3 * CHUNK);
-        assert_eq!(stats.cost, wire::wxhopr(HoprBalance::from(3 * CHUNK)));
+        assert_eq!(stats.counters.chunks_committed, 3);
+        assert_eq!(stats.chunk.bytes_bought, 3 * CHUNK);
+        assert_eq!(stats.counters.cost, wire::wxhopr(HoprBalance::from(3 * CHUNK)));
     }
 
     #[test]
@@ -906,9 +939,9 @@ mod tests {
         for i in 0..=MAX_SESSIONS {
             chunks.record(&format!("old{i}"), 1, CHUNK, "");
         }
-        assert_eq!(stats_with(&chunks, "old0", "").phase, ipc::PixPhase::Free);
+        assert_eq!(stats_with(&chunks, "old0", "").chunk.phase, ipc::PixPhase::Free);
         assert_ne!(
-            stats_with(&chunks, &format!("old{MAX_SESSIONS}"), "").phase,
+            stats_with(&chunks, &format!("old{MAX_SESSIONS}"), "").chunk.phase,
             ipc::PixPhase::Free
         );
     }
@@ -921,6 +954,6 @@ mod tests {
             chunks.record(&format!("bridge{i}"), 1, CHUNK, "");
             chunks.stats("main", price());
         }
-        assert_ne!(stats_with(&chunks, "main", "").phase, ipc::PixPhase::Free);
+        assert_ne!(stats_with(&chunks, "main", "").chunk.phase, ipc::PixPhase::Free);
     }
 }
