@@ -44,12 +44,13 @@ impl RefuelConfig {
     pub(crate) fn attempt(&self, api_url: Url) -> cowswap::RefuelConfig {
         cowswap::RefuelConfig {
             api_url,
-            app_code: APP_CODE.to_string(),
             empty_below: balance::gas_empty_below(),
             target: self.target,
-            slippage: self.slippage,
+            // The config keeps the fraction within [0.0, 0.5].
+            slippage_bps: (self.slippage * 10_000.0).round() as u32,
             order_validity: self.order_validity,
             request_timeout: self.request_timeout,
+            ..cowswap::RefuelConfig::new(APP_CODE)
         }
     }
 }
@@ -74,7 +75,7 @@ mod tests {
         assert_eq!(attempt.api_url, api_url);
         assert_eq!(attempt.app_code, "gnosis_vpn");
         assert_eq!(attempt.target, config.target);
-        assert_eq!(attempt.slippage, 0.05);
+        assert_eq!(attempt.slippage_bps, 500);
         assert_eq!(attempt.order_validity, Duration::from_secs(15 * 60));
         assert_eq!(attempt.request_timeout, Duration::from_secs(45));
     }

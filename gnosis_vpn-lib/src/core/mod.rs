@@ -128,7 +128,7 @@ pub struct Core {
 
     // runtime data
     phase: Phase,
-    refuel: cowswap::State,
+    refuel: RefuelState,
     /// Known before the node runs, so the refuel can fund a node that cannot start without gas.
     /// Only a Safe the chain confirmed, as the node EOA signs orders in its name.
     refuel_safe: Option<Address>,
@@ -323,7 +323,7 @@ impl Core {
 
             // runtime data
             phase: Phase::Initial { issue: None },
-            refuel: cowswap::State::Idle,
+            refuel: RefuelState::Idle,
             refuel_safe: None,
             refuel_disabled_safe: None,
             cancel_refuel: cancel_on_shutdown.child_token(),
@@ -1642,24 +1642,24 @@ impl Core {
         // Its verdict is about another Safe, e.g. a signature the replaced one rejects for good.
         if self.refuel_safe != Some(safe) {
             tracing::warn!(%safe, ?res, "ignoring refuel result for a replaced safe");
-            self.refuel = cowswap::State::Idle;
+            self.refuel = RefuelState::Idle;
             return;
         }
         self.refuel = match res {
             Ok(cowswap::Outcome::Filled { uid }) => {
                 tracing::info!(%uid, "refuel order filled - node xDAI topped up");
                 // A later drop below the line is a new need, not a retry; the cooldown only throttles failures.
-                cowswap::State::Idle
+                RefuelState::Idle
             }
-            Ok(cowswap::Outcome::AlreadyRefueled) => cowswap::State::Idle,
+            Ok(cowswap::Outcome::AlreadyRefueled) => RefuelState::Idle,
             Err(runner::Error::Refuel(err)) if err.is_permanent() => {
                 tracing::error!(%err, %safe, "refuel failed permanently - auto-refuel disabled for this safe until restart");
                 self.refuel_disabled_safe = Some(safe);
-                cowswap::State::Disabled
+                RefuelState::Disabled
             }
             Err(err) => {
                 tracing::warn!(%err, "refuel failed - next attempt after cooldown");
-                cowswap::State::CoolingDown(SystemTime::now())
+                RefuelState::CoolingDown(Instant::now())
             }
         };
     }
@@ -1669,10 +1669,10 @@ impl Core {
         if !cfg.enabled || balance::gas_level(node_xdai) != balance::FundingLevel::Empty {
             return;
         }
-        if matches!(self.refuel, cowswap::State::InFlight | cowswap::State::Disabled) {
+        if matches!(self.refuel, RefuelState::InFlight | RefuelState::Disabled) {
             return;
         }
-        if let Some(remaining) = self.refuel.cooldown_remaining(cfg.cooldown, SystemTime::now()) {
+        if let Some(remaining) = self.refuel.cooldown_remaining(cfg.cooldown, Instant::now()) {
             tracing::info!(%node_xdai, ?remaining, "gas empty - refuel cooling down after a failed attempt");
             return;
         }
@@ -1683,7 +1683,7 @@ impl Core {
         let Some(safe_address) = self.refuel_safe else {
             return;
         };
-        self.refuel = cowswap::State::InFlight;
+        self.refuel = RefuelState::InFlight;
         self.refuel_attempt += 1;
         tracing::info!(%node_xdai, "gas empty - refueling via cow protocol");
         self.spawn_refuel_runner(safe_address, results_sender);
@@ -1691,14 +1691,14 @@ impl Core {
 
     /// Dropping the attempt abandons only its wait; the next one resumes the open order.
     fn sync_refuel_reach(&mut self) {
-        if matches!(self.refuel, cowswap::State::InFlight)
+        if matches!(self.refuel, RefuelState::InFlight)
             && !refuel_reaches_cow(&self.phase, self.killswitch_armed, self.target.is_some())
         {
             tracing::info!("refuel can no longer reach cow - attempt stopped until it can");
             self.cancel_refuel.cancel();
             self.cancel_refuel = self.cancel_on_shutdown.child_token();
             self.refuel_attempt += 1;
-            self.refuel = cowswap::State::Idle;
+            self.refuel = RefuelState::Idle;
         }
     }
 
@@ -1995,8 +1995,8 @@ impl Core {
     fn watch_gas_for_refuel(&mut self, safe_module: &SafeModule, results_sender: &mpsc::Sender<Results>) {
         // An unparsable address fails the node start itself; the pre-Safe poll keeps watching the gas until it runs.
         self.refuel_safe = safe_module.safe_address.parse().ok();
-        if matches!(self.refuel, cowswap::State::Disabled) && self.refuel_disabled_safe != self.refuel_safe {
-            self.refuel = cowswap::State::Idle;
+        if matches!(self.refuel, RefuelState::Disabled) && self.refuel_disabled_safe != self.refuel_safe {
+            self.refuel = RefuelState::Idle;
         }
         if self.config.refuel.enabled {
             self.spawn_node_balance_runner(results_sender, Duration::ZERO);
@@ -3351,6 +3351,26 @@ fn nerd_stats_telemetry() -> Option<String> {
     }
 }
 
+/// What Core keeps between refuel attempts to decide whether the next one may start.
+#[derive(Debug)]
+enum RefuelState {
+    Idle,
+    InFlight,
+    /// Since when; set after a failed or expired attempt, a fill does not wait.
+    CoolingDown(Instant),
+    /// A permanent failure; stays until the process restarts or the Safe is replaced.
+    Disabled,
+}
+
+impl RefuelState {
+    fn cooldown_remaining(&self, cooldown: Duration, now: Instant) -> Option<Duration> {
+        match self {
+            RefuelState::CoolingDown(at) => cooldown.checked_sub(now.saturating_duration_since(*at)),
+            _ => None,
+        }
+    }
+}
+
 /// Whether a refuel may call api.cow.fi now.
 ///
 /// A target without a tunnel means the killswitch blocks the call, or a WAN call would leak the real IP.
@@ -3848,6 +3868,19 @@ mod tests {
         assert_eq!(core.refuel_safe, Some(safe_address(&chain_safe())));
     }
 
+    #[test]
+    fn a_refuel_cools_down_only_after_a_failed_attempt() {
+        let failed_at = Instant::now();
+        let cooldown = Duration::from_secs(1800);
+        for state in [RefuelState::Idle, RefuelState::InFlight, RefuelState::Disabled] {
+            assert_eq!(state.cooldown_remaining(cooldown, failed_at), None);
+        }
+        let cooling = RefuelState::CoolingDown(failed_at);
+        let after = |secs| cooling.cooldown_remaining(cooldown, failed_at + Duration::from_secs(secs));
+        assert_eq!(after(600), Some(Duration::from_secs(1200)));
+        assert_eq!(after(1801), None);
+    }
+
     #[tokio::test]
     async fn a_permanent_refuel_failure_does_not_outlive_its_safe() {
         let TestCore {
@@ -3857,7 +3890,7 @@ mod tests {
             ..
         } = fresh_core().await;
         core.refuel_safe = Some(safe_address(&cached_safe()));
-        core.refuel = cowswap::State::InFlight;
+        core.refuel = RefuelState::InFlight;
         core.on_results_refuel(
             safe_address(&cached_safe()),
             core.refuel_attempt,
@@ -3865,11 +3898,11 @@ mod tests {
         );
 
         core.watch_gas_for_refuel(&cached_safe(), &results);
-        assert!(matches!(core.refuel, cowswap::State::Disabled));
+        assert!(matches!(core.refuel, RefuelState::Disabled));
 
         core.watch_gas_for_refuel(&chain_safe(), &results);
         core.cancel_on_shutdown.cancel();
-        assert!(matches!(core.refuel, cowswap::State::Idle));
+        assert!(matches!(core.refuel, RefuelState::Idle));
     }
 
     #[tokio::test]
@@ -3877,7 +3910,7 @@ mod tests {
         let TestCore {
             mut core, _state_home, ..
         } = fresh_core().await;
-        core.refuel = cowswap::State::InFlight;
+        core.refuel = RefuelState::InFlight;
         core.phase = Phase::HoprSyncing;
         core.target = Some("exit".to_string());
         let attempt = core.cancel_refuel.clone();
@@ -3889,7 +3922,7 @@ mod tests {
         core.sync_refuel_reach();
         assert!(attempt.is_cancelled());
         assert!(!core.cancel_refuel.is_cancelled());
-        assert!(matches!(core.refuel, cowswap::State::Idle));
+        assert!(matches!(core.refuel, RefuelState::Idle));
     }
 
     #[tokio::test]
@@ -3898,19 +3931,19 @@ mod tests {
             mut core, _state_home, ..
         } = fresh_core().await;
         core.refuel_safe = Some(safe_address(&chain_safe()));
-        core.refuel = cowswap::State::InFlight;
+        core.refuel = RefuelState::InFlight;
         core.phase = Phase::HoprRunning;
         core.target = Some("exit".to_string());
         let cancelled = core.refuel_attempt;
         core.sync_refuel_reach();
-        core.refuel = cowswap::State::InFlight;
+        core.refuel = RefuelState::InFlight;
 
         core.on_results_refuel(
             safe_address(&chain_safe()),
             cancelled,
             Err(cowswap::Error::UnsupportedChain(1).into()),
         );
-        assert!(matches!(core.refuel, cowswap::State::InFlight));
+        assert!(matches!(core.refuel, RefuelState::InFlight));
     }
 
     #[tokio::test]
@@ -3919,22 +3952,22 @@ mod tests {
             mut core, _state_home, ..
         } = fresh_core().await;
         core.refuel_safe = Some(safe_address(&chain_safe()));
-        core.refuel = cowswap::State::InFlight;
+        core.refuel = RefuelState::InFlight;
 
         core.on_results_refuel(
             safe_address(&cached_safe()),
             core.refuel_attempt,
             Err(cowswap::Error::UnsupportedChain(1).into()),
         );
-        assert!(matches!(core.refuel, cowswap::State::Idle));
+        assert!(matches!(core.refuel, RefuelState::Idle));
 
-        core.refuel = cowswap::State::InFlight;
+        core.refuel = RefuelState::InFlight;
         core.on_results_refuel(
             safe_address(&chain_safe()),
             core.refuel_attempt,
             Err(cowswap::Error::UnsupportedChain(1).into()),
         );
-        assert!(matches!(core.refuel, cowswap::State::Disabled));
+        assert!(matches!(core.refuel, RefuelState::Disabled));
     }
 
     // The attempt never reached edgli, so nothing says the next one would fail too.
@@ -3944,12 +3977,12 @@ mod tests {
             mut core, _state_home, ..
         } = fresh_core().await;
         core.refuel_safe = Some(safe_address(&chain_safe()));
-        core.refuel = cowswap::State::InFlight;
+        core.refuel = RefuelState::InFlight;
 
         let unreadable = worker_params::Error::PassFileMissing { dir: "identity".into() };
         core.on_results_refuel(safe_address(&chain_safe()), core.refuel_attempt, Err(unreadable.into()));
 
-        assert!(matches!(core.refuel, cowswap::State::CoolingDown(_)));
+        assert!(matches!(core.refuel, RefuelState::CoolingDown(_)));
     }
 
     #[tokio::test]
