@@ -255,11 +255,19 @@ impl PixChunks {
     fn confirm_if_paid_with(&self, session_id: &str, telemetry: &str) {
         let mut ledger = self.ledger.lock();
         ledger.settle(telemetry);
-        let Some(session) = ledger.sessions.iter_mut().find(|s| s.session_id == session_id) else {
+        let Some(session) = ledger.sessions.iter().find(|s| s.session_id == session_id) else {
             return;
         };
         let latest_is_paid = session.outcomes.get(&session.committed) == Some(&Deposit::Paid);
-        if latest_is_paid {
+        // Out-of-order requests can pay the latest chunk while a lower one is still in flight.
+        let has_pending = ledger
+            .unsettled
+            .iter()
+            .any(|(id, index)| id == session_id && session.confirmed < *index && *index <= session.committed);
+        if !latest_is_paid || has_pending {
+            return;
+        }
+        if let Some(session) = ledger.sessions.iter_mut().find(|s| s.session_id == session_id) {
             session.confirmed = session.committed;
         }
     }
@@ -887,6 +895,21 @@ mod tests {
         assert!(chunks.awaiting_payment("s1"), "chunk 2 is not paid yet");
 
         chunks.confirm_if_paid_with("s1", &telemetry(0, 0.0, 2, 0));
+        assert!(!chunks.awaiting_payment("s1"));
+    }
+
+    #[test]
+    fn a_paid_latest_chunk_waits_for_a_pending_lower_one() {
+        let chunks = PixChunks::default();
+        chunks.record("s1", 1, CHUNK, &telemetry(0, 0.0, 0, 0));
+        chunks.confirm("s1");
+        chunks.record("s1", 3, CHUNK, &telemetry(0, 0.0, 1, 0));
+        chunks.record("s1", 2, CHUNK, &telemetry(0, 0.0, 1, 0));
+
+        chunks.confirm_if_paid_with("s1", &telemetry(0, 0.0, 2, 0));
+        assert!(chunks.awaiting_payment("s1"), "chunk 2 is still in flight");
+
+        chunks.confirm_if_paid_with("s1", &telemetry(0, 0.0, 3, 0));
         assert!(!chunks.awaiting_payment("s1"));
     }
 
