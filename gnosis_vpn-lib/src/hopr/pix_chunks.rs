@@ -217,6 +217,21 @@ impl PixChunks {
             .is_some_and(|s| s.outcomes.values().any(|outcome| *outcome == Deposit::Paid))
     }
 
+    /// A cancelled session's queued deposits are released uncounted, so they must not take a later outcome.
+    pub fn cancel_session(&self, session_id: &str) {
+        // Fresh, so outcomes counted before the cancel still land on this session.
+        let telemetry = super::telemetry()
+            .inspect_err(|err| tracing::warn!(%err, "no telemetry for PIX session cancel"))
+            .unwrap_or_default();
+        self.cancel_session_with(session_id, &telemetry);
+    }
+
+    fn cancel_session_with(&self, session_id: &str, telemetry: &str) {
+        let mut ledger = self.ledger.lock();
+        ledger.settle(telemetry);
+        ledger.unsettled.retain(|(id, _)| id != session_id);
+    }
+
     /// Latest unpaid outcome and any unconfirmed refusal, from one ledger snapshot.
     ///
     /// Batches can be prepared ahead of service. Do not interrupt a pending deposit just
@@ -483,6 +498,30 @@ mod tests {
         stats_with(&chunks, "s1", &telemetry(0, 0.0, 1, 0));
         assert!(chunks.has_paid_with("s1", ""));
         assert!(!chunks.has_paid_with("s2", ""));
+    }
+
+    #[test]
+    fn a_cancelled_session_does_not_take_a_later_sessions_payment() {
+        let chunks = PixChunks::default();
+        chunks.record("s1", 1, CHUNK, &telemetry(0, 0.0, 0, 0));
+        chunks.record("s2", 1, CHUNK, &telemetry(0, 0.0, 0, 0));
+
+        chunks.cancel_session_with("s1", &telemetry(0, 0.0, 0, 0));
+
+        assert!(chunks.has_paid_with("s2", &telemetry(0, 0.0, 1, 0)));
+        assert!(!chunks.has_paid_with("s1", ""));
+    }
+
+    #[test]
+    fn an_outcome_counted_before_the_cancel_stays_with_the_cancelled_session() {
+        let chunks = PixChunks::default();
+        chunks.record("s1", 1, CHUNK, &telemetry(0, 0.0, 0, 0));
+        chunks.record("s2", 1, CHUNK, &telemetry(0, 0.0, 0, 0));
+
+        chunks.cancel_session_with("s1", &telemetry(0, 0.0, 0, 1));
+
+        assert_eq!(chunks.payment_outcome("s1").0, Some(Deposit::Failed));
+        assert!(chunks.has_paid_with("s2", &telemetry(0, 0.0, 1, 1)));
     }
 
     #[test]
