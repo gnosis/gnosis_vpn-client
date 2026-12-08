@@ -2058,6 +2058,7 @@ impl Core {
         // The disk cache may name another identity's Safe; `watch_gas_for_refuel` follows once the chain confirms it.
         self.refuel_safe = None;
         self.refuel_safe_denied = false;
+        self.cancel_refuel_attempt();
         self.spawn_hopr_runner(safe_module, results_sender, delay);
     }
 
@@ -4140,6 +4141,25 @@ mod tests {
 
         core.watch_gas_for_refuel(&chain_safe(), &results);
         core.cancel_on_shutdown.cancel();
+        assert!(matches!(core.refuel, RefuelState::Idle));
+    }
+
+    #[tokio::test]
+    async fn a_node_restart_stops_the_refuel_running_on_the_replaced_safe() {
+        let TestCore {
+            mut core,
+            results,
+            _state_home,
+            ..
+        } = fresh_core().await;
+        core.refuel_safe = Some(safe_address(&cached_safe()));
+        core.refuel = RefuelState::InFlight;
+        let attempt = core.cancel_refuel.clone();
+
+        core.start_hopr_runner(chain_safe(), &results, Duration::ZERO);
+        core.cancel_on_shutdown.cancel();
+
+        assert!(attempt.is_cancelled());
         assert!(matches!(core.refuel, RefuelState::Idle));
     }
 
