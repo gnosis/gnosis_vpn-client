@@ -27,7 +27,7 @@ use crate::hopr::{Hopr, HoprError, PixPool, config as hopr_config};
 use crate::probe;
 use crate::route_health::RouteWalk;
 use crate::worker_params::{self, WorkerParams};
-use crate::{balance, connection, event, peer, ping, remote_data};
+use crate::{balance, connection, event, foreign_vpn, peer, ping, remote_data, wireguard};
 use gnosis_vpn_ipc::StartupIssueKind;
 
 use super::startup_issue;
@@ -36,6 +36,8 @@ use super::startup_issue;
 const ANNOUNCED_PEERS_INTERVAL: Duration = Duration::from_secs(90);
 /// Announced hostnames looked up at the same time.
 const PEER_HOST_RESOLVE_CONCURRENCY: usize = 16;
+/// How soon a Connect button appears after the user turns the other VPN off.
+const OTHER_VPNS_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Results indicate events that arise from concurrent runners.
 /// These runners are usually spawned and want to report data or progress back to the core application loop.
@@ -140,6 +142,9 @@ pub(crate) enum Results {
     },
     /// The SURB ramp ticker fired; Core nudges the active session's setpoint toward its target.
     SurbRampTick,
+    OtherVpns {
+        res: Result<Vec<String>, foreign_vpn::Error>,
+    },
     RetryReactor,
     /// The backoff delay after a failed connect elapsed; Core reconnects in place.
     RetryConnect {
@@ -441,6 +446,16 @@ pub(crate) async fn surb_ramp_loop(ramp: connection::options::SurbRampOptions, s
         if sender.send(Results::SurbRampTick).await.is_err() {
             break;
         }
+    }
+}
+
+pub(crate) async fn other_vpns_loop(sender: mpsc::Sender<Results>) {
+    loop {
+        let res = foreign_vpn::active_tunnels(wireguard::WG_INTERFACE).await;
+        if sender.send(Results::OtherVpns { res }).await.is_err() {
+            break;
+        }
+        time::sleep(OTHER_VPNS_INTERVAL).await;
     }
 }
 
@@ -847,6 +862,10 @@ impl Display for Results {
                 write!(f, "WgStatsSample: tx={} rx={}", sample.tx_bytes, sample.rx_bytes)
             }
             Results::SurbRampTick => write!(f, "SurbRampTick"),
+            Results::OtherVpns { res } => match res {
+                Ok(interfaces) => write!(f, "OtherVpns: {}", interfaces.join(", ")),
+                Err(error) => write!(f, "OtherVpns: check failed: {error}"),
+            },
             Results::CachedSafeChecked { chain_safe } => match chain_safe {
                 Some(_) => write!(f, "CachedSafeChecked: Safe found"),
                 None => write!(f, "CachedSafeChecked: No safe found"),

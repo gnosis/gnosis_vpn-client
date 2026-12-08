@@ -13,7 +13,7 @@ use crate::values::{
 };
 
 /// Bumped on every incompatible wire change; the service refuses requests of any other version.
-pub const PROTOCOL_VERSION: u32 = 8;
+pub const PROTOCOL_VERSION: u32 = 9;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Envelope {
@@ -143,6 +143,8 @@ pub struct Status {
     pub mode: Mode,
     /// Whether the configuration has a bootstrap node set; without it, bootstrap mode is refused.
     pub bootstrap_available: bool,
+    /// Another VPN's up tunnels, checked only before a first connect; Connect is refused while any is listed.
+    pub other_vpns: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -692,6 +694,10 @@ pub enum ConnectResponse {
     /// One exit reached by several paths; the caller must pick one.
     DestinationAmbiguous {
         candidates: Vec<DestinationId>,
+    },
+    /// Our killswitch would cut these tunnels, so the first connect waits until they are down.
+    OtherVpnActive {
+        interfaces: Vec<String>,
     },
 }
 

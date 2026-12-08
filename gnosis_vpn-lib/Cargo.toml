@@ -48,13 +48,15 @@ libc   = { workspace = true }
 rustix = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-mnl   = { workspace = true }
-nftnl = { workspace = true }
+mnl       = { workspace = true }
+nftnl     = { workspace = true }
+rtnetlink = { workspace = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2.workspace            = true
 objc2-foundation.workspace = true
 pfctl.workspace            = true
+pnet_datalink.workspace    = true
 
 [dev-dependencies]
 anyhow.workspace   = true
