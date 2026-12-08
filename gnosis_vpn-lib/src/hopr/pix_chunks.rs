@@ -255,7 +255,7 @@ impl PixChunks {
         gauge_u64(telemetry, SURBS_CONSUMED, session_id)
     }
 
-    /// Scrapes on every call once the session has chunks, so each status request reads fresh counters.
+    /// Scrapes on every call once the session has chunks, so each request reads fresh counters.
     pub fn stats(&self, session_id: &str, price_per_byte: HoprBalance) -> SessionPix {
         let has_chunks = {
             let ledger = self.ledger.lock();
