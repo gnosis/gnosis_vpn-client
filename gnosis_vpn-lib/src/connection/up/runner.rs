@@ -476,7 +476,7 @@ async fn request_killswitch_lockdown(
     tokio::select!(
         res = rx => match res {
             Ok(Ok(interface)) => Ok(interface),
-            Ok(Err(e)) => Err(Error::Routing(e)),
+            Ok(Err(e)) => Err(Error::Lockdown(e)),
             Err(reason) => Err(Error::Runtime(format!("Channel closed unexpectedly: {reason}"))),
         },
         _ = tokio::time::sleep(Duration::from_secs(20)) => {

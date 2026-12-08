@@ -277,6 +277,8 @@ pub enum ConnectIssueKind {
     InsufficientFunds,
     /// Pings through the tunnel fail while no payment explains it.
     TunnelUnverified,
+    /// Another VPN's tunnel is up, so the killswitch stays off; `message` names its interfaces.
+    OtherVpnActive,
     /// A fault on this host, not on the network or the exit.
     Internal {
         reason: InternalFailure,

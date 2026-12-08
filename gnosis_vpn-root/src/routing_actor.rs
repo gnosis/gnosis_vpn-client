@@ -18,7 +18,7 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::os::fd::OwnedFd;
 use std::time::{Duration, Instant};
 
-use gnosis_vpn_lib::killswitch::{Firewall, TunnelAccess};
+use gnosis_vpn_lib::killswitch::{Firewall, LockdownError, TunnelAccess};
 use gnosis_vpn_lib::shell_command_ext::Logs;
 use gnosis_vpn_lib::wireguard;
 use tokio::sync::{mpsc, oneshot};
@@ -48,7 +48,7 @@ pub enum Msg {
         ips: Vec<IpAddr>,
         tunnel: TunnelAccess,
         lan_lockdown: bool,
-        reply: oneshot::Sender<Result<(), String>>,
+        reply: oneshot::Sender<Result<(), LockdownError>>,
     },
     DisableKillswitch,
     /// Fire-and-forget: update the peer-IP bypass routes and killswitch allowlist.
@@ -163,7 +163,7 @@ impl Actor {
                 lan_lockdown,
                 reply,
             } => {
-                let result = self.apply_policy(tunnel, ips, lan_lockdown);
+                let result = self.lock_down(tunnel, ips, lan_lockdown).await;
                 let start_monitor = result.is_ok();
                 let _ = reply.send(result);
                 if start_monitor {
@@ -398,6 +398,30 @@ impl Actor {
                 tracing::debug!(count = combined.len(), "killswitch peer allowlist refreshed");
             }
         }
+    }
+
+    /// Only the first arm checks for another VPN: re-arms keep the lockdown, since only the user disconnects.
+    async fn lock_down(
+        &mut self,
+        tunnel: TunnelAccess,
+        ips: Vec<IpAddr>,
+        lan_lockdown: bool,
+    ) -> Result<(), LockdownError> {
+        let is_first_arm = self.applied_policy.is_none();
+        if is_first_arm {
+            let own = self.wg_interface_name.as_deref().unwrap_or(wireguard::WG_INTERFACE);
+            let interfaces =
+                routing::foreign_vpn::active_tunnels(own)
+                    .await
+                    .map_err(|error| LockdownError::Failed {
+                        message: format!("checking for another VPN failed: {error}"),
+                    })?;
+            if !interfaces.is_empty() {
+                return Err(LockdownError::OtherVpnActive { interfaces });
+            }
+        }
+        self.apply_policy(tunnel, ips, lan_lockdown)
+            .map_err(|message| LockdownError::Failed { message })
     }
 
     fn apply_policy(&mut self, tunnel: TunnelAccess, ips: Vec<IpAddr>, lan_lockdown: bool) -> Result<(), String> {

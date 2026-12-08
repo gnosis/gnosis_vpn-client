@@ -637,4 +637,14 @@ fn connect_issue_prints_kind_count_reason_and_cause() {
         issue(ConnectIssueKind::ExitUnreachable, "no route to peer").to_string(),
         "exit unreachable (2x): no route to peer"
     );
+    assert_eq!(
+        issue(ConnectIssueKind::OtherVpnActive, "tailscale0").to_string(),
+        "another VPN is active (2x): tailscale0"
+    );
+}
+
+#[test]
+fn other_vpn_active_is_a_tagged_kind() {
+    let kind = serde_json::to_value(ConnectIssueKind::OtherVpnActive).expect("serialize");
+    assert_eq!(kind, json!({"type": "other_vpn_active"}));
 }

@@ -28,6 +28,7 @@ use crate::event::{CoreToWorker, RequestToRoot, ResponseFromRoot, RunnerToRoot, 
 use crate::geoip::{self, GeoIp};
 use crate::hopr::types::SessionClientMetadata;
 use crate::hopr::{self, Hopr, HoprError, config as hopr_config, identity};
+use crate::killswitch::LockdownError;
 use crate::network_probing::{self, Activity, NetworkProbing, Plan};
 use crate::peer::Peer;
 use crate::probe::{self, Probe};
@@ -44,7 +45,7 @@ use pix_hold_failures::PixHoldFailures;
 use runner::Results;
 
 enum Responder {
-    Unit(oneshot::Sender<Result<(), String>>),
+    Lockdown(oneshot::Sender<Result<(), LockdownError>>),
     Str(oneshot::Sender<Result<String, String>>),
     Duration(oneshot::Sender<Result<Duration, String>>),
 }
@@ -482,7 +483,7 @@ impl Core {
                         self.killswitch_armed |= res.is_ok();
                         // Before the runner wakes: it opens the wg session right after, and that session's deposit must already be held.
                         self.sync_pix_deposit_hold();
-                        if let Some(Responder::Unit(tx)) = self.responders.remove(&request_id) {
+                        if let Some(Responder::Lockdown(tx)) = self.responders.remove(&request_id) {
                             let _ = tx.send(res).map_err(|_| {
                                 tracing::warn!("responder channel closed for killswitch lockdown response");
                             });
@@ -1280,7 +1281,7 @@ impl Core {
                     // Answers from here on may come through the exit's tunnel DNS.
                     self.pending_peer_hosts_lookup = None;
                     let request_id = self.next_request_id();
-                    self.responders.insert(request_id, Responder::Unit(resp));
+                    self.responders.insert(request_id, Responder::Lockdown(resp));
                     let request = RequestToRoot::KillswitchLockdown {
                         request_id,
                         peer_ips: self.peer_ips(),

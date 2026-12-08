@@ -11,7 +11,7 @@ use gnosis_vpn_ipc::{Response, ServiceError};
 
 use crate::command::WorkerCommand;
 use crate::config::Config;
-use crate::killswitch::TunnelAccess;
+use crate::killswitch::{LockdownError, TunnelAccess};
 use crate::ping;
 use crate::worker_params::SpawnParams;
 
@@ -72,7 +72,7 @@ pub enum WorkerToRoot {
 pub(crate) enum RunnerToRoot {
     KillswitchLockdown {
         tunnel: TunnelAccess,
-        resp: oneshot::Sender<Result<(), String>>,
+        resp: oneshot::Sender<Result<(), LockdownError>>,
     },
     /// Ask root to provision the TUN device and split-tunnel routing for the
     /// NepTUN data plane. No key material crosses the process boundary: the
@@ -135,7 +135,7 @@ pub enum RequestToRoot {
 pub enum ResponseFromRoot {
     KillswitchLockdown {
         request_id: u64,
-        res: Result<(), String>,
+        res: Result<(), LockdownError>,
     },
     /// On success, the String is the resolved TUN interface name.
     TunnelReady {

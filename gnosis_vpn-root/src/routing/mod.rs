@@ -10,6 +10,7 @@ use std::net::Ipv4Addr;
 use std::os::fd::BorrowedFd;
 
 pub(crate) mod dns;
+pub(crate) mod foreign_vpn;
 pub(crate) mod ipv6_blackhole;
 #[cfg(target_os = "linux")]
 pub(crate) mod resolv_conf;

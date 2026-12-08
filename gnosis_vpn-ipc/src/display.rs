@@ -355,6 +355,7 @@ impl Display for ConnectIssueKind {
             ConnectIssueKind::PaymentFailed => write!(f, "payment failed"),
             ConnectIssueKind::InsufficientFunds => write!(f, "insufficient funds"),
             ConnectIssueKind::TunnelUnverified => write!(f, "tunnel unverified"),
+            ConnectIssueKind::OtherVpnActive => write!(f, "another VPN is active"),
             ConnectIssueKind::Internal { .. } => write!(f, "internal failure"),
         }
     }
