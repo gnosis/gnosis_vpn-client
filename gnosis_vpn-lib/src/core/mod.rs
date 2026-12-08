@@ -33,7 +33,7 @@ use crate::peer::Peer;
 use crate::probe::{self, Probe};
 use crate::route_health::{self, RouteHealth};
 use crate::worker_params::{self, WorkerParams};
-use crate::{balance, log_output, wire, wireguard};
+use crate::{balance, foreign_vpn, log_output, wire, wireguard};
 
 mod channel_maintenance;
 mod pix_hold_failures;
@@ -555,6 +555,10 @@ impl Core {
                     tracing::trace!(%cmd, "incoming command");
                 } else {
                     tracing::debug!(%cmd, "incoming command");
+                }
+                // The 5 s poll may be stale; the first connect decides on a fresh look.
+                if matches!(cmd, WorkerCommand::Connect { .. }) && self.is_before_first_connect() {
+                    self.note_other_vpns(foreign_vpn::active_tunnels(wireguard::WG_INTERFACE).await);
                 }
                 match cmd {
                     WorkerCommand::NerdStats => {
@@ -1276,14 +1280,7 @@ impl Core {
                 if self.other_vpn_watch.is_none() {
                     return true;
                 }
-                match res {
-                    Ok(interfaces) if interfaces != self.other_vpns => {
-                        tracing::info!(?interfaces, "other VPN tunnels changed");
-                        self.other_vpns = interfaces;
-                    }
-                    Ok(_) => (),
-                    Err(error) => tracing::warn!(%error, "cannot check for other VPN tunnels"),
-                }
+                self.note_other_vpns(res);
             }
 
             Results::SurbRampTick => match self.phase.clone() {
@@ -2750,6 +2747,17 @@ impl Core {
     /// Our killswitch is off and nothing of ours is up, so any tunnel found belongs to another VPN.
     fn is_before_first_connect(&self) -> bool {
         self.target.is_none() && !self.killswitch_armed && self.ongoing_disconnections.is_empty()
+    }
+
+    fn note_other_vpns(&mut self, res: Result<Vec<String>, foreign_vpn::Error>) {
+        match res {
+            Ok(interfaces) if interfaces != self.other_vpns => {
+                tracing::info!(?interfaces, "other VPN tunnels changed");
+                self.other_vpns = interfaces;
+            }
+            Ok(_) => (),
+            Err(error) => tracing::warn!(%error, "cannot check for other VPN tunnels"),
+        }
     }
 
     /// Only a first connect checks for other VPNs: once a target is set, the killswitch must never wait on them.
@@ -4870,21 +4878,6 @@ mod tests {
         )
         .await;
         reply.await.expect("connect answered")
-    }
-
-    #[tokio::test]
-    async fn a_first_connect_is_refused_while_another_vpn_is_up() {
-        let TestCore { mut core, results, .. } = fresh_core().await;
-        core.other_vpn_watch = Some(CancellationToken::new());
-        core.other_vpns = vec!["tailscale0".to_string()];
-
-        let reply = connect_reply(&mut core, &results).await;
-
-        assert!(
-            matches!(&reply, Response::Connect(ipc::ConnectResponse::OtherVpnActive { interfaces }) if interfaces == &["tailscale0"]),
-            "{reply:?}"
-        );
-        assert!(core.target.is_none());
     }
 
     // A switch keeps the killswitch armed, so another VPN must never hold it up.

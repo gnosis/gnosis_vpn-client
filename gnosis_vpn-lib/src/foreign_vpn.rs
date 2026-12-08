@@ -20,7 +20,7 @@ mod linux {
 
     use futures_util::TryStreamExt;
     use rtnetlink::packet_route::address::{AddressMessage, AddressScope};
-    use rtnetlink::packet_route::link::{InfoKind, LinkAttribute, LinkFlags, LinkInfo, LinkMessage};
+    use rtnetlink::packet_route::link::{InfoKind, LinkAttribute, LinkFlags, LinkInfo, LinkLayerType, LinkMessage};
 
     use super::Error;
 
@@ -64,8 +64,10 @@ mod linux {
         }
         let name = name?;
         let is_up = link.header.flags.contains(LinkFlags::Up);
+        // TAP shares the `tun` kind but carries Ethernet, like a local VM's link.
+        let is_layer3 = link.header.link_layer_type == LinkLayerType::None;
         let is_ours = name == own;
-        (is_up && is_tunnel && !is_ours).then_some(name)
+        (is_up && is_tunnel && is_layer3 && !is_ours).then_some(name)
     }
 
     #[cfg(test)]
@@ -73,8 +75,13 @@ mod linux {
         use super::*;
 
         fn link(index: u32, name: &str, kind: InfoKind, up: bool) -> LinkMessage {
+            layered_link(index, name, kind, LinkLayerType::None, up)
+        }
+
+        fn layered_link(index: u32, name: &str, kind: InfoKind, layer: LinkLayerType, up: bool) -> LinkMessage {
             let mut link = LinkMessage::default();
             link.header.index = index;
+            link.header.link_layer_type = layer;
             if up {
                 link.header.flags = LinkFlags::Up;
             }
@@ -112,12 +119,14 @@ mod linux {
                 link(2, "tun0", InfoKind::Tun, false),
                 link(3, "tailscale0", InfoKind::Tun, true),
                 link(4, "br0", InfoKind::Bridge, true),
+                layered_link(5, "tap0", InfoKind::Tun, LinkLayerType::Ether, true),
             ];
             let addresses = [
                 address(1, AddressScope::Universe),
                 address(2, AddressScope::Universe),
                 address(3, AddressScope::Link),
                 address(4, AddressScope::Universe),
+                address(5, AddressScope::Universe),
             ];
 
             let found = foreign_tunnels(&links, &addresses, "wg0_gnosisvpn");
