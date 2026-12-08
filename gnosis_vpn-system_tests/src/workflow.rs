@@ -186,6 +186,13 @@ impl SystemTestWorkflow {
 
     async fn verify_pix_funded(&self, destination: &Destination) -> Result<()> {
         let stats = self.client.wait_for_pix_funded(destination, PIX_FUNDED_TIMEOUT).await?;
+        let counters = self
+            .client
+            .pix_counters()
+            .await
+            .inspect_err(|error| warn!(%error, "no pix counters"))
+            .ok()
+            .flatten();
 
         let mut report = ReportTable::new(
             "destination",
@@ -197,16 +204,24 @@ impl SystemTestWorkflow {
         } else {
             RowStatus::Failure("not funded".to_string())
         };
-        let values = match &stats {
-            Some(s) => vec![
+        let values = match (&stats, &counters) {
+            (Some(s), Some(c)) => vec![
                 format!("{:?}", s.phase),
-                s.chunks_committed.to_string(),
-                s.chunks_paid.to_string(),
-                s.chunks_failed.to_string(),
+                c.chunks_committed.to_string(),
+                c.chunks_paid.to_string(),
+                c.chunks_failed.to_string(),
                 s.bytes_bought.to_string(),
-                s.cost.to_string(),
+                c.cost.to_string(),
             ],
-            None => vec!["no session".to_string()],
+            (Some(s), None) => vec![
+                format!("{:?}", s.phase),
+                "-".to_string(),
+                "-".to_string(),
+                "-".to_string(),
+                s.bytes_bought.to_string(),
+                "-".to_string(),
+            ],
+            (None, _) => vec!["no session".to_string()],
         };
         report.add_row(destination.id.to_string(), row_status, values);
         info!("\n\n{}", report.render());

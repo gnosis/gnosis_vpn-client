@@ -279,6 +279,7 @@ pub fn conn_stats(
     node_address: Address,
     telemetry: Option<&str>,
     bridge: Option<&SessionClientMetadata>,
+    pix: Option<ipc::PixCounters>,
 ) -> ipc::ConnStats {
     use connection::up::SessionKind;
     let bridge_session = bridge.and_then(|meta| active_session(ipc::SessionKind::Bridge, meta));
@@ -322,6 +323,7 @@ pub fn conn_stats(
         main_surb,
         surb_setpoint_applied: conn.surb_applied.as_ref().map(setpoint),
         surb_setpoint_target: conn.surb_target.as_ref().map(setpoint),
+        pix,
     }
 }
 

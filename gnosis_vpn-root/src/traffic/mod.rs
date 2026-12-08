@@ -3,10 +3,11 @@
 pub mod capture;
 pub mod classify;
 
+use parking_lot::{Mutex, RwLock};
 use std::collections::{HashSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use gnosis_vpn_ipc::traffic::{
@@ -36,17 +37,17 @@ pub struct HoprPeers(Arc<RwLock<HashSet<IpAddr>>>);
 
 impl HoprPeers {
     pub fn replace(&self, ips: &[IpAddr]) {
-        let mut peers = self.0.write().expect("hopr peers poisoned");
+        let mut peers = self.0.write();
         *peers = ips.iter().copied().collect();
     }
 
     fn snapshot(&self) -> Vec<IpAddr> {
-        let peers = self.0.read().expect("hopr peers poisoned");
+        let peers = self.0.read();
         peers.iter().copied().collect()
     }
 
     fn mark(&self, deltas: &mut [traffic::Delta]) {
-        let peers = self.0.read().expect("hopr peers poisoned");
+        let peers = self.0.read();
         for delta in deltas {
             // Inside a tunnel the target is a destination, not a hop.
             delta.hopr_peer = !delta.tunnel && peers.contains(&delta.target);
@@ -99,7 +100,7 @@ impl SessionShared {
 
     pub fn push(&self, mut deltas: Vec<traffic::Delta>, elapsed_ms: u64) {
         self.hopr_peers.mark(&mut deltas);
-        let mut log = self.batches.lock().expect("batch log poisoned");
+        let mut log = self.batches.lock();
         // Make room first so the batch that causes a drop reports it.
         if log.batches.len() >= BATCH_CAPACITY {
             log.batches.pop_front();
@@ -119,7 +120,7 @@ impl SessionShared {
 
     /// Ends the session with a reason a consumer can surface once.
     pub fn end(&self, reason: String) {
-        let mut ended = self.ended.lock().expect("session reason poisoned");
+        let mut ended = self.ended.lock();
         if ended.is_none() {
             *ended = Some(reason);
         }
@@ -131,7 +132,7 @@ impl SessionShared {
     }
 
     fn read(&self, cursor: u64) -> ReadResponse {
-        let log = self.batches.lock().expect("batch log poisoned");
+        let log = self.batches.lock();
         let oldest = log
             .batches
             .front()
@@ -149,7 +150,7 @@ impl SessionShared {
             cursor: log.next_sequence,
             gap: cursor < oldest,
             active: self.is_active(),
-            ended: self.ended.lock().expect("session reason poisoned").clone(),
+            ended: self.ended.lock().clone(),
         }
     }
 }
