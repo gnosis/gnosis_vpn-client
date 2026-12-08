@@ -35,17 +35,20 @@ pub enum SessionKind {
 
 #[derive(Clone, Debug)]
 pub enum Progress {
-    PeerIps,
     /// Relayer calls now reach the Curvy relayer through this exit, outside the tunnel.
     RelayerSidecar(RelayerSidecarHandle),
     KillswitchLockdown,
     GenerateWg,
     WgGenerated(WireGuard),
     RegisterWg,
-    OpenPing(Registration),
-    /// The exit opened a fresh session instead of taking over this paid one, which is now gone.
-    PaidSessionRefused(HoprPseudonym),
-    StaticWgTunnel(SessionClientMetadata),
+    /// Sent only on refusal: a cancelled open keeps the pseudonym for the retry.
+    PaidPseudonymRefused(HoprPseudonym),
+    /// Published before the join so a failed registration still finds the session's paid pseudonym.
+    MainSessionOpen(SessionClientMetadata),
+    /// Sent as soon as registration succeeds, so core stops treating the probe session as needed.
+    Registered(Registration),
+    OpenPing,
+    StaticWgTunnel,
     /// Handle to adjust the active session's SURB balancer, retained on `Up`
     /// so `core` can reconfigure it from live telemetry, not just once here.
     SessionConfigurator(HoprSessionConfigurator),
@@ -345,8 +348,8 @@ impl Progress {
     pub fn resolves(&self, issue: ConnectIssueKind) -> bool {
         match self {
             Progress::RelayerSidecar(_) => issue == ConnectIssueKind::PaymentRouteUnavailable,
-            Progress::OpenPing(_) => matches!(issue, ConnectIssueKind::RegistrationFailed { .. }),
-            Progress::StaticWgTunnel(_) => issue == ConnectIssueKind::ExitUnreachable,
+            Progress::Registered(_) => matches!(issue, ConnectIssueKind::RegistrationFailed { .. }),
+            Progress::StaticWgTunnel => issue == ConnectIssueKind::ExitUnreachable,
             // The exit answers on the session, so failing pings are the payment wait.
             Progress::AwaitingPayment => issue == ConnectIssueKind::TunnelUnverified,
             _ => false,
@@ -614,6 +617,11 @@ impl Up {
         self.payment_hold_since.is_some()
     }
 
+    /// A stall during a payment hold is the exit's PIX gate, not the path.
+    pub fn is_degraded(&self) -> bool {
+        self.stall_since().is_some() && !self.payment_held()
+    }
+
     fn note_exit_replies(&mut self, surbs_consumed: Option<u64>, now: SystemTime) {
         let Some(surbs_consumed) = surbs_consumed else {
             return;
@@ -639,23 +647,14 @@ impl Up {
             Progress::GenerateWg => self.phase = (now, Phase::GeneratingWg),
             Progress::WgGenerated(wg) => self.wireguard = Some(wg),
             Progress::RegisterWg => self.phase = (now, Phase::RegisterWg),
-            Progress::OpenPing(reg) => {
-                self.phase = (now, Phase::OpeningPing);
-                self.registration = Some(reg);
-                // The runner offers the pseudonym next; refused or not, it gets only this one try.
-                self.unoffered_paid_pseudonym = None;
-            }
-            Progress::PaidSessionRefused(_) => {}
-            Progress::PeerIps => self.phase = (now, Phase::GatherPeerIps),
+            Progress::PaidPseudonymRefused(_) => self.unoffered_paid_pseudonym = None,
+            Progress::MainSessionOpen(session) => self.ping_session = Some((SessionKind::Ping, session)),
+            Progress::Registered(reg) => self.registration = Some(reg),
+            Progress::OpenPing => self.phase = (now, Phase::OpeningPing),
             Progress::RelayerSidecar(sidecar) => self.relayer_sidecar = Some(sidecar),
             Progress::KillswitchLockdown => self.phase = (now, Phase::KillswitchLockdown),
-            Progress::StaticWgTunnel(session) => {
-                self.phase = (now, Phase::EstablishWgTunnel);
-                self.ping_session = Some((SessionKind::Ping, session));
-            }
-            Progress::SessionConfigurator(configurator) => {
-                self.session_configurator = Some(configurator);
-            }
+            Progress::StaticWgTunnel => self.phase = (now, Phase::EstablishWgTunnel),
+            Progress::SessionConfigurator(configurator) => self.session_configurator = Some(configurator),
             Progress::AwaitingPayment => self.phase = (now, Phase::AwaitingPayment),
             Progress::Ping => self.phase = (now, Phase::VerifyPing),
             Progress::AdjustToMain(_round_trip_time) => self.phase = (now, Phase::AdjustToMain),
@@ -679,7 +678,7 @@ impl Up {
             Some(PixPhase::Free) | None => None,
         };
         match (&self.phase.1, payment) {
-            (Phase::Init | Phase::GatherPeerIps, _) => ConnectStep::CheckingExit,
+            (Phase::Init, _) => ConnectStep::CheckingExit,
             (Phase::KillswitchLockdown | Phase::GeneratingWg | Phase::RegisterWg, _) => ConnectStep::Securing,
             (Phase::AwaitingPayment, payment) => ConnectStep::Paying {
                 payment: payment.unwrap_or(PaymentProgress::Requested),
@@ -761,12 +760,13 @@ impl Display for Progress {
             Progress::GenerateWg => write!(f, "Generating WireGuard keypairs"),
             Progress::WgGenerated(_) => write!(f, "WireGuard keypair generated"),
             Progress::RegisterWg => write!(f, "Registering WireGuard public key"),
-            Progress::OpenPing(_) => write!(f, "Opening main connection"),
-            Progress::PaidSessionRefused(pseudonym) => write!(f, "Exit refused paid session {pseudonym}"),
-            Progress::PeerIps => write!(f, "Retrieving peer IPs"),
+            Progress::PaidPseudonymRefused(_) => write!(f, "Exit refused the paid session pseudonym"),
+            Progress::MainSessionOpen(_) => write!(f, "Main connection open"),
+            Progress::Registered(_) => write!(f, "Main connection registered"),
+            Progress::OpenPing => write!(f, "Main connection registered and open"),
             Progress::RelayerSidecar(sidecar) => write!(f, "Relayer side-car {} open", sidecar.number),
             Progress::KillswitchLockdown => write!(f, "Activating killswitch"),
-            Progress::StaticWgTunnel(_) => write!(f, "Establishing static WireGuard tunnel"),
+            Progress::StaticWgTunnel => write!(f, "Establishing static WireGuard tunnel"),
             Progress::SessionConfigurator(_) => write!(f, "Session configurator retained"),
             Progress::AwaitingPayment => write!(f, "Waiting for the exit to confirm payment"),
             Progress::Ping => write!(f, "Verifying established connection"),
@@ -1503,6 +1503,16 @@ mod tunnel_ping_tests {
         record_samples(&mut up, 1, true);
         record_samples(&mut up, 1, false);
         assert!(up.stall_since().is_none());
+    }
+
+    #[test]
+    fn a_stall_degrades_the_connection_unless_payment_holds_it() {
+        let mut up = up();
+        assert!(!up.is_degraded());
+        up.tunnel_ping_result(TIMEOUT, MAX_RTT);
+        assert!(up.is_degraded());
+        up.payment_hold_since = Some(SystemTime::now());
+        assert!(!up.is_degraded());
     }
 
     #[test]

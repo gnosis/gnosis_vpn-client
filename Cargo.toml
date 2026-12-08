@@ -52,6 +52,7 @@ mnl = "~0.3.1"
 neptun = { git = "https://github.com/NordSecurity/neptun.git", tag = "v3.0.6" }
 nftnl = "~0.9.4"
 notify = "~8.2.0"
+parking_lot = "~0.12.5"
 pfctl = "~0.7.0"
 ping = { version = "~0.10.0", features = ["tokio"] }
 pnet_datalink = "~0.35.0"

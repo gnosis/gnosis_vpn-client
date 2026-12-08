@@ -24,6 +24,7 @@ humantime-serde.workspace    = true
 ipnetwork.workspace          = true
 maxminddb.workspace          = true
 neptun.workspace             = true
+parking_lot.workspace        = true
 ping.workspace               = true
 rand.workspace               = true
 reqwest.workspace            = true

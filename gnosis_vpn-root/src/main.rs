@@ -11,7 +11,7 @@ use tokio::task::JoinSet;
 use tokio::time;
 use tokio_util::sync::CancellationToken;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr};
@@ -72,6 +72,8 @@ struct DaemonState {
     killswitch_holder: Option<u32>,
     /// The last address a worker reported; pins the next spawn while the killswitch blocks DNS.
     blokli_ip: Option<Ipv4Addr>,
+    /// The last peer hostname answers a worker reported; pin the next spawn while the killswitch blocks DNS.
+    peer_hosts: BTreeMap<String, Vec<Ipv4Addr>>,
     /// Mirrors the routing actor's policy: a worker can only look Blokli up while this is false.
     killswitch_armed: bool,
     /// The config file as read; workers run [`DaemonState::effective_config`].
@@ -552,6 +554,7 @@ async fn daemon(args: cli::Cli) -> Result<(), exitcode::ExitCode> {
         worker_owner: None,
         killswitch_holder: None,
         blokli_ip: None,
+        peer_hosts: BTreeMap::new(),
         killswitch_armed: false,
         config,
         mode: ipc::Mode::Normal,
@@ -704,7 +707,7 @@ fn answer_pending(pending: &mut HashMap<u64, oneshot::Sender<Reply>>, error: Ser
 }
 
 async fn spawn_ping(options: ping::Options) -> Result<Duration, String> {
-    // delay ping by one sec to increase success rate
+    // Waits out the burst of held handshake replies, so the echo leaves on the last session.
     time::sleep(Duration::from_secs(1)).await;
     ping::ping(&options).await.map_err(|e| {
         tracing::debug!(error = ?e, "ping error");
@@ -1284,6 +1287,7 @@ impl DaemonState {
             RequestToRoot::KillswitchLockdown {
                 request_id,
                 peer_ips,
+                peer_hosts,
                 blokli_ip,
                 tunnel,
             } => {
@@ -1293,6 +1297,7 @@ impl DaemonState {
                     return Ok(());
                 }
                 self.blokli_ip = Some(blokli_ip);
+                self.peer_hosts = peer_hosts;
                 let mut ips: Vec<IpAddr> = peer_ips.into_iter().map(IpAddr::V4).collect();
                 ips.push(IpAddr::V4(blokli_ip));
                 let res = self.apply_killswitch(tunnel, ips).await;
@@ -1623,7 +1628,15 @@ impl DaemonState {
         // send initial configuration and resources to worker
         // Armed means DNS is blocked, so the new worker cannot look Blokli up itself.
         let pinned_blokli_ip = self.blokli_ip.filter(|_| self.killswitch_armed);
-        let spawn_params = self.cli.spawn_params(pinned_blokli_ip, owner.dirs.clone());
+        let pinned_peer_hosts = if self.killswitch_armed {
+            self.peer_hosts.clone()
+        } else {
+            BTreeMap::new()
+        };
+        let spawn_params = self
+            .cli
+            .spawn_params(pinned_blokli_ip, owner.dirs.clone())
+            .with_pinned_peer_hosts(pinned_peer_hosts);
         self.worker_mode = Some(self.mode);
         let delivered = send_to_worker(
             RootToWorker::StartupParams {
@@ -1796,6 +1809,8 @@ impl DaemonState {
             WorkerCommand::Disconnect => {
                 tracing::debug!("clearing target destination from disconnect command");
                 self.target_dest_id = None;
+                // The killswitch must not open while the exit's routes and DNS are still in place.
+                self.teardown_any_routing().await;
                 self.disable_killswitch().await;
                 // A probe outlives the connection and keeps holding the countdown.
                 if !self.probing {

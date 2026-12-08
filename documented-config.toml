@@ -175,7 +175,7 @@ path    = { hops = 1 }
 # address = "10.128.0.1"
 # timeout = "15s"
 # ttl = 6
-# seq_count = 3
+# seq_count = 1
 
 # adjust the cadence of the checks running on the probe session (`gnosis_vpn-ctl probe <id>`)
 # [connection.health_check_intervals]
@@ -203,9 +203,9 @@ path    = { hops = 1 }
 #
 # [connection.surb_balancing.relayer] - the PIX payment relayer's side-car session
 # enabled = true
-# buffer = "48 KB"
+# buffer = "24 KB"
 # max_surb_upstream = "128 Kb/s"
-# always_max_out_surbs = false
+# always_max_out_surbs = true
 #
 # [connection.surb_balancing.ping]
 # enabled = true
