@@ -111,20 +111,24 @@ impl Runner {
 
     async fn run(&self, results_sender: mpsc::Sender<Results>) -> Result<SessionClientMetadata, Error> {
         let started = Instant::now();
+        let generation = self.generation;
         // 0. the relayer side-car first, alongside steps 1-3: the PIX deposit for the step 3 session goes through it
         let sidecar = AbortOnDropHandle::new(tokio::spawn(open_relayer_sidecar(
             self.hopr.clone(),
             self.destination.clone(),
             self.options.clone(),
+            generation,
             results_sender.clone(),
         )));
 
         // 1. arm the killswitch first so leaks stop as the attempt starts; it also holds PIX deposits until the side-car is open
-        let _ = results_sender.send(progress(Progress::KillswitchLockdown)).await;
+        let _ = results_sender
+            .send(progress(generation, Progress::KillswitchLockdown))
+            .await;
         request_killswitch_lockdown(TunnelAccess::Closed, &results_sender).await?;
 
         // 2. generate wg keys - or keep the previous ones so the exit returns the same address
-        let _ = results_sender.send(progress(Progress::GenerateWg)).await;
+        let _ = results_sender.send(progress(generation, Progress::GenerateWg)).await;
         let wg = match &self.prev_conn.resume {
             Some(resume) => {
                 tracing::info!(%resume, "resuming connection with the previous key");
@@ -134,12 +138,13 @@ impl Runner {
         };
         let public_key = wg.key_pair.public_key.clone();
 
-        let _ = results_sender.send(progress(Progress::WgGenerated(wg.clone()))).await;
+        let _ = results_sender
+            .send(progress(generation, Progress::WgGenerated(wg.clone())))
+            .await;
 
         // 3. register and open the wg session beside the side-car: the exit asks for the deposit at open, the hold keeps it off the relayer until the side-car is up
-        let _ = results_sender.send(progress(Progress::RegisterWg)).await;
-        let ping_surb = surb_config_for(&self.options.surb_balancing.ping)?;
-        let ping_surb_management = ping_surb.management;
+        let _ = results_sender.send(progress(generation, Progress::RegisterWg)).await;
+        let ping_surb_management = surb_config_for(&self.options.surb_balancing.ping)?.management;
         let sidecar_open = async {
             sidecar
                 .await
@@ -156,32 +161,43 @@ impl Runner {
             },
         ) = join_connect_steps(
             sidecar_open,
-            register(&self.options, &self.bridge_session, public_key, &results_sender),
+            register(
+                &self.options,
+                &self.bridge_session,
+                public_key,
+                generation,
+                &results_sender,
+            ),
             open_wg_session(
                 &self.hopr,
                 &self.destination,
                 &self.options,
-                ping_surb,
                 paid_pseudonym,
                 started,
+                generation,
                 &results_sender,
             ),
         )
         .await?;
 
         // 4. signal ping phase
-        let _ = results_sender.send(progress(Progress::OpenPing)).await;
+        let _ = results_sender.send(progress(generation, Progress::OpenPing)).await;
         // Retain the configurator on `Up` (not just used once below) so core can
         // reconfigure the SURB balancer later from live telemetry.
         let _ = results_sender
-            .send(progress(Progress::SessionConfigurator(configurator.clone())))
+            .send(progress(
+                generation,
+                Progress::SessionConfigurator(configurator.clone()),
+            ))
             .await;
 
         // 5. set up the NepTUN data plane — root provisions the TUN device + routing
         //    and returns the resolved interface name; the worker then receives the
         //    TUN fd out-of-band and starts the pump. The pump's network side is the
         //    spliced session itself, driven directly by the WireGuard engine.
-        let _ = results_sender.send(progress(Progress::StaticWgTunnel)).await;
+        let _ = results_sender
+            .send(progress(generation, Progress::StaticWgTunnel))
+            .await;
         let allowed_ips = parse_allowed_ips(self.wg_config.allowed_ips.as_deref());
         let interface = request_setup_tunnel(&registration, &self.wg_config, &results_sender).await?;
         let (engine, tun_reader, tun_writer) = prepare_pump(&wg, &registration, allowed_ips).await?;
@@ -203,7 +219,7 @@ impl Runner {
         request_killswitch_lockdown(gateway_only, &results_sender).await?;
 
         // 7. after the first WireGuard handshake, ping until the exit serves: under strict prepay the first answer confirms the payment; a closed session ends it
-        let _ = results_sender.send(progress(Progress::Ping)).await;
+        let _ = results_sender.send(progress(generation, Progress::Ping)).await;
         let main_session_id = session
             .active_clients
             .first()
@@ -215,6 +231,7 @@ impl Runner {
                 &main_session_id,
                 &self.options.ping_options,
                 &handshake_done,
+                generation,
                 &results_sender,
             ))
             .await
@@ -225,7 +242,7 @@ impl Runner {
 
         // 9. adjust to main session
         let _ = results_sender
-            .send(progress(Progress::AdjustToMain(round_trip_time)))
+            .send(progress(generation, Progress::AdjustToMain(round_trip_time)))
             .await;
         // PIX has no live-adjust path, so it was already decided at session-open (`options.pix.ping_main`).
         let main_surb = surb_config_for(&self.options.surb_balancing.main)?;
@@ -234,7 +251,7 @@ impl Runner {
                 // Not in the listener registry, so the target is tracked on `Up` and slewed toward gradually by `core`, instead of jumping straight to it here (which floods the response buffer at startup).
                 let ramp = self.options.surb_balancing.ramp;
                 let _ = results_sender
-                    .send(progress(Progress::SetSurbTarget { applied, target, ramp }))
+                    .send(progress(generation, Progress::SetSurbTarget { applied, target, ramp }))
                     .await;
             }
             (None, Some(target)) => {
@@ -246,11 +263,14 @@ impl Runner {
                 // Already converged, so the ramp is a no-op - this only records the setpoint for nerd-stats.
                 let ramp = self.options.surb_balancing.ramp;
                 let _ = results_sender
-                    .send(progress(Progress::SetSurbTarget {
-                        applied: target,
-                        target,
-                        ramp,
-                    }))
+                    .send(progress(
+                        generation,
+                        Progress::SetSurbTarget {
+                            applied: target,
+                            target,
+                            ramp,
+                        },
+                    ))
                     .await;
             }
             _ => {}
@@ -286,6 +306,7 @@ async fn register(
     options: &Options,
     session_client_metadata: &SessionClientMetadata,
     public_key: String,
+    generation: u64,
     results_sender: &mpsc::Sender<Results>,
 ) -> Result<Registration, Error> {
     // A lost reply must not cost the long HTTP timeout - a retry answers in milliseconds.
@@ -305,17 +326,20 @@ async fn register(
     .notify(|err: &gvpn_client::Error, dur: Duration| {
         tracing::warn!(error = ?err, "register wg pubkey failed - will retry after {:?}", dur);
         let tx = results_sender.clone();
-        let payload = setback(Setback::RegisterWg {
-            reason: err.failure(),
-            error: root_cause(err),
-        });
+        let payload = setback(
+            generation,
+            Setback::RegisterWg {
+                reason: err.failure(),
+                error: root_cause(err),
+            },
+        );
         tokio::spawn(async move {
             let _ = tx.send(payload).await;
         });
     })
     .await?;
     let _ = results_sender
-        .send(progress(Progress::Registered(registration.clone())))
+        .send(progress(generation, Progress::Registered(registration.clone())))
         .await;
     Ok(registration)
 }
@@ -333,11 +357,12 @@ async fn open_wg_session(
     hopr: &Hopr,
     destination: &Destination,
     options: &Options,
-    surb: SurbParams,
     paid_pseudonym: Option<HoprPseudonym>,
     started: Instant,
+    generation: u64,
     results_sender: &mpsc::Sender<Results>,
 ) -> Result<GuardedWgSession, Error> {
+    let surb = surb_config_for(&options.surb_balancing.ping)?;
     let cfg = HoprSessionClientConfig {
         capabilities: options.sessions.wg.capabilities,
         forward_path: destination.routing,
@@ -371,7 +396,7 @@ async fn open_wg_session(
                 Err(err) => {
                     tracing::info!(%pseudonym, error = %err, "exit refused paid session pseudonym - opening a fresh session");
                     let _ = results_sender
-                        .send(progress(Progress::PaidPseudonymRefused(pseudonym)))
+                        .send(progress(generation, Progress::PaidPseudonymRefused(pseudonym)))
                         .await;
                     None
                 }
@@ -391,7 +416,7 @@ async fn open_wg_session(
             .notify(|err: &HoprError, dur: Duration| {
                 tracing::warn!(error = ?err, "error opening spliced wg session - will retry after {:?}", dur);
                 let tx = results_sender.clone();
-                let payload = setback(Setback::OpenPing(root_cause(err)));
+                let payload = setback(generation, Setback::OpenPing(root_cause(err)));
                 tokio::spawn(async move {
                     let _ = tx.send(payload).await;
                 });
@@ -414,7 +439,10 @@ async fn open_wg_session(
     };
     tracing::info!(elapsed_ms = started.elapsed().as_millis(), "wg session open");
     let _ = results_sender
-        .send(progress(Progress::MainSessionOpen(guarded.metadata.clone())))
+        .send(progress(
+            generation,
+            Progress::MainSessionOpen(guarded.metadata.clone()),
+        ))
         .await;
     Ok(guarded)
 }
@@ -424,6 +452,7 @@ async fn open_relayer_sidecar(
     hopr: Arc<Hopr>,
     destination: Destination,
     options: Options,
+    generation: u64,
     results_sender: mpsc::Sender<Results>,
 ) -> Result<(), Error> {
     let surb = surb_config_for(&options.surb_balancing.relayer)?;
@@ -433,7 +462,7 @@ async fn open_relayer_sidecar(
         .notify(|err: &HoprError, dur: Duration| {
             tracing::warn!(error = ?err, "error opening relayer side-car - will retry after {:?}", dur);
             let tx = results_sender.clone();
-            let payload = setback(Setback::RelayerSidecar(root_cause(err)));
+            let payload = setback(generation, Setback::RelayerSidecar(root_cause(err)));
             tokio::spawn(async move {
                 let _ = tx.send(payload).await;
             });
@@ -441,7 +470,9 @@ async fn open_relayer_sidecar(
         .await
         .map_err(Error::RelayerSidecar)?;
     if let Some(sidecar) = opened {
-        let _ = results_sender.send(progress(Progress::RelayerSidecar(sidecar))).await;
+        let _ = results_sender
+            .send(progress(generation, Progress::RelayerSidecar(sidecar)))
+            .await;
     }
     Ok(())
 }
@@ -679,6 +710,7 @@ fn parse_allowed_ips(allowed: Option<&str>) -> Vec<IpNetwork> {
 async fn request_ping(
     options: &ping::Options,
     max_backoff: usize,
+    generation: u64,
     results_sender: &mpsc::Sender<Results>,
 ) -> Result<Duration, Error> {
     (|| async {
@@ -705,7 +737,7 @@ async fn request_ping(
     .notify(|err: &Error, dur: Duration| {
         tracing::warn!(error = ?err, "ping request failed - will retry after {:?}", dur);
         let tx = results_sender.clone();
-        let payload = setback(Setback::Ping(err.message()));
+        let payload = setback(generation, Setback::Ping(err.message()));
         tokio::spawn(async move {
             let _ = tx.send(payload).await;
         });
@@ -728,6 +760,7 @@ async fn await_exit_serving(
     session_id: &str,
     options: &ping::Options,
     handshake_done: &CancellationToken,
+    generation: u64,
     results_sender: &mpsc::Sender<Results>,
 ) -> Result<Duration, Error> {
     let mut keep_alives = ExitKeepAlives::default();
@@ -764,12 +797,14 @@ async fn await_exit_serving(
             held = true;
             reported_wait = true;
             tracing::info!(%session_id, "exit holds the handshake until it confirms the payment");
-            let _ = results_sender.send(progress(Progress::AwaitingPayment)).await;
+            let _ = results_sender
+                .send(progress(generation, Progress::AwaitingPayment))
+                .await;
         }
     }
 
     loop {
-        let error = match request_ping(options, 0, results_sender).await {
+        let error = match request_ping(options, 0, generation, results_sender).await {
             Ok(rtt) => {
                 // Mirrors core's HoldResumed: an answer after a payment wait confirms the payment.
                 if held {
@@ -789,7 +824,9 @@ async fn await_exit_serving(
             held = true;
             if !reported_wait {
                 tracing::info!(%session_id, "holding user traffic until the exit confirms the payment");
-                let _ = results_sender.send(progress(Progress::AwaitingPayment)).await;
+                let _ = results_sender
+                    .send(progress(generation, Progress::AwaitingPayment))
+                    .await;
                 reported_wait = true;
             }
             time::sleep(PAYMENT_WAIT_INTERVAL).await;
@@ -802,7 +839,9 @@ async fn await_exit_serving(
             return Err(error);
         }
         tracing::warn!(%error, failures, "ping through the tunnel failed - will retry");
-        let _ = results_sender.send(setback(Setback::Ping(error.message()))).await;
+        let _ = results_sender
+            .send(setback(generation, Setback::Ping(error.message())))
+            .await;
         time::sleep(Duration::from_secs(u64::from(failures))).await;
     }
 }
@@ -833,12 +872,18 @@ impl ExitKeepAlives {
     }
 }
 
-fn setback(setback: Setback) -> Results {
-    Results::ConnectionEvent(Event::Setback(Box::new(setback)))
+fn setback(generation: u64, setback: Setback) -> Results {
+    Results::ConnectionEvent {
+        generation,
+        evt: Event::Setback(Box::new(setback)),
+    }
 }
 
-fn progress(progress: Progress) -> Results {
-    Results::ConnectionEvent(Event::Progress(Box::new(progress)))
+fn progress(generation: u64, progress: Progress) -> Results {
+    Results::ConnectionEvent {
+        generation,
+        evt: Event::Progress(Box::new(progress)),
+    }
 }
 
 #[cfg(test)]
@@ -926,7 +971,15 @@ mod tests {
             let handshake_done = handshake_done.clone();
             async move {
                 let options = ping::Options::default();
-                await_exit_serving(&PixChunks::default(), "s1", &options, &handshake_done, &results_sender).await
+                await_exit_serving(
+                    &PixChunks::default(),
+                    "s1",
+                    &options,
+                    &handshake_done,
+                    0,
+                    &results_sender,
+                )
+                .await
             }
         });
 
@@ -950,7 +1003,15 @@ mod tests {
         let serving = tokio::spawn(async move {
             let options = ping::Options::default();
             let handshake_done = CancellationToken::new();
-            await_exit_serving(&PixChunks::default(), "s1", &options, &handshake_done, &results_sender).await
+            await_exit_serving(
+                &PixChunks::default(),
+                "s1",
+                &options,
+                &handshake_done,
+                0,
+                &results_sender,
+            )
+            .await
         });
 
         time::sleep(HANDSHAKE_DEADLINE - PAYMENT_WAIT_INTERVAL * 2).await;
@@ -970,7 +1031,7 @@ mod tests {
         let serving = tokio::spawn(async move {
             let handshake_done = CancellationToken::new();
             let chunks = PixChunks::with_failed_deposit("s1");
-            await_exit_serving(&chunks, "s1", &options, &handshake_done, &results_sender).await
+            await_exit_serving(&chunks, "s1", &options, &handshake_done, 0, &results_sender).await
         });
 
         time::sleep(grace - PAYMENT_WAIT_INTERVAL * 2).await;

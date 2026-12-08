@@ -1037,9 +1037,13 @@ impl Core {
                 self.spawn_routability_runner(results_sender, delay);
             }
 
-            Results::ConnectionEvent(evt) => {
+            Results::ConnectionEvent { generation, evt } => {
                 tracing::debug!(%evt, "handling connection runner event");
                 match self.phase.clone() {
+                    _ if generation != self.connection_generation => {
+                        tracing::warn!(generation, current = self.connection_generation, %evt, "dropping connection event of a replaced attempt");
+                        self.cancel_late_session_deposits(&evt);
+                    }
                     Phase::Connecting(mut conn) => match evt {
                         connection::up::Event::Progress(e) => {
                             if self.connect_issue.as_ref().is_some_and(|issue| e.resolves(issue.kind)) {
@@ -1057,16 +1061,6 @@ impl Core {
                     },
                     phase => {
                         tracing::warn!(%evt, ?phase, "received connection event in unexpected phase");
-                        // Teardown ran before this session was known, so it missed its deposits.
-                        if let connection::up::Event::Progress(progress) = &evt
-                            && let connection::up::Progress::MainSessionOpen(session) = progress.as_ref()
-                        {
-                            let late_session = session_pseudonym(session);
-                            let carried_over = self.resume.as_ref().and_then(|resume| resume.paid_pseudonym);
-                            if late_session != carried_over {
-                                self.cancel_session_deposits(late_session);
-                            }
-                        }
                     }
                 }
             }
@@ -1246,6 +1240,11 @@ impl Core {
                         .as_ref()
                         .and_then(|(_, session)| session.active_clients.first().cloned());
                     let pix_chunks = self.hopr.as_ref().map(|hopr| hopr.pix_chunks().clone());
+                    if let (Some(chunks), Some(id)) = (&pix_chunks, &main_session_id)
+                        && conn.inbound_grew_last_sample()
+                    {
+                        chunks.confirm_if_paid(id);
+                    }
                     let awaiting_payment = match (&pix_chunks, &main_session_id) {
                         (Some(chunks), Some(id)) => chunks.awaiting_payment(id),
                         _ => false,
@@ -3255,6 +3254,33 @@ impl Core {
         main_session(conn).filter(|session| pix_chunks.has_paid(session.as_ref()))
     }
 
+    /// Teardown ran before this session was known, so it missed its deposits.
+    fn cancel_late_session_deposits(&self, evt: &connection::up::Event) {
+        let connection::up::Event::Progress(progress) = evt else {
+            return;
+        };
+        let connection::up::Progress::MainSessionOpen(session) = progress.as_ref() else {
+            return;
+        };
+        let Some(late_session) = session_pseudonym(session) else {
+            return;
+        };
+        if self.kept_sessions().contains(&late_session) {
+            return;
+        }
+        self.cancel_session_deposits([late_session]);
+    }
+
+    /// The spawn moves the resume's pseudonym onto the next attempt, so both places count.
+    fn kept_sessions(&self) -> Vec<HoprPseudonym> {
+        let carried_over = self.resume.as_ref().and_then(|resume| resume.paid_pseudonym);
+        let live = match &self.phase {
+            Phase::Connecting(conn) | Phase::Connected(conn) => vec![conn.unoffered_paid_pseudonym, main_session(conn)],
+            _ => vec![],
+        };
+        live.into_iter().chain([carried_over]).flatten().collect()
+    }
+
     /// A user action rotates the key: the kept registration is removed at the exit and the device torn down.
     async fn abandon_resume(&mut self, results_sender: &mpsc::Sender<Results>) {
         let Some(resume) = self.resume.take() else { return };
@@ -4529,6 +4555,55 @@ mod tests {
         .await;
 
         assert!(matches!(core.phase, Phase::Connected(_)));
+        core.cancel_on_shutdown.cancel();
+    }
+
+    #[tokio::test]
+    async fn a_main_session_of_a_replaced_attempt_does_not_land_on_the_next_one() {
+        let TestCore { mut core, results, .. } = fresh_core().await;
+        core.phase = Phase::Connecting(attempt("exit", UpPhase::ConnectionEstablished));
+        core.connection_generation = 1;
+
+        core.on_results(
+            Results::ConnectionEvent {
+                generation: 0,
+                evt: connection::up::Event::Progress(Box::new(connection::up::Progress::MainSessionOpen(
+                    session_metadata(),
+                ))),
+            },
+            &results,
+        )
+        .await;
+
+        let Phase::Connecting(conn) = &core.phase else {
+            panic!("still connecting")
+        };
+        assert!(conn.ping_session.is_none());
+        core.cancel_on_shutdown.cancel();
+    }
+
+    #[tokio::test]
+    async fn a_late_main_session_spares_the_one_the_next_attempt_reuses() {
+        use edgli::hopr_lib::api::types::crypto_random::Randomizable;
+        let TestCore { mut core, .. } = fresh_core().await;
+        let carried = HoprPseudonym::random();
+        let main = HoprPseudonym::random();
+        let mut conn = attempt("exit", UpPhase::ConnectionEstablished);
+        conn.unoffered_paid_pseudonym = Some(carried);
+        conn.ping_session = Some((
+            connection::up::SessionKind::Ping,
+            SessionClientMetadata {
+                active_clients: vec![main.to_string()],
+                ..session_metadata()
+            },
+        ));
+        core.phase = Phase::Connecting(conn);
+        core.resume = None;
+
+        let kept = core.kept_sessions();
+
+        assert!(kept.contains(&carried));
+        assert!(kept.contains(&main));
         core.cancel_on_shutdown.cancel();
     }
 

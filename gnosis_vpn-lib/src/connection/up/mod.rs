@@ -528,6 +528,15 @@ impl Up {
         }
     }
 
+    /// A handshake retry is no inbound flow, so it can't confirm a payment.
+    pub fn inbound_grew_last_sample(&self) -> bool {
+        let mut newest_first = self.wg_stats.iter().rev();
+        let (Some(newest), Some(previous)) = (newest_first.next(), newest_first.next()) else {
+            return false;
+        };
+        newest.rx_bytes.saturating_sub(previous.rx_bytes) >= MIN_INBOUND_FLOW_BYTES
+    }
+
     /// Records a WireGuard telemetry sample (evicting the oldest at the retention bound) and returns how long inbound has been stalled as of it.
     pub fn record_wg_stats(&mut self, sample: TunnelStatsSample) -> Duration {
         if self.wg_stats.len() >= wg_tunnel::HISTORY_CAPACITY {
@@ -1290,6 +1299,21 @@ mod tunnel_ping_tests {
         let mut up = up();
         let sequence = [TIMEOUT, Ok(Duration::from_secs(8)), TIMEOUT, TIMEOUT];
         assert_eq!(drive(&mut up, &sequence, true), vec![0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn only_real_inbound_growth_counts_as_grown() {
+        let mut idle = up();
+        record_samples_step(&mut idle, 2, 0);
+        assert!(!idle.inbound_grew_last_sample());
+
+        let mut trickle = up();
+        record_samples_step(&mut trickle, 2, 148);
+        assert!(!trickle.inbound_grew_last_sample());
+
+        let mut flowing = up();
+        record_samples_step(&mut flowing, 2, 4_096);
+        assert!(flowing.inbound_grew_last_sample());
     }
 
     #[test]

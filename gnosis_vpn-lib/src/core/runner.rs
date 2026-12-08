@@ -117,7 +117,11 @@ pub(crate) enum Results {
     },
     HoprConstruction(EdgliInitState),
     HoprRunning,
-    ConnectionEvent(connection::up::Event),
+    ConnectionEvent {
+        /// Core's connection generation, so a replaced attempt's late event is dropped.
+        generation: u64,
+        evt: connection::up::Event,
+    },
     ConnectionRequestToRoot(event::RunnerToRoot),
     ConnectionResult {
         res: Result<SessionClientMetadata, connection::up::Error>,
@@ -870,8 +874,8 @@ impl Display for Results {
                 write!(f, "ExitNodesRetry: Error({})", error)
             }
             Results::HoprRunning => write!(f, "HoprRunning: Node is running"),
-            Results::ConnectionEvent(evt) => {
-                write!(f, "ConnectionEvent: {}", evt)
+            Results::ConnectionEvent { generation, evt } => {
+                write!(f, "ConnectionEvent: {} (generation={})", evt, generation)
             }
             Results::ConnectionRequestToRoot(req) => {
                 write!(f, "ConnectionRequestToRoot: {:?}", req)
