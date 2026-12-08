@@ -13,7 +13,7 @@ use crate::values::{
 };
 
 /// Bumped on every incompatible wire change; the service refuses requests of any other version.
-pub const PROTOCOL_VERSION: u32 = 7;
+pub const PROTOCOL_VERSION: u32 = 8;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Envelope {
@@ -137,8 +137,6 @@ pub struct Status {
     pub pix_chunk_bytes: Option<u64>,
     /// The PIX price exit traffic is bought at, from the config, so wxHOPR reads as data in every run mode.
     pub pix_price_per_byte: Balance<WxHopr>,
-    /// Network probing as applied to the edge client; none until the node runs.
-    pub probing: Option<ProbingView>,
     /// Recently connected exits on this network, newest first.
     pub recent: Vec<DestinationId>,
     /// The mode the worker runs, or runs next when none runs.
@@ -983,15 +981,19 @@ pub enum NerdStats {
     NoInfo {
         tickets: TicketStatsStatus,
         strategies: Option<StrategyStats>,
+        /// Network probing as applied to the edge client; none until the node runs.
+        probing: Option<ProbingView>,
     },
     Connecting {
         tickets: TicketStatsStatus,
         strategies: Option<StrategyStats>,
+        probing: Option<ProbingView>,
         conn: ConnStats,
     },
     Connected {
         tickets: TicketStatsStatus,
         strategies: Option<StrategyStats>,
+        probing: Option<ProbingView>,
         conn: ConnStats,
     },
 }
@@ -1059,24 +1061,31 @@ pub struct ConnStats {
     pub main_surb: Option<SurbStats>,
     pub surb_setpoint_applied: Option<SurbBalancerSetpoint>,
     pub surb_setpoint_target: Option<SurbBalancerSetpoint>,
+    /// The main session's PIX counters; none before it opens.
+    pub pix: Option<PixCounters>,
 }
 
 /// PIX chunks of one session; a deposit never outlives its session, so this is the whole balance.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PixChunkStats {
     pub phase: PixPhase,
+    pub chunk_bytes: u64,
+    pub bytes_bought: u64,
+    pub bytes_left: Option<u64>,
+}
+
+/// The same session's chunk accounting for nerd-stats.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PixCounters {
     /// Chunks the exit asked for and this node agreed to pay.
     pub chunks_committed: u32,
     /// Payments sent; strategy counters are node-wide, but only the main session pays.
     pub chunks_paid: u64,
     /// Payments failed, rejected or over budget.
     pub chunks_failed: u64,
-    pub chunk_bytes: u64,
-    pub bytes_bought: u64,
     pub cost: Balance<WxHopr>,
     /// Shares handed out with SURBs since the first chunk, delivered or not; drives the next chunk.
     pub bytes_spent: Option<u64>,
-    pub bytes_left: Option<u64>,
     /// Session data the exit sent since the first chunk; its keep-alives and PIX fill spend shares too but aren't counted.
     pub bytes_received: Option<u64>,
     /// At the current SURB rate, ignoring chunks not yet asked for.
