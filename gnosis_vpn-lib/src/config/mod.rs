@@ -91,6 +91,7 @@ impl Config {
             recent: vec![],
             mode: self.mode,
             bootstrap_available: self.bootstrap.is_some(),
+            other_vpns: vec![],
         }
     }
 }
