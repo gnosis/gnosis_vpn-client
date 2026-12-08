@@ -3086,11 +3086,23 @@ impl Core {
         let connection::up::Progress::MainSessionOpen(session) = progress.as_ref() else {
             return;
         };
-        let late_session = session_pseudonym(session);
-        let carried_over = self.resume.as_ref().and_then(|resume| resume.paid_pseudonym);
-        if late_session != carried_over {
-            self.cancel_session_deposits(late_session);
+        let Some(late_session) = session_pseudonym(session) else {
+            return;
+        };
+        if self.kept_sessions().contains(&late_session) {
+            return;
         }
+        self.cancel_session_deposits([late_session]);
+    }
+
+    /// The spawn moves the resume's pseudonym onto the next attempt, so both places count.
+    fn kept_sessions(&self) -> Vec<HoprPseudonym> {
+        let carried_over = self.resume.as_ref().and_then(|resume| resume.paid_pseudonym);
+        let live = match &self.phase {
+            Phase::Connecting(conn) | Phase::Connected(conn) => vec![conn.unoffered_paid_pseudonym, main_session(conn)],
+            _ => vec![],
+        };
+        live.into_iter().chain([carried_over]).flatten().collect()
     }
 
     /// A user action rotates the key: the kept registration is removed at the exit and the device torn down.
@@ -4132,6 +4144,31 @@ mod tests {
             panic!("still connecting")
         };
         assert!(conn.ping_session.is_none());
+        core.cancel_on_shutdown.cancel();
+    }
+
+    #[tokio::test]
+    async fn a_late_main_session_spares_the_one_the_next_attempt_reuses() {
+        use edgli::hopr_lib::api::types::crypto_random::Randomizable;
+        let TestCore { mut core, .. } = fresh_core().await;
+        let carried = HoprPseudonym::random();
+        let main = HoprPseudonym::random();
+        let mut conn = attempt("exit", UpPhase::ConnectionEstablished);
+        conn.unoffered_paid_pseudonym = Some(carried);
+        conn.ping_session = Some((
+            connection::up::SessionKind::Ping,
+            SessionClientMetadata {
+                active_clients: vec![main.to_string()],
+                ..session_metadata()
+            },
+        ));
+        core.phase = Phase::Connecting(conn);
+        core.resume = None;
+
+        let kept = core.kept_sessions();
+
+        assert!(kept.contains(&carried));
+        assert!(kept.contains(&main));
         core.cancel_on_shutdown.cancel();
     }
 
