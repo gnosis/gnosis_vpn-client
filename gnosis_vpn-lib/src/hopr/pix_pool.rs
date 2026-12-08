@@ -56,7 +56,7 @@ impl PixPool {
         }
     }
 
-    /// The session's queued deposits are never attempted and one in flight is cut short.
+    /// Queued and retrying deposits of the session are dropped; an attempt already submitted still completes.
     pub fn cancel_session_deposits(&self, session: HoprPseudonym) {
         #[cfg(feature = "pix-curvy")]
         self.cancel.cancel_session(session);

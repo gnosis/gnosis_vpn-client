@@ -2954,9 +2954,11 @@ impl Core {
         self.phase = Phase::HoprRunning;
         self.sync_pix_deposit_hold();
         self.close_relayer_sidecar(&conn);
-        let can_resume = connection::up::Resume::try_from(&conn).is_ok();
-        let paid = self.paid_pseudonym(&conn).or(conn.unoffered_paid_pseudonym);
-        let carried_over = if can_resume { paid } else { None };
+        let resume = connection::up::Resume::try_from(&conn).map(|mut resume| {
+            resume.paid_pseudonym = self.paid_pseudonym(&conn).or(conn.unoffered_paid_pseudonym);
+            resume
+        });
+        let carried_over = resume.as_ref().ok().and_then(|resume| resume.paid_pseudonym);
         self.cancel_session_deposits(closed_sessions(&conn, carried_over));
         self.cancel_connection.cancel();
         self.connection_generation += 1;
@@ -2977,10 +2979,8 @@ impl Core {
                 .await;
         }
 
-        match connection::up::Resume::try_from(&conn) {
-            Ok(mut resume) => {
-                // The pre-await snapshot: a payment settling during the pump wait must not carry a cancelled session.
-                resume.paid_pseudonym = carried_over;
+        match resume {
+            Ok(resume) => {
                 tracing::info!(%resume, keep_device, "reconnecting in place");
                 self.resume = Some(resume);
             }
@@ -2990,15 +2990,8 @@ impl Core {
     }
 
     fn paid_pseudonym(&self, conn: &connection::up::Up) -> Option<HoprPseudonym> {
-        let (_, session) = conn.ping_session.as_ref()?;
-        let session_id = session.active_clients.first()?;
-        let has_paid = self.hopr.as_ref()?.pix_chunks().has_paid(session_id);
-        if !has_paid {
-            return None;
-        }
-        HoprPseudonym::from_hex(session_id)
-            .inspect_err(|err| tracing::warn!(%err, %session_id, "paid session id is not a pseudonym"))
-            .ok()
+        let pix_chunks = self.hopr.as_ref()?.pix_chunks();
+        main_session(conn).filter(|session| pix_chunks.has_paid(session.as_ref()))
     }
 
     /// A user action rotates the key: the kept registration is removed at the exit and the device torn down.
@@ -3224,13 +3217,17 @@ fn nerd_stats_telemetry() -> Option<String> {
     }
 }
 
+fn main_session(conn: &connection::up::Up) -> Option<HoprPseudonym> {
+    let (_, session) = conn.ping_session.as_ref()?;
+    let session_id = session.active_clients.first()?;
+    HoprPseudonym::from_hex(session_id)
+        .inspect_err(|err| tracing::warn!(%err, %session_id, "main session id is not a pseudonym"))
+        .ok()
+}
+
 /// The sessions paying for `conn` that the next attempt does not take over.
 fn closed_sessions(conn: &connection::up::Up, carried_over: Option<HoprPseudonym>) -> Vec<HoprPseudonym> {
-    let main = conn
-        .ping_session
-        .as_ref()
-        .and_then(|(_, session)| session.active_clients.first())
-        .and_then(|id| HoprPseudonym::from_hex(id).ok());
+    let main = main_session(conn);
     // A reused pseudonym stays unoffered until refused, so it can be the main session too.
     let unoffered = conn.unoffered_paid_pseudonym.filter(|session| Some(*session) != main);
     main.into_iter()
