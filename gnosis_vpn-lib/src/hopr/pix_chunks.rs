@@ -11,16 +11,13 @@ use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::ops::Bound::{Excluded, Included};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use crate::hopr::metrics::{gauge_u64, gauge_value, unlabeled_u64};
 use crate::wire;
 
 /// Only the live main session is ever looked up, which keeps it from being pushed out.
 const MAX_SESSIONS: usize = 16;
-
-/// Status is polled every few seconds and a scrape serializes the whole metrics registry.
-const TELEMETRY_MAX_AGE: Duration = Duration::from_secs(5);
 
 const SURBS_PRODUCED: &str = "hopr_session_surb_produced_total";
 const BYTES_IN: &str = "hopr_session_transport_bytes_in_total";
@@ -31,7 +28,6 @@ const SURBS_CONSUMED: &str = "hopr_session_surb_consumed_total";
 #[derive(Clone, Default)]
 pub struct PixChunks {
     ledger: Arc<Mutex<Ledger>>,
-    telemetry: Arc<Mutex<Option<(Instant, String)>>>,
 }
 
 #[derive(Debug, Default)]
@@ -274,8 +270,8 @@ impl PixChunks {
         gauge_u64(telemetry, SURBS_CONSUMED, session_id)
     }
 
-    /// Reads telemetry only once the session has chunks, and at most every `TELEMETRY_MAX_AGE`.
-    pub fn stats(&self, session_id: &str, price_per_byte: HoprBalance) -> SessionPix {
+    /// The caller scrapes once per request and shares the text with its other readers.
+    pub fn stats(&self, session_id: &str, price_per_byte: HoprBalance, telemetry: &str) -> SessionPix {
         let has_chunks = {
             let ledger = self.ledger.lock();
             ledger.sessions.iter().any(|s| s.session_id == session_id)
@@ -283,31 +279,16 @@ impl PixChunks {
         if !has_chunks {
             return free();
         }
-        let telemetry = self.recent_telemetry();
         let mut ledger = self.ledger.lock();
-        ledger.settle(&telemetry);
+        ledger.settle(telemetry);
         match take(&mut ledger.sessions, session_id) {
             Some(session) => {
-                let stats = derive(&session, &telemetry, price_per_byte);
+                let stats = derive(&session, telemetry, price_per_byte);
                 ledger.sessions.push_back(session);
                 stats
             }
             None => free(),
         }
-    }
-
-    fn recent_telemetry(&self) -> String {
-        let mut cached = self.telemetry.lock();
-        if let Some((at, text)) = cached.as_ref()
-            && at.elapsed() < TELEMETRY_MAX_AGE
-        {
-            return text.clone();
-        }
-        let text = super::telemetry()
-            .inspect_err(|err| tracing::warn!(%err, "no telemetry for PIX chunk stats"))
-            .unwrap_or_default();
-        *cached = Some((Instant::now(), text.clone()));
-        text
     }
 }
 
@@ -325,7 +306,7 @@ impl Ledger {
             self.counted = Some(now);
             return;
         };
-        // A cached scrape can be older than the one last settled.
+        // Concurrent callers can settle their scrapes out of order.
         self.counted = Some(Deposits {
             sent: counted.sent.max(now.sent),
             failed: counted.failed.max(now.failed),
@@ -459,19 +440,13 @@ mod tests {
         HoprBalance::from(1u64)
     }
 
-    /// `PixChunks::stats` with a given scrape instead of the live registry.
     fn stats_with(chunks: &PixChunks, session_id: &str, telemetry: &str) -> SessionPix {
-        let mut ledger = chunks.ledger.lock();
-        ledger.settle(telemetry);
-        match ledger.sessions.iter().find(|s| s.session_id == session_id) {
-            Some(session) => derive(session, telemetry, price()),
-            None => free(),
-        }
+        chunks.stats(session_id, price(), telemetry)
     }
 
     #[test]
     fn a_session_without_chunks_is_free() {
-        let stats = PixChunks::default().stats("s1", price());
+        let stats = stats_with(&PixChunks::default(), "s1", "");
         assert_eq!(stats.chunk.phase, ipc::PixPhase::Free);
         assert_eq!(stats.chunk.bytes_bought, 0);
     }
@@ -991,7 +966,7 @@ mod tests {
         chunks.record("main", 1, CHUNK, "");
         for i in 0..MAX_SESSIONS {
             chunks.record(&format!("bridge{i}"), 1, CHUNK, "");
-            chunks.stats("main", price());
+            stats_with(&chunks, "main", "");
         }
         assert_ne!(stats_with(&chunks, "main", "").chunk.phase, ipc::PixPhase::Free);
     }
