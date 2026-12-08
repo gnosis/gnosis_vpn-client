@@ -2426,9 +2426,9 @@ impl Core {
     fn cancel_session_deposits(&self, sessions: impl IntoIterator<Item = HoprPseudonym>) {
         let Some(pool) = &self.pix_pool else { return };
         for session in sessions {
-            pool.cancel_session_deposits(session);
+            let submitted = pool.cancel_session_deposits(session);
             if let Some(hopr) = &self.hopr {
-                hopr.pix_chunks().cancel_session(session.as_ref());
+                hopr.pix_chunks().cancel_session(session.as_ref(), &submitted);
             }
         }
     }

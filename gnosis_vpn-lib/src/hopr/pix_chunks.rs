@@ -220,18 +220,21 @@ impl PixChunks {
     }
 
     /// A cancelled session's queued deposits are released uncounted, so they must not take a later outcome.
-    pub fn cancel_session(&self, session_id: &str) {
+    /// `submitted` chunks still complete and are counted, so they keep their place.
+    pub fn cancel_session(&self, session_id: &str, submitted: &[u32]) {
         // Fresh, so outcomes counted before the cancel still land on this session.
         let telemetry = super::telemetry()
             .inspect_err(|err| tracing::warn!(%err, "no telemetry for PIX session cancel"))
             .unwrap_or_default();
-        self.cancel_session_with(session_id, &telemetry);
+        self.cancel_session_with(session_id, submitted, &telemetry);
     }
 
-    fn cancel_session_with(&self, session_id: &str, telemetry: &str) {
+    fn cancel_session_with(&self, session_id: &str, submitted: &[u32], telemetry: &str) {
         let mut ledger = self.ledger.lock();
         ledger.settle(telemetry);
-        ledger.unsettled.retain(|(id, _)| id != session_id);
+        ledger
+            .unsettled
+            .retain(|(id, chunk)| id != session_id || submitted.contains(chunk));
         if ledger.cancelled.len() == MAX_SESSIONS {
             ledger.cancelled.pop_front();
         }
@@ -523,16 +526,44 @@ mod tests {
         chunks.record("s1", 1, CHUNK, &telemetry(0, 0.0, 0, 0));
         chunks.record("s2", 1, CHUNK, &telemetry(0, 0.0, 0, 0));
 
-        chunks.cancel_session_with("s1", &telemetry(0, 0.0, 0, 0));
+        chunks.cancel_session_with("s1", &[], &telemetry(0, 0.0, 0, 0));
 
         assert!(chunks.has_paid_with("s2", &telemetry(0, 0.0, 1, 0)));
         assert!(!chunks.has_paid_with("s1", ""));
     }
 
     #[test]
+    fn a_submitted_deposit_of_a_cancelled_session_keeps_its_own_outcome() {
+        let chunks = PixChunks::default();
+        chunks.record("s1", 1, CHUNK, &telemetry(0, 0.0, 0, 0));
+        chunks.record("s1", 2, CHUNK, &telemetry(0, 0.0, 0, 0));
+        chunks.cancel_session_with("s1", &[1], &telemetry(0, 0.0, 0, 0));
+        chunks.record("s2", 1, CHUNK, &telemetry(0, 0.0, 0, 0));
+
+        assert!(!chunks.has_paid_with("s2", &telemetry(0, 0.0, 1, 0)));
+        assert!(chunks.has_paid_with("s1", ""));
+        assert_eq!(chunks.payment_outcome("s2").0, None);
+
+        assert!(chunks.has_paid_with("s2", &telemetry(0, 0.0, 2, 0)));
+    }
+
+    #[test]
+    fn a_submitted_deposit_failing_after_the_cancel_is_not_the_next_sessions_failure() {
+        let chunks = PixChunks::default();
+        chunks.record("s1", 1, CHUNK, &telemetry(0, 0.0, 0, 0));
+        chunks.cancel_session_with("s1", &[1], &telemetry(0, 0.0, 0, 0));
+        chunks.record("s2", 1, CHUNK, &telemetry(0, 0.0, 0, 0));
+
+        chunks.surbs_consumed_with("s2", &telemetry(0, 0.0, 0, 1));
+
+        assert_eq!(chunks.payment_outcome("s2").0, None);
+        assert_eq!(chunks.payment_outcome("s1").0, Some(Deposit::Failed));
+    }
+
+    #[test]
     fn a_chunk_recorded_after_its_session_was_cancelled_takes_no_outcome() {
         let chunks = PixChunks::default();
-        chunks.cancel_session_with("s1", &telemetry(0, 0.0, 0, 0));
+        chunks.cancel_session_with("s1", &[], &telemetry(0, 0.0, 0, 0));
         chunks.record("s1", 1, CHUNK, &telemetry(0, 0.0, 0, 0));
         chunks.record("s2", 1, CHUNK, &telemetry(0, 0.0, 0, 0));
 
@@ -546,7 +577,7 @@ mod tests {
         chunks.record("s1", 1, CHUNK, &telemetry(0, 0.0, 0, 0));
         chunks.record("s2", 1, CHUNK, &telemetry(0, 0.0, 0, 0));
 
-        chunks.cancel_session_with("s1", &telemetry(0, 0.0, 0, 1));
+        chunks.cancel_session_with("s1", &[], &telemetry(0, 0.0, 0, 1));
 
         assert_eq!(chunks.payment_outcome("s1").0, Some(Deposit::Failed));
         assert!(chunks.has_paid_with("s2", &telemetry(0, 0.0, 1, 1)));

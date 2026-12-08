@@ -56,10 +56,15 @@ impl PixPool {
         }
     }
 
-    /// Queued and retrying deposits of the session are dropped; an attempt already submitted still completes.
-    pub fn cancel_session_deposits(&self, session: HoprPseudonym) {
+    /// Queued and retrying deposits of the session are dropped; returned are the chunks already submitted, which still complete.
+    pub fn cancel_session_deposits(&self, session: HoprPseudonym) -> Vec<u32> {
         #[cfg(feature = "pix-curvy")]
-        self.cancel.cancel_session(session);
+        return self
+            .cancel
+            .cancel_session(session)
+            .iter()
+            .map(|id| id.ssa_index().get())
+            .collect();
         #[cfg(not(feature = "pix-curvy"))]
         {
             let _ = session;

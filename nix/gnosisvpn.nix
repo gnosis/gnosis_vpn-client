@@ -26,8 +26,9 @@ let
   outputHashes = {
     "git+https://github.com/NordSecurity/neptun.git?tag=v3.0.6#ce185155e1639403cc40e01260d0830065a49555" =
       "sha256-3Hjb/OdjLwy2N3QAF+e8XlZ2YPp+k53Xt17jtUUP1XQ=";
-    "git+https://github.com/hoprnet/edge-client.git?branch=main#758a5a406b3df1e72cb585eb63c6b8593473e6d9" =
-      "sha256-95rpZ5FW46MVy8n6B/1ivTIaj9/q5yHDm6IFZF749YA=";
+    # Crane looks the hash up by the percent-decoded lock source, so the branch is spelled with its `/`.
+    "git+https://github.com/hoprnet/edge-client.git?branch=mj/pix-cancel-submitted#593c4f8157e0d47a8aed41c0aafb295d78113611" =
+      "sha256-vQ3B2C0nav10mf6adl6YgA2Ck8fxwswgaSGiOUrhCXg=";
     "git+https://github.com/hoprnet/hoprnet?branch=master#81b6aab9b812a5f6f1f6b908b6d3747473c70839" =
       "sha256-lXacmmG2zgSjJ0dgm9XLVteNdQEBku6JEWGSTWeU0+0=";
   };
