@@ -10,16 +10,13 @@ use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::ops::Bound::{Excluded, Included};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use crate::hopr::metrics::{gauge_u64, gauge_value, unlabeled_u64};
 use crate::wire;
 
 /// Only the live main session is ever looked up, which keeps it from being pushed out.
 const MAX_SESSIONS: usize = 16;
-
-/// Under the app's 1 s status poll while connected, so each poll gets a fresh scrape.
-const TELEMETRY_MAX_AGE: Duration = Duration::from_millis(900);
 
 const SURBS_PRODUCED: &str = "hopr_session_surb_produced_total";
 const BYTES_IN: &str = "hopr_session_transport_bytes_in_total";
@@ -30,7 +27,6 @@ const SURBS_CONSUMED: &str = "hopr_session_surb_consumed_total";
 #[derive(Clone, Default)]
 pub struct PixChunks {
     ledger: Arc<Mutex<Ledger>>,
-    telemetry: Arc<Mutex<Option<(Instant, String)>>>,
 }
 
 #[derive(Debug, Default)]
@@ -249,7 +245,7 @@ impl PixChunks {
         gauge_u64(telemetry, SURBS_CONSUMED, session_id)
     }
 
-    /// Reads telemetry only once the session has chunks, and at most every `TELEMETRY_MAX_AGE`.
+    /// Scrapes on every call once the session has chunks, so each status request reads fresh counters.
     pub fn stats(&self, session_id: &str, price_per_byte: HoprBalance) -> ipc::PixChunkStats {
         let has_chunks = {
             let ledger = self.ledger.lock().expect("pix chunks lock poisoned");
@@ -258,7 +254,9 @@ impl PixChunks {
         if !has_chunks {
             return free();
         }
-        let telemetry = self.recent_telemetry();
+        let telemetry = super::telemetry()
+            .inspect_err(|err| tracing::warn!(%err, "no telemetry for PIX chunk stats"))
+            .unwrap_or_default();
         let mut ledger = self.ledger.lock().expect("pix chunks lock poisoned");
         ledger.settle(&telemetry);
         match take(&mut ledger.sessions, session_id) {
@@ -269,20 +267,6 @@ impl PixChunks {
             }
             None => free(),
         }
-    }
-
-    fn recent_telemetry(&self) -> String {
-        let mut cached = self.telemetry.lock().expect("pix telemetry lock poisoned");
-        if let Some((at, text)) = cached.as_ref()
-            && at.elapsed() < TELEMETRY_MAX_AGE
-        {
-            return text.clone();
-        }
-        let text = super::telemetry()
-            .inspect_err(|err| tracing::warn!(%err, "no telemetry for PIX chunk stats"))
-            .unwrap_or_default();
-        *cached = Some((Instant::now(), text.clone()));
-        text
     }
 }
 
@@ -300,7 +284,7 @@ impl Ledger {
             self.counted = Some(now);
             return;
         };
-        // A cached scrape can be older than the one last settled.
+        // Concurrent callers can settle their scrapes out of order.
         self.counted = Some(Deposits {
             sent: counted.sent.max(now.sent),
             failed: counted.failed.max(now.failed),
