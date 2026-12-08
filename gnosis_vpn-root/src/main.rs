@@ -1240,6 +1240,15 @@ impl DaemonState {
                 None => tracing::debug!(id = %destination.id, "ignoring connect response from the previous mode"),
             }
         }
+        let is_connect_reply = matches!(resp, Response::Connect(_));
+        let holds_nothing = self.target_dest_id.is_none() && !self.probing;
+        // A refused connect suspended the countdown on the way in and holds nothing.
+        if is_connect_reply && holds_nothing {
+            let _ = self
+                .keep_alive_instruction_sender
+                .send(KeepAliveInstruction::Resume)
+                .await;
+        }
         self.track_probe(&resp).await;
         if let Some(resp_sender) = self.pending_responses.remove(&id) {
             if resp_sender.send(Reply::Ok { response: resp }).is_err() {

@@ -46,7 +46,7 @@ fn a_request_travels_in_a_versioned_envelope() {
     };
     round_trips(
         &envelope,
-        json!({"protocol": 7, "request": {"type": "connect", "destination": "berlin"}}),
+        json!({"protocol": 9, "request": {"type": "connect", "destination": "berlin"}}),
     );
 }
 
@@ -103,6 +103,17 @@ fn a_connect_response_nests_inside_the_adjacently_tagged_response() {
     round_trips(
         &response,
         json!({"type": "connect", "data": {"type": "destination_ambiguous", "candidates": ["berlin-1", "berlin-2"]}}),
+    );
+}
+
+#[test]
+fn a_connect_refused_for_another_vpn_names_its_interfaces() {
+    let response = Response::Connect(ConnectResponse::OtherVpnActive {
+        interfaces: vec!["tailscale0".to_string()],
+    });
+    round_trips(
+        &response,
+        json!({"type": "connect", "data": {"type": "other_vpn_active", "interfaces": ["tailscale0"]}}),
     );
 }
 
@@ -241,8 +252,8 @@ fn exit_traffic_funds_carry_only_stake_and_bytes() {
 fn status_carries_the_pix_price() {
     let json = json!({"run_mode": {"type": "not_running"}, "destinations": [], "target": null,
         "connection": {"type": "disconnected"}, "disconnecting": [], "probe": null, "pix_chunk_bytes": null,
-        "pix_price_per_byte": "9", "probing": null, "recent": [], "mode": {"type": "normal"},
-        "bootstrap_available": false});
+        "pix_price_per_byte": "9", "recent": [], "mode": {"type": "normal"},
+        "bootstrap_available": false, "other_vpns": ["tailscale0"]});
     let parsed: Status = serde_json::from_value(json.clone()).expect("parse");
     assert_eq!(parsed.pix_price_per_byte, Balance::from_wei(9));
     assert_eq!(serde_json::to_value(&parsed).expect("serialize"), json);
@@ -302,6 +313,7 @@ fn nerd_stats_carry_tagged_strategy_health_and_optional_counters() {
                 deposits_failed: Some(1),
             },
         }),
+        probing: None,
     };
     round_trips(
         &stats,
@@ -323,7 +335,8 @@ fn nerd_stats_carry_tagged_strategy_health_and_optional_counters() {
                     "deposits_over_budget": 0,
                     "deposits_failed": 1
                 }
-            }
+            },
+            "probing": null
         }),
     );
 }
@@ -400,16 +413,9 @@ fn pix_chunk_stats_ride_on_the_connection() {
             issue: None,
             pix: Some(PixChunkStats {
                 phase: PixPhase::PaymentPending,
-                chunks_committed: 1,
-                chunks_paid: 0,
-                chunks_failed: 0,
                 chunk_bytes: 900,
                 bytes_bought: 900,
-                cost: Balance::from_wei(900),
-                bytes_spent: Some(100),
                 bytes_left: Some(800),
-                bytes_received: Some(10),
-                empty_in: Some(Duration::from_secs(8)),
             }),
         },
         json!({
@@ -421,17 +427,34 @@ fn pix_chunk_stats_ride_on_the_connection() {
             "issue": null,
             "pix": {
                 "phase": {"type": "payment_pending"},
-                "chunks_committed": 1,
-                "chunks_paid": 0,
-                "chunks_failed": 0,
                 "chunk_bytes": 900,
                 "bytes_bought": 900,
-                "cost": serde_json::to_value(Balance::<WxHopr>::from_wei(900)).expect("serialize"),
-                "bytes_spent": 100,
-                "bytes_left": 800,
-                "bytes_received": 10,
-                "empty_in": 8_000
+                "bytes_left": 800
             }
+        }),
+    );
+}
+
+#[test]
+fn pix_counters_carry_the_empty_in_as_millis() {
+    round_trips(
+        &PixCounters {
+            chunks_committed: 1,
+            chunks_paid: 0,
+            chunks_failed: 0,
+            cost: Balance::from_wei(900),
+            bytes_spent: Some(100),
+            bytes_received: Some(10),
+            empty_in: Some(Duration::from_secs(8)),
+        },
+        json!({
+            "chunks_committed": 1,
+            "chunks_paid": 0,
+            "chunks_failed": 0,
+            "cost": serde_json::to_value(Balance::<WxHopr>::from_wei(900)).expect("serialize"),
+            "bytes_spent": 100,
+            "bytes_received": 10,
+            "empty_in": 8_000
         }),
     );
 }

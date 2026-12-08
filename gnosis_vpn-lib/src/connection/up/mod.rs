@@ -41,8 +41,14 @@ pub enum Progress {
     GenerateWg,
     WgGenerated(WireGuard),
     RegisterWg,
-    OpenPing(Registration),
-    StaticWgTunnel(SessionClientMetadata),
+    /// Sent only on refusal: a cancelled open keeps the pseudonym for the retry.
+    PaidPseudonymRefused,
+    /// Published before the join so a failed registration still finds the session's paid pseudonym.
+    MainSessionOpen(SessionClientMetadata),
+    /// Sent as soon as registration succeeds, so core stops treating the probe session as needed.
+    Registered(Registration),
+    OpenPing,
+    StaticWgTunnel,
     /// Handle to adjust the active session's SURB balancer, retained on `Up`
     /// so `core` can reconfigure it from live telemetry, not just once here.
     SessionConfigurator(HoprSessionConfigurator),
@@ -342,8 +348,8 @@ impl Progress {
     pub fn resolves(&self, issue: ConnectIssueKind) -> bool {
         match self {
             Progress::RelayerSidecar(_) => issue == ConnectIssueKind::PaymentRouteUnavailable,
-            Progress::OpenPing(_) => matches!(issue, ConnectIssueKind::RegistrationFailed { .. }),
-            Progress::StaticWgTunnel(_) => issue == ConnectIssueKind::ExitUnreachable,
+            Progress::Registered(_) => matches!(issue, ConnectIssueKind::RegistrationFailed { .. }),
+            Progress::StaticWgTunnel => issue == ConnectIssueKind::ExitUnreachable,
             // The exit answers on the session, so failing pings are the payment wait.
             Progress::AwaitingPayment => issue == ConnectIssueKind::TunnelUnverified,
             _ => false,
@@ -641,21 +647,14 @@ impl Up {
             Progress::GenerateWg => self.phase = (now, Phase::GeneratingWg),
             Progress::WgGenerated(wg) => self.wireguard = Some(wg),
             Progress::RegisterWg => self.phase = (now, Phase::RegisterWg),
-            Progress::OpenPing(reg) => {
-                self.phase = (now, Phase::OpeningPing);
-                self.registration = Some(reg);
-                // The runner offers the pseudonym next; refused or not, it gets only this one try.
-                self.unoffered_paid_pseudonym = None;
-            }
+            Progress::PaidPseudonymRefused => self.unoffered_paid_pseudonym = None,
+            Progress::MainSessionOpen(session) => self.ping_session = Some((SessionKind::Ping, session)),
+            Progress::Registered(reg) => self.registration = Some(reg),
+            Progress::OpenPing => self.phase = (now, Phase::OpeningPing),
             Progress::RelayerSidecar(sidecar) => self.relayer_sidecar = Some(sidecar),
             Progress::KillswitchLockdown => self.phase = (now, Phase::KillswitchLockdown),
-            Progress::StaticWgTunnel(session) => {
-                self.phase = (now, Phase::EstablishWgTunnel);
-                self.ping_session = Some((SessionKind::Ping, session));
-            }
-            Progress::SessionConfigurator(configurator) => {
-                self.session_configurator = Some(configurator);
-            }
+            Progress::StaticWgTunnel => self.phase = (now, Phase::EstablishWgTunnel),
+            Progress::SessionConfigurator(configurator) => self.session_configurator = Some(configurator),
             Progress::AwaitingPayment => self.phase = (now, Phase::AwaitingPayment),
             Progress::Ping => self.phase = (now, Phase::VerifyPing),
             Progress::AdjustToMain(_round_trip_time) => self.phase = (now, Phase::AdjustToMain),
@@ -761,10 +760,13 @@ impl Display for Progress {
             Progress::GenerateWg => write!(f, "Generating WireGuard keypairs"),
             Progress::WgGenerated(_) => write!(f, "WireGuard keypair generated"),
             Progress::RegisterWg => write!(f, "Registering WireGuard public key"),
-            Progress::OpenPing(_) => write!(f, "Opening main connection"),
+            Progress::PaidPseudonymRefused => write!(f, "Exit refused the paid session pseudonym"),
+            Progress::MainSessionOpen(_) => write!(f, "Main connection open"),
+            Progress::Registered(_) => write!(f, "Main connection registered"),
+            Progress::OpenPing => write!(f, "Main connection registered and open"),
             Progress::RelayerSidecar(sidecar) => write!(f, "Relayer side-car {} open", sidecar.number),
             Progress::KillswitchLockdown => write!(f, "Activating killswitch"),
-            Progress::StaticWgTunnel(_) => write!(f, "Establishing static WireGuard tunnel"),
+            Progress::StaticWgTunnel => write!(f, "Establishing static WireGuard tunnel"),
             Progress::SessionConfigurator(_) => write!(f, "Session configurator retained"),
             Progress::AwaitingPayment => write!(f, "Waiting for the exit to confirm payment"),
             Progress::Ping => write!(f, "Verifying established connection"),
@@ -1550,7 +1552,6 @@ mod tunnel_ping_tests {
 mod connect_step_tests {
     use super::*;
     use crate::connection::destination::{Address, DestinationSource, HopRouting, Meta};
-    use gnosis_vpn_ipc::Balance;
 
     fn up_in(phase: Phase) -> Up {
         let mut up = Up::new(Destination::new(
@@ -1569,16 +1570,9 @@ mod connect_step_tests {
     fn pix(phase: PixPhase) -> PixChunkStats {
         PixChunkStats {
             phase,
-            chunks_committed: 1,
-            chunks_paid: 0,
-            chunks_failed: 0,
             chunk_bytes: 900,
             bytes_bought: 900,
-            cost: Balance::from_wei(900),
-            bytes_spent: None,
             bytes_left: None,
-            bytes_received: None,
-            empty_in: None,
         }
     }
 

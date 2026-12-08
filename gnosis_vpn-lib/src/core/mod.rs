@@ -34,7 +34,7 @@ use crate::peer::Peer;
 use crate::probe::{self, Probe};
 use crate::route_health::{self, RouteHealth};
 use crate::worker_params::{self, WorkerParams};
-use crate::{balance, log_output, wire, wireguard};
+use crate::{balance, foreign_vpn, log_output, wire, wireguard};
 
 mod channel_maintenance;
 mod pix_hold_failures;
@@ -113,6 +113,9 @@ pub struct Core {
 
     /// One graph walk in flight at a time; replaced on every spawn.
     cancel_routability: CancellationToken,
+    /// Running only before the first connect; see `sync_other_vpn_watch`.
+    other_vpn_watch: Option<CancellationToken>,
+    other_vpns: Vec<String>,
     announced_peers_loop_running: bool,
     /// Mirrors root's `probing`: it holds the idle countdown for an explicit probe until we say the probe is gone.
     root_probe_hold: bool,
@@ -314,6 +317,8 @@ impl Core {
             cancel_balances: cancel_on_shutdown.child_token(),
             wg_pump_tasks: TaskTracker::new(),
             cancel_routability: cancel_on_shutdown.child_token(),
+            other_vpn_watch: None,
+            other_vpns: Vec::new(),
             announced_peers_loop_running: false,
             root_probe_hold: false,
             network_probing: NetworkProbing::new(history),
@@ -424,6 +429,7 @@ impl Core {
     pub async fn start(mut self) {
         let (results_sender, mut results_receiver) = mpsc::channel(32);
         self.spawn_initial_runner(&results_sender, Duration::ZERO);
+        self.sync_other_vpn_watch(&results_sender);
         let mut probing_tick = time::interval(PROBING_TICK);
         probing_tick.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
         loop {
@@ -442,6 +448,7 @@ impl Core {
                     self.sync_network_probing();
                     self.sync_pix_deposit_hold();
                     self.sync_refuel_reach();
+                    self.sync_other_vpn_watch(&results_sender);
                 }
 
                 // React to internal results from spawned runner tasks
@@ -453,6 +460,7 @@ impl Core {
                     self.sync_network_probing();
                     self.sync_pix_deposit_hold();
                     self.sync_refuel_reach();
+                    self.sync_other_vpn_watch(&results_sender);
                 }
 
                 _ = probing_tick.tick() => self.sync_network_probing(),
@@ -500,6 +508,8 @@ impl Core {
                 match resp {
                     ResponseFromRoot::KillswitchLockdown { request_id, res } => {
                         self.killswitch_armed |= res.is_ok();
+                        // Before the runner wakes: it opens the wg session right after, and that session's deposit must already be held.
+                        self.sync_pix_deposit_hold();
                         if let Some(Responder::Unit(tx)) = self.responders.remove(&request_id) {
                             let _ = tx.send(res).map_err(|_| {
                                 tracing::warn!("responder channel closed for killswitch lockdown response");
@@ -566,6 +576,10 @@ impl Core {
                 } else {
                     tracing::debug!(%cmd, "incoming command");
                 }
+                // The 5 s poll may be stale; the first connect decides on a fresh look.
+                if matches!(cmd, WorkerCommand::Connect { .. }) && self.is_before_first_connect() {
+                    self.note_other_vpns(foreign_vpn::active_tunnels(wireguard::WG_INTERFACE).await);
+                }
                 match cmd {
                     WorkerCommand::NerdStats => {
                         tracing::debug!("incoming nerd stats request");
@@ -589,6 +603,13 @@ impl Core {
                             .map(Into::into)
                             .collect();
                         let _ = resp.send(Response::Destinations(ids));
+                    }
+
+                    WorkerCommand::Connect { .. } if self.is_before_first_connect() && !self.other_vpns.is_empty() => {
+                        tracing::info!(interfaces = ?self.other_vpns, "refusing first connect while another VPN is active");
+                        let _ = resp.send(Response::Connect(ipc::ConnectResponse::OtherVpnActive {
+                            interfaces: self.other_vpns.clone(),
+                        }));
                     }
 
                     WorkerCommand::Connect { destination: token } => {
@@ -1276,6 +1297,14 @@ impl Core {
                     tracing::debug!(?phase, "received wg stats sample outside an active connection");
                 }
             },
+
+            Results::OtherVpns { res } => {
+                // A result racing a Connect must not show other VPNs once a target is set.
+                if self.other_vpn_watch.is_none() {
+                    return true;
+                }
+                self.note_other_vpns(res);
+            }
 
             Results::SurbRampTick => match self.phase.clone() {
                 Phase::Connected(mut conn) => {
@@ -2744,31 +2773,42 @@ impl Core {
     }
 
     fn nerd_stats(&self, tickets: ipc::TicketStatsStatus) -> ipc::NerdStats {
-        let telemetry = nerd_stats_telemetry();
+        let telemetry = scrape_telemetry();
         let strategies = self
             .strategy_state
             .as_ref()
             .map(|h| command::strategy_stats(telemetry.as_deref().unwrap_or_default(), h.state()));
+        let probing = self.probing_plan.as_ref().map(|plan| self.probing_view(plan));
+        let pix = self
+            .main_session_id()
+            .and_then(|id| self.main_session_pix(id, telemetry.as_deref().unwrap_or_default()))
+            .map(|stats| stats.counters);
         match &self.phase {
             Phase::Connecting(conn) => {
                 let bridge = self.probe_session_for(conn);
-                let conn = command::conn_stats(conn, self.node_address, telemetry.as_deref(), bridge);
+                let conn = command::conn_stats(conn, self.node_address, telemetry.as_deref(), bridge, pix);
                 ipc::NerdStats::Connecting {
                     tickets,
                     strategies,
+                    probing,
                     conn,
                 }
             }
             Phase::Connected(conn) => {
                 let bridge = self.probe_session_for(conn);
-                let conn = command::conn_stats(conn, self.node_address, telemetry.as_deref(), bridge);
+                let conn = command::conn_stats(conn, self.node_address, telemetry.as_deref(), bridge, pix);
                 ipc::NerdStats::Connected {
                     tickets,
                     strategies,
+                    probing,
                     conn,
                 }
             }
-            _ => ipc::NerdStats::NoInfo { tickets, strategies },
+            _ => ipc::NerdStats::NoInfo {
+                tickets,
+                strategies,
+                probing,
+            },
         }
     }
 
@@ -2827,7 +2867,11 @@ impl Core {
         };
 
         let reconnect_at = self.config.connection.health_check_intervals.tunnel_ping_max_failures;
-        let pix = self.main_session_pix();
+        // no scrape without a main session
+        let pix = self
+            .main_session_id()
+            .and_then(|id| self.main_session_pix(id, &scrape_telemetry().unwrap_or_default()))
+            .map(|stats| stats.chunk);
         let checking_exit_since = self.target_since.filter(|_| self.checking_exit());
         let connection = connection_view(
             &self.phase,
@@ -2871,7 +2915,6 @@ impl Core {
             probe: self.probe.as_ref().map(Probe::view),
             pix_chunk_bytes: self.hopr.as_ref().map(|h| h.pix_chunk_bytes()),
             pix_price_per_byte: wire::wxhopr(self.config.pix_strategy.price_per_byte),
-            probing: self.probing_plan.as_ref().map(|plan| self.probing_view(plan)),
             recent: self
                 .network_probing
                 .history()
@@ -2880,7 +2923,45 @@ impl Core {
                 .collect(),
             mode: self.config.mode,
             bootstrap_available: self.config.bootstrap.is_some(),
+            other_vpns: self.other_vpns.clone(),
         }
+    }
+
+    /// Our killswitch is off and nothing of ours is up, so any tunnel found belongs to another VPN.
+    fn is_before_first_connect(&self) -> bool {
+        self.target.is_none() && !self.killswitch_armed && self.ongoing_disconnections.is_empty()
+    }
+
+    fn note_other_vpns(&mut self, res: Result<Vec<String>, foreign_vpn::Error>) {
+        match res {
+            Ok(interfaces) if interfaces != self.other_vpns => {
+                tracing::info!(?interfaces, "other VPN tunnels changed");
+                self.other_vpns = interfaces;
+            }
+            Ok(_) => (),
+            Err(error) => tracing::warn!(%error, "cannot check for other VPN tunnels"),
+        }
+    }
+
+    /// Only a first connect checks for other VPNs: once a target is set, the killswitch must never wait on them.
+    fn sync_other_vpn_watch(&mut self, results_sender: &mpsc::Sender<Results>) {
+        let should_watch = self.is_before_first_connect();
+        if should_watch == self.other_vpn_watch.is_some() {
+            return;
+        }
+        if let Some(cancel) = self.other_vpn_watch.take() {
+            cancel.cancel();
+            self.other_vpns.clear();
+            return;
+        }
+        let cancel = self.cancel_on_shutdown.child_token();
+        self.other_vpn_watch = Some(cancel.clone());
+        let results_sender = results_sender.clone();
+        tokio::spawn(async move {
+            cancel
+                .run_until_cancelled(runner::other_vpns_loop(results_sender))
+                .await;
+        });
     }
 
     fn probing_view(&self, plan: &Plan) -> ipc::ProbingView {
@@ -2978,16 +3059,19 @@ impl Core {
     }
 
     /// The ping session becomes the main one, so it is the session that pays the exit.
-    fn main_session_pix(&self) -> Option<ipc::PixChunkStats> {
+    fn main_session_id(&self) -> Option<&str> {
         let conn = match &self.phase {
             Phase::Connecting(conn) | Phase::Connected(conn) => conn,
             _ => return None,
         };
-        let hopr = self.hopr.as_ref()?;
         let (_, session) = conn.ping_session.as_ref()?;
-        let session_id = session.active_clients.first()?;
+        session.active_clients.first().map(String::as_str)
+    }
+
+    fn main_session_pix(&self, session_id: &str, telemetry: &str) -> Option<hopr::pix_chunks::SessionPix> {
+        let hopr = self.hopr.as_ref()?;
         let price_per_byte = self.config.pix_strategy.price_per_byte;
-        Some(hopr.pix_chunks().stats(session_id, price_per_byte))
+        Some(hopr.pix_chunks().stats(session_id, price_per_byte, telemetry))
     }
 
     #[tracing::instrument(skip(self, results_sender), level = "debug", ret)]
@@ -3371,12 +3455,12 @@ fn ticket_stats_status(ts: edgli::blokli::TicketStats) -> ipc::TicketStatsStatus
     })
 }
 
-/// Best-effort telemetry for nerd stats; one scrape feeds both the strategy counters and the SURB gauges.
-fn nerd_stats_telemetry() -> Option<String> {
+/// Best-effort, once per request: a scrape serializes the whole metrics registry.
+fn scrape_telemetry() -> Option<String> {
     match hopr::telemetry() {
         Ok(t) => Some(t),
         Err(err) => {
-            tracing::warn!(?err, "failed to collect hopr telemetry for nerd stats");
+            tracing::warn!(?err, "failed to collect hopr telemetry");
             None
         }
     }
@@ -3415,13 +3499,15 @@ fn refuel_reaches_cow(phase: &Phase, killswitch_armed: bool, has_target: bool) -
     }
 }
 
-/// The armed killswitch blocks every relayer route but the attempt's side-car, so deposits wait for it.
+/// Deposits wait for the side-car (the only relayer route past the killswitch) and the registration (a failed one drops the session).
 fn pix_deposits_held(phase: &Phase, killswitch_armed: bool) -> bool {
-    let sidecar_open = match phase {
-        Phase::Connecting(conn) | Phase::Connected(conn) => conn.relayer_sidecar.is_some(),
+    let ready_to_pay = match phase {
+        Phase::Connecting(conn) | Phase::Connected(conn) => {
+            conn.relayer_sidecar.is_some() && conn.registration.is_some()
+        }
         _ => false,
     };
-    killswitch_armed && !sidecar_open
+    killswitch_armed && !ready_to_pay
 }
 
 /// The pump can die after the runner's last ping, so the runner's Ok would describe a dead tunnel.
@@ -4301,6 +4387,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_failed_attempt_reengages_the_deposit_hold() {
+        let TestCore { mut core, results, .. } = fresh_core().await;
+        let conn = ready_to_pay(attempt("exit", UpPhase::RegisterWg));
+        core.route_healths
+            .insert(conn.destination.key(), tracker(&conn.destination));
+        core.target = Some(conn.destination.connect_id.clone());
+        core.killswitch_armed = true;
+        core.phase = Phase::Connecting(conn);
+        assert!(!pix_deposits_held(&core.phase, core.killswitch_armed));
+
+        core.on_results(
+            Results::ConnectionResult {
+                res: Err(connection::up::Error::Runtime(
+                    "relayer side-car task failed".to_string(),
+                )),
+            },
+            &results,
+        )
+        .await;
+
+        // The wg session may already have asked for its deposit; it must wait in the hold through the retry delay.
+        assert!(matches!(core.phase, Phase::Connecting(_)), "retrying in place");
+        assert!(pix_deposits_held(&core.phase, core.killswitch_armed));
+        core.cancel_on_shutdown.cancel();
+    }
+
+    #[test]
+    fn an_opened_wg_session_is_kept_before_registration_finishes() {
+        let mut conn = attempt("exit", UpPhase::RegisterWg);
+
+        conn.connect_progress(connection::up::Progress::MainSessionOpen(session_metadata()));
+
+        // A register failure now still finds the session whose payment a retry can reuse.
+        assert!(matches!(
+            conn.ping_session,
+            Some((connection::up::SessionKind::Ping, _))
+        ));
+        assert!(matches!(conn.phase.1, UpPhase::RegisterWg));
+    }
+
+    #[tokio::test]
     async fn a_pump_exit_before_the_connect_result_fails_the_attempt() {
         let TestCore { mut core, results, .. } = fresh_core().await;
         let conn = attempt("exit", UpPhase::ConnectionEstablished);
@@ -4431,32 +4558,24 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_reconnect_keeps_the_paid_pseudonym_until_it_was_offered() {
+    async fn a_reconnect_keeps_the_paid_pseudonym_until_the_exit_refused_it() {
         use edgli::hopr_lib::api::types::crypto_random::Randomizable;
         let TestCore { mut core, results, .. } = fresh_core().await;
         let pseudonym = HoprPseudonym::random();
-        let mut never_offered = connected_with_key("exit");
-        never_offered.unoffered_paid_pseudonym = Some(pseudonym);
-        never_offered.connect_progress(connection::up::Progress::RegisterWg);
+        let mut not_refused = connected_with_key("exit");
+        not_refused.unoffered_paid_pseudonym = Some(pseudonym);
+        not_refused.connect_progress(connection::up::Progress::RegisterWg);
 
-        core.reconnect_in_place(never_offered, true, &results).await;
+        core.reconnect_in_place(not_refused, true, &results).await;
 
         let resume = core.resume.take().expect("key kept");
         assert_eq!(resume.paid_pseudonym, Some(pseudonym));
 
-        let mut offered = connected_with_key("exit");
-        offered.unoffered_paid_pseudonym = Some(pseudonym);
-        let registration = serde_json::from_value(serde_json::json!({
-            "public_key": "pub",
-            "ip": "10.128.0.5",
-            "newly_registered": false,
-            "server_public_key": "srv",
-            "preshared_key": "psk",
-        }))
-        .expect("valid registration");
-        offered.connect_progress(connection::up::Progress::OpenPing(registration));
+        let mut refused = connected_with_key("exit");
+        refused.unoffered_paid_pseudonym = Some(pseudonym);
+        refused.connect_progress(connection::up::Progress::PaidPseudonymRefused);
 
-        core.reconnect_in_place(offered, true, &results).await;
+        core.reconnect_in_place(refused, true, &results).await;
 
         let resume = core.resume.take().expect("key kept");
         assert_eq!(resume.paid_pseudonym, None);
@@ -4693,10 +4812,30 @@ mod tests {
         conn
     }
 
+    fn ready_to_pay(conn: connection::up::Up) -> connection::up::Up {
+        let mut conn = with_sidecar(conn);
+        conn.registration = Some(
+            serde_json::from_value(serde_json::json!({
+                "public_key": "pub",
+                "ip": "10.128.0.5",
+                "newly_registered": false,
+                "server_public_key": "srv",
+                "preshared_key": "psk",
+            }))
+            .expect("valid registration"),
+        );
+        conn
+    }
+
     #[test]
-    fn pix_deposits_wait_while_the_armed_killswitch_has_no_sidecar() {
+    fn pix_deposits_wait_for_the_sidecar_and_the_registration() {
         assert!(pix_deposits_held(
             &Phase::Connecting(attempt("exit", UpPhase::KillswitchLockdown)),
+            true
+        ));
+        // A registration that then fails drops the session, so its deposit must not be in flight.
+        assert!(pix_deposits_held(
+            &Phase::Connecting(with_sidecar(attempt("exit", UpPhase::RegisterWg))),
             true
         ));
         // Without its side-car a connected session's relayer calls would ride the tunnel they pay for.
@@ -4709,13 +4848,13 @@ mod tests {
     }
 
     #[test]
-    fn pix_deposits_flow_once_the_sidecar_is_open_or_the_killswitch_is_lifted() {
+    fn pix_deposits_flow_once_ready_to_pay_or_the_killswitch_is_lifted() {
         assert!(!pix_deposits_held(
-            &Phase::Connecting(with_sidecar(attempt("exit", UpPhase::KillswitchLockdown))),
+            &Phase::Connecting(ready_to_pay(attempt("exit", UpPhase::KillswitchLockdown))),
             true
         ));
         assert!(!pix_deposits_held(
-            &Phase::Connected(with_sidecar(attempt("exit", UpPhase::AdjustToMain))),
+            &Phase::Connected(ready_to_pay(attempt("exit", UpPhase::AdjustToMain))),
             true
         ));
         assert!(!pix_deposits_held(
@@ -5205,6 +5344,71 @@ mod tests {
         assert_eq!(first, Some(vec![ipv4("78.60.147.136")]));
         assert!(core.announced_peers.is_some(), "the last snapshot is kept");
         assert!(from_core.try_recv().is_err(), "no empty update sent to root");
+        core.cancel_on_shutdown.cancel();
+    }
+
+    async fn connect_reply(core: &mut Core, results: &mpsc::Sender<Results>) -> Response {
+        let (resp, reply) = oneshot::channel();
+        core.on_event(
+            WorkerToCore::WorkerCommand {
+                cmd: WorkerCommand::Connect {
+                    destination: "exit".into(),
+                },
+                resp,
+            },
+            results,
+        )
+        .await;
+        reply.await.expect("connect answered")
+    }
+
+    // A switch keeps the killswitch armed, so another VPN must never hold it up.
+    #[tokio::test]
+    async fn a_switch_is_never_refused_for_another_vpn() {
+        let TestCore { mut core, results, .. } = fresh_core().await;
+        core.target = Some(destination("other").connect_id.clone());
+        core.killswitch_armed = true;
+        core.other_vpns = vec!["tailscale0".to_string()];
+
+        let reply = connect_reply(&mut core, &results).await;
+
+        assert!(
+            !matches!(reply, Response::Connect(ipc::ConnectResponse::OtherVpnActive { .. })),
+            "{reply:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_other_vpn_watch_runs_only_before_the_first_connect() {
+        let TestCore { mut core, results, .. } = fresh_core().await;
+
+        core.sync_other_vpn_watch(&results);
+        let watching_before = core.other_vpn_watch.is_some();
+        core.on_results(
+            Results::OtherVpns {
+                res: Ok(vec!["tailscale0".to_string()]),
+            },
+            &results,
+        )
+        .await;
+        let found_before = core.other_vpns.clone();
+        core.target = Some(destination("exit").connect_id.clone());
+        core.sync_other_vpn_watch(&results);
+        core.on_results(
+            Results::OtherVpns {
+                res: Ok(vec!["tailscale0".to_string()]),
+            },
+            &results,
+        )
+        .await;
+
+        assert!(watching_before);
+        assert_eq!(found_before, ["tailscale0"]);
+        assert!(core.other_vpn_watch.is_none());
+        assert!(
+            core.other_vpns.is_empty(),
+            "a late result is dropped once a target is set"
+        );
         core.cancel_on_shutdown.cancel();
     }
 }

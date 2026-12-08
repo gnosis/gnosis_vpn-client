@@ -2459,7 +2459,7 @@ buffer = "2 MB"
     }
 
     #[test]
-    fn relayer_tier_defaults_to_a_small_buffer_with_one_surb_per_request() {
+    fn relayer_tier_defaults_to_a_buffer_ready_on_the_first_keep_alive_and_maxed_out_surbs() {
         let cfg = parse(
             r#####"
 version = 7
@@ -2472,8 +2472,11 @@ address = "0xD9c11f07BfBC1914877d7395459223aFF9Dc2739"
         let surb = crate::connection::options::surb_config_for(&result.connection.surb_balancing.relayer)
             .expect("a valid SURB configuration");
         let management = surb.management.expect("balanced");
-        assert_eq!(management.target_surb_buffer_size, 33);
-        assert_eq!(surb.max_surbs_per_data_packet, 1);
+        assert_eq!(management.target_surb_buffer_size, 16);
+        assert_eq!(
+            surb.max_surbs_per_data_packet,
+            crate::connection::options::MAXED_OUT_SURBS_PER_PACKET
+        );
     }
 
     #[test]
