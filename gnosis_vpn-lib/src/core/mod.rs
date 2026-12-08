@@ -1192,7 +1192,7 @@ impl Core {
                         .and_then(|(_, session)| session.active_clients.first().cloned());
                     let pix_chunks = self.hopr.as_ref().map(|hopr| hopr.pix_chunks().clone());
                     if let (Some(chunks), Some(id)) = (&pix_chunks, &main_session_id)
-                        && stall.is_zero()
+                        && conn.inbound_grew_last_sample()
                     {
                         chunks.confirm_if_paid(id);
                     }
