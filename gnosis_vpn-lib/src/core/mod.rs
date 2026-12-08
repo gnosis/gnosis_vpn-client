@@ -3531,11 +3531,12 @@ impl RefuelState {
 /// A target without a tunnel means the killswitch blocks the call, or a WAN call would leak the real IP.
 /// A node that has yet to run cannot have a tunnel and already starts over the WAN, so only the armed
 /// killswitch holds its refuel back; waiting for a tunnel there would wait for the gas it is missing.
+/// A worker spawned armed has no target yet, and nothing but a tunnel gets past its lockdown.
 fn refuel_reaches_cow(phase: &Phase, killswitch_armed: bool, has_target: bool) -> bool {
     match phase {
         Phase::Connected(_) => true,
         Phase::Starting { .. } | Phase::HoprSyncing => !killswitch_armed,
-        _ => !has_target,
+        _ => !has_target && !killswitch_armed,
     }
 }
 
@@ -4937,6 +4938,11 @@ mod tests {
             true
         ));
         assert!(refuel_reaches_cow(&Phase::HoprRunning, false, false));
+    }
+
+    #[test]
+    fn a_running_node_without_a_target_does_not_refuel_through_the_armed_killswitch() {
+        assert!(!refuel_reaches_cow(&Phase::HoprRunning, true, false));
     }
 
     fn with_sidecar(mut conn: connection::up::Up) -> connection::up::Up {
