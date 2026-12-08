@@ -26,7 +26,7 @@ use gnosis_vpn_ipc::{self as ipc, Reply, Request, Response, ServiceError};
 use gnosis_vpn_lib::command::{CommandRoute, RootCommand, WorkerCommand};
 use gnosis_vpn_lib::config::{self, Config};
 use gnosis_vpn_lib::event::{RequestToRoot, ResponseFromRoot, RootToWorker, WorkerToRoot};
-use gnosis_vpn_lib::killswitch::{LockdownError, TunnelAccess};
+use gnosis_vpn_lib::killswitch::TunnelAccess;
 use gnosis_vpn_lib::worker::{self, WorkerOwner};
 use gnosis_vpn_lib::{dirs, hopr, logging, ping, socket};
 
@@ -1251,7 +1251,7 @@ impl DaemonState {
         Ok(())
     }
 
-    async fn apply_killswitch(&mut self, tunnel: TunnelAccess, ips: Vec<IpAddr>) -> Result<(), LockdownError> {
+    async fn apply_killswitch(&mut self, tunnel: TunnelAccess, ips: Vec<IpAddr>) -> Result<(), String> {
         let (reply_tx, reply_rx) = oneshot::channel();
         let _ = self
             .routing_actor_sender
@@ -1264,9 +1264,7 @@ impl DaemonState {
             .await;
         let res = match reply_rx.await {
             Ok(res) => res,
-            Err(_) => Err(LockdownError::Failed {
-                message: "killswitch actor dropped reply channel".to_string(),
-            }),
+            Err(_) => Err("killswitch actor dropped reply channel".to_string()),
         };
         if res.is_ok() {
             self.killswitch_holder = self.worker_owner.as_ref().map(|owner| owner.uid);

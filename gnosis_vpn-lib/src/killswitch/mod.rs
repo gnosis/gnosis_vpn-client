@@ -19,17 +19,6 @@ pub enum TunnelAccess {
     },
 }
 
-/// Why root left the killswitch unarmed.
-#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum LockdownError {
-    /// Its default-drop would cut these tunnels, and their routes and DNS clash with ours.
-    #[error("another VPN is active on {}", .interfaces.join(", "))]
-    OtherVpnActive { interfaces: Vec<String> },
-    #[error("{message}")]
-    Failed { message: String },
-}
-
 /// RFC-1918 private ranges + link-local + IPv6 ULA/link-local.
 /// Traffic to/from these networks is allowed when lan_lockdown is false.
 /// Mirrors Mullvad's ALLOWED_LAN_NETS.

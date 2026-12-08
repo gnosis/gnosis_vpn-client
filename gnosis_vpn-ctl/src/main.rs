@@ -108,6 +108,12 @@ fn pretty_print(resp: &Response) {
                 ipc::join(ids)
             );
         }
+        Response::Connect(ipc::ConnectResponse::OtherVpnActive { interfaces }) => {
+            eprintln!(
+                "Another VPN is active on {} - turn it off, then connect",
+                interfaces.join(", ")
+            );
+        }
         Response::Disconnect(ipc::DisconnectResponse::Disconnecting { destination: dest }) => {
             println!("Disconnecting from {dest}");
         }
@@ -198,6 +204,7 @@ fn pretty_print(resp: &Response) {
                 recent,
                 mode,
                 bootstrap_available: _,
+                other_vpns,
             } = status.as_ref();
             let mut str_resp = format!("{run_mode}\n");
             if *mode == ipc::Mode::Bootstrap {
@@ -208,6 +215,9 @@ fn pretty_print(resp: &Response) {
             }
             if !pix_price_per_byte.is_zero() {
                 str_resp.push_str(&format!("PIX price per byte: {pix_price_per_byte}\n"));
+            }
+            if !other_vpns.is_empty() {
+                str_resp.push_str(&format!("Another VPN is active on {}\n", other_vpns.join(", ")));
             }
             if let Some(id) = target {
                 let is_active = connection.destination() == Some(id);
@@ -469,6 +479,7 @@ fn determine_exitcode(resp: &Response) -> ExitCode {
         Response::Connect(ipc::ConnectResponse::Connecting { .. }) => exitcode::OK,
         Response::Connect(ipc::ConnectResponse::DestinationNotFound) => exitcode::UNAVAILABLE,
         Response::Connect(ipc::ConnectResponse::DestinationAmbiguous { .. }) => exitcode::USAGE,
+        Response::Connect(ipc::ConnectResponse::OtherVpnActive { .. }) => exitcode::UNAVAILABLE,
         Response::Connect(ipc::ConnectResponse::WaitingToConnect { .. }) => exitcode::OK,
         Response::Connect(ipc::ConnectResponse::UnableToConnect { .. }) => exitcode::UNAVAILABLE,
         Response::Disconnect(ipc::DisconnectResponse::Disconnecting { .. }) => exitcode::OK,

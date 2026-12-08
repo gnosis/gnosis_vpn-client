@@ -46,7 +46,7 @@ fn a_request_travels_in_a_versioned_envelope() {
     };
     round_trips(
         &envelope,
-        json!({"protocol": 8, "request": {"type": "connect", "destination": "berlin"}}),
+        json!({"protocol": 9, "request": {"type": "connect", "destination": "berlin"}}),
     );
 }
 
@@ -103,6 +103,17 @@ fn a_connect_response_nests_inside_the_adjacently_tagged_response() {
     round_trips(
         &response,
         json!({"type": "connect", "data": {"type": "destination_ambiguous", "candidates": ["berlin-1", "berlin-2"]}}),
+    );
+}
+
+#[test]
+fn a_connect_refused_for_another_vpn_names_its_interfaces() {
+    let response = Response::Connect(ConnectResponse::OtherVpnActive {
+        interfaces: vec!["tailscale0".to_string()],
+    });
+    round_trips(
+        &response,
+        json!({"type": "connect", "data": {"type": "other_vpn_active", "interfaces": ["tailscale0"]}}),
     );
 }
 
@@ -242,7 +253,7 @@ fn status_carries_the_pix_price() {
     let json = json!({"run_mode": {"type": "not_running"}, "destinations": [], "target": null,
         "connection": {"type": "disconnected"}, "disconnecting": [], "probe": null, "pix_chunk_bytes": null,
         "pix_price_per_byte": "9", "recent": [], "mode": {"type": "normal"},
-        "bootstrap_available": false});
+        "bootstrap_available": false, "other_vpns": ["tailscale0"]});
     let parsed: Status = serde_json::from_value(json.clone()).expect("parse");
     assert_eq!(parsed.pix_price_per_byte, Balance::from_wei(9));
     assert_eq!(serde_json::to_value(&parsed).expect("serialize"), json);
@@ -649,14 +660,4 @@ fn connect_issue_prints_kind_count_reason_and_cause() {
         issue(ConnectIssueKind::ExitUnreachable, "no route to peer").to_string(),
         "exit unreachable (2x): no route to peer"
     );
-    assert_eq!(
-        issue(ConnectIssueKind::OtherVpnActive, "tailscale0").to_string(),
-        "another VPN is active (2x): tailscale0"
-    );
-}
-
-#[test]
-fn other_vpn_active_is_a_tagged_kind() {
-    let kind = serde_json::to_value(ConnectIssueKind::OtherVpnActive).expect("serialize");
-    assert_eq!(kind, json!({"type": "other_vpn_active"}));
 }

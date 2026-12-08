@@ -28,7 +28,6 @@ use crate::event::{CoreToWorker, RequestToRoot, ResponseFromRoot, RunnerToRoot, 
 use crate::geoip::{self, GeoIp};
 use crate::hopr::types::SessionClientMetadata;
 use crate::hopr::{self, Hopr, HoprError, config as hopr_config, identity};
-use crate::killswitch::LockdownError;
 use crate::network_probing::{self, Activity, NetworkProbing, Plan};
 use crate::peer::Peer;
 use crate::probe::{self, Probe};
@@ -45,7 +44,7 @@ use pix_hold_failures::PixHoldFailures;
 use runner::Results;
 
 enum Responder {
-    Lockdown(oneshot::Sender<Result<(), LockdownError>>),
+    Unit(oneshot::Sender<Result<(), String>>),
     Str(oneshot::Sender<Result<String, String>>),
     Duration(oneshot::Sender<Result<Duration, String>>),
 }
@@ -113,6 +112,9 @@ pub struct Core {
 
     /// One graph walk in flight at a time; replaced on every spawn.
     cancel_routability: CancellationToken,
+    /// Running only before the first connect; see `sync_other_vpn_watch`.
+    other_vpn_watch: Option<CancellationToken>,
+    other_vpns: Vec<String>,
     announced_peers_loop_running: bool,
     /// Mirrors root's `probing`: it holds the idle countdown for an explicit probe until we say the probe is gone.
     root_probe_hold: bool,
@@ -303,6 +305,8 @@ impl Core {
             cancel_balances: cancel_on_shutdown.child_token(),
             wg_pump_tasks: TaskTracker::new(),
             cancel_routability: cancel_on_shutdown.child_token(),
+            other_vpn_watch: None,
+            other_vpns: Vec::new(),
             announced_peers_loop_running: false,
             root_probe_hold: false,
             network_probing: NetworkProbing::new(history),
@@ -407,6 +411,7 @@ impl Core {
     pub async fn start(mut self) {
         let (results_sender, mut results_receiver) = mpsc::channel(32);
         self.spawn_initial_runner(&results_sender, Duration::ZERO);
+        self.sync_other_vpn_watch(&results_sender);
         let mut probing_tick = time::interval(PROBING_TICK);
         probing_tick.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
         loop {
@@ -424,6 +429,7 @@ impl Core {
                     self.sync_root_probe_hold().await;
                     self.sync_network_probing();
                     self.sync_pix_deposit_hold();
+                    self.sync_other_vpn_watch(&results_sender);
                 }
 
                 // React to internal results from spawned runner tasks
@@ -434,6 +440,7 @@ impl Core {
                     self.sync_root_probe_hold().await;
                     self.sync_network_probing();
                     self.sync_pix_deposit_hold();
+                    self.sync_other_vpn_watch(&results_sender);
                 }
 
                 _ = probing_tick.tick() => self.sync_network_probing(),
@@ -483,7 +490,7 @@ impl Core {
                         self.killswitch_armed |= res.is_ok();
                         // Before the runner wakes: it opens the wg session right after, and that session's deposit must already be held.
                         self.sync_pix_deposit_hold();
-                        if let Some(Responder::Lockdown(tx)) = self.responders.remove(&request_id) {
+                        if let Some(Responder::Unit(tx)) = self.responders.remove(&request_id) {
                             let _ = tx.send(res).map_err(|_| {
                                 tracing::warn!("responder channel closed for killswitch lockdown response");
                             });
@@ -572,6 +579,13 @@ impl Core {
                             .map(Into::into)
                             .collect();
                         let _ = resp.send(Response::Destinations(ids));
+                    }
+
+                    WorkerCommand::Connect { .. } if self.is_before_first_connect() && !self.other_vpns.is_empty() => {
+                        tracing::info!(interfaces = ?self.other_vpns, "refusing first connect while another VPN is active");
+                        let _ = resp.send(Response::Connect(ipc::ConnectResponse::OtherVpnActive {
+                            interfaces: self.other_vpns.clone(),
+                        }));
                     }
 
                     WorkerCommand::Connect { destination: token } => {
@@ -1257,6 +1271,21 @@ impl Core {
                 }
             },
 
+            Results::OtherVpns { res } => {
+                // A result racing a Connect must not show other VPNs once a target is set.
+                if self.other_vpn_watch.is_none() {
+                    return true;
+                }
+                match res {
+                    Ok(interfaces) if interfaces != self.other_vpns => {
+                        tracing::info!(?interfaces, "other VPN tunnels changed");
+                        self.other_vpns = interfaces;
+                    }
+                    Ok(_) => (),
+                    Err(error) => tracing::warn!(%error, "cannot check for other VPN tunnels"),
+                }
+            }
+
             Results::SurbRampTick => match self.phase.clone() {
                 Phase::Connected(mut conn) => {
                     if let Some(configurator) = conn.session_configurator.clone() {
@@ -1281,7 +1310,7 @@ impl Core {
                     // Answers from here on may come through the exit's tunnel DNS.
                     self.pending_peer_hosts_lookup = None;
                     let request_id = self.next_request_id();
-                    self.responders.insert(request_id, Responder::Lockdown(resp));
+                    self.responders.insert(request_id, Responder::Unit(resp));
                     let request = RequestToRoot::KillswitchLockdown {
                         request_id,
                         peer_ips: self.peer_ips(),
@@ -2714,7 +2743,34 @@ impl Core {
                 .collect(),
             mode: self.config.mode,
             bootstrap_available: self.config.bootstrap.is_some(),
+            other_vpns: self.other_vpns.clone(),
         }
+    }
+
+    /// Our killswitch is off and nothing of ours is up, so any tunnel found belongs to another VPN.
+    fn is_before_first_connect(&self) -> bool {
+        self.target.is_none() && !self.killswitch_armed && self.ongoing_disconnections.is_empty()
+    }
+
+    /// Only a first connect checks for other VPNs: once a target is set, the killswitch must never wait on them.
+    fn sync_other_vpn_watch(&mut self, results_sender: &mpsc::Sender<Results>) {
+        let should_watch = self.is_before_first_connect();
+        if should_watch == self.other_vpn_watch.is_some() {
+            return;
+        }
+        if let Some(cancel) = self.other_vpn_watch.take() {
+            cancel.cancel();
+            self.other_vpns.clear();
+            return;
+        }
+        let cancel = self.cancel_on_shutdown.child_token();
+        self.other_vpn_watch = Some(cancel.clone());
+        let results_sender = results_sender.clone();
+        tokio::spawn(async move {
+            cancel
+                .run_until_cancelled(runner::other_vpns_loop(results_sender))
+                .await;
+        });
     }
 
     fn probing_view(&self, plan: &Plan) -> ipc::ProbingView {
@@ -4798,6 +4854,86 @@ mod tests {
         assert_eq!(first, Some(vec![ipv4("78.60.147.136")]));
         assert!(core.announced_peers.is_some(), "the last snapshot is kept");
         assert!(from_core.try_recv().is_err(), "no empty update sent to root");
+        core.cancel_on_shutdown.cancel();
+    }
+
+    async fn connect_reply(core: &mut Core, results: &mpsc::Sender<Results>) -> Response {
+        let (resp, reply) = oneshot::channel();
+        core.on_event(
+            WorkerToCore::WorkerCommand {
+                cmd: WorkerCommand::Connect {
+                    destination: "exit".into(),
+                },
+                resp,
+            },
+            results,
+        )
+        .await;
+        reply.await.expect("connect answered")
+    }
+
+    #[tokio::test]
+    async fn a_first_connect_is_refused_while_another_vpn_is_up() {
+        let TestCore { mut core, results, .. } = fresh_core().await;
+        core.other_vpn_watch = Some(CancellationToken::new());
+        core.other_vpns = vec!["tailscale0".to_string()];
+
+        let reply = connect_reply(&mut core, &results).await;
+
+        assert!(
+            matches!(&reply, Response::Connect(ipc::ConnectResponse::OtherVpnActive { interfaces }) if interfaces == &["tailscale0"]),
+            "{reply:?}"
+        );
+        assert!(core.target.is_none());
+    }
+
+    // A switch keeps the killswitch armed, so another VPN must never hold it up.
+    #[tokio::test]
+    async fn a_switch_is_never_refused_for_another_vpn() {
+        let TestCore { mut core, results, .. } = fresh_core().await;
+        core.target = Some(destination("other").connect_id.clone());
+        core.killswitch_armed = true;
+        core.other_vpns = vec!["tailscale0".to_string()];
+
+        let reply = connect_reply(&mut core, &results).await;
+
+        assert!(
+            !matches!(reply, Response::Connect(ipc::ConnectResponse::OtherVpnActive { .. })),
+            "{reply:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_other_vpn_watch_runs_only_before_the_first_connect() {
+        let TestCore { mut core, results, .. } = fresh_core().await;
+
+        core.sync_other_vpn_watch(&results);
+        let watching_before = core.other_vpn_watch.is_some();
+        core.on_results(
+            Results::OtherVpns {
+                res: Ok(vec!["tailscale0".to_string()]),
+            },
+            &results,
+        )
+        .await;
+        let found_before = core.other_vpns.clone();
+        core.target = Some(destination("exit").connect_id.clone());
+        core.sync_other_vpn_watch(&results);
+        core.on_results(
+            Results::OtherVpns {
+                res: Ok(vec!["tailscale0".to_string()]),
+            },
+            &results,
+        )
+        .await;
+
+        assert!(watching_before);
+        assert_eq!(found_before, ["tailscale0"]);
+        assert!(core.other_vpn_watch.is_none());
+        assert!(
+            core.other_vpns.is_empty(),
+            "a late result is dropped once a target is set"
+        );
         core.cancel_on_shutdown.cancel();
     }
 }

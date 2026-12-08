@@ -15,7 +15,6 @@ use crate::gvpn_client::Registration;
 use crate::hopr::pix_chunks::Deposit;
 use crate::hopr::types::SessionClientMetadata;
 use crate::hopr::{HoprError, RelayerSidecarHandle};
-use crate::killswitch::LockdownError;
 use crate::wg_tunnel::{self, TunnelStatsSample};
 use crate::wireguard::WireGuard;
 use crate::{gvpn_client, remote_data, wireguard};
@@ -160,8 +159,6 @@ pub(crate) enum Error {
     SurbConfig(#[from] SurbConfigError),
     #[error("Routing error: {0}")]
     Routing(String),
-    #[error("Killswitch lockdown error: {0}")]
-    Lockdown(LockdownError),
     #[error("WireGuard error: {0}")]
     WireGuard(#[from] wireguard::Error),
     #[error("Remote data error: {0}")]
@@ -299,8 +296,6 @@ impl Error {
             Error::Runtime(_) => internal(InternalFailure::Runtime),
             Error::SurbConfig(_) => internal(InternalFailure::SurbConfig),
             Error::Routing(_) => internal(InternalFailure::Routing),
-            Error::Lockdown(LockdownError::OtherVpnActive { .. }) => ConnectIssueKind::OtherVpnActive,
-            Error::Lockdown(LockdownError::Failed { .. }) => internal(InternalFailure::Routing),
             Error::WireGuard(_) => internal(InternalFailure::WireGuard),
             Error::RemoteData(_) => internal(InternalFailure::RemoteData),
         }
@@ -310,8 +305,6 @@ impl Error {
     pub fn message(&self) -> String {
         match self {
             Error::Ping(text) | Error::Runtime(text) | Error::Routing(text) => text.clone(),
-            Error::Lockdown(LockdownError::OtherVpnActive { interfaces }) => interfaces.join(", "),
-            Error::Lockdown(LockdownError::Failed { message }) => message.clone(),
             other => root_cause(other),
         }
     }

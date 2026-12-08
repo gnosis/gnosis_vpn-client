@@ -1,19 +1,28 @@
-//! Finds another VPN's tunnel before the first arm: our killswitch would cut it while its routes and DNS break ours.
+//! Finds another VPN's tunnel before the first connect: our killswitch would cut it while its routes and DNS break ours.
 
 #[cfg(target_os = "linux")]
 pub(crate) use linux::active_tunnels;
 #[cfg(target_os = "macos")]
 pub(crate) use macos::active_tunnels;
 
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error(transparent)]
+    IO(#[from] std::io::Error),
+    #[cfg(target_os = "linux")]
+    #[error(transparent)]
+    Rtnetlink(#[from] rtnetlink::Error),
+}
+
 #[cfg(target_os = "linux")]
 mod linux {
     use std::collections::HashSet;
 
-    use futures::TryStreamExt;
+    use futures_util::TryStreamExt;
     use rtnetlink::packet_route::address::{AddressMessage, AddressScope};
     use rtnetlink::packet_route::link::{InfoKind, LinkAttribute, LinkFlags, LinkInfo, LinkMessage};
 
-    use super::super::Error;
+    use super::Error;
 
     /// Names of the up WireGuard or TUN links besides `own` that carry a global address.
     pub(crate) async fn active_tunnels(own: &str) -> Result<Vec<String>, Error> {
@@ -122,7 +131,7 @@ mod linux {
 mod macos {
     use std::net::IpAddr;
 
-    use super::super::Error;
+    use super::Error;
 
     /// Names of the up `utun` devices besides `own` that carry a routable address.
     pub(crate) async fn active_tunnels(own: &str) -> Result<Vec<String>, Error> {
