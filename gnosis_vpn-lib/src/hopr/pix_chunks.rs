@@ -255,8 +255,8 @@ impl PixChunks {
         gauge_u64(telemetry, SURBS_CONSUMED, session_id)
     }
 
-    /// Scrapes on every call once the session has chunks, so each request reads fresh counters.
-    pub fn stats(&self, session_id: &str, price_per_byte: HoprBalance) -> SessionPix {
+    /// The caller scrapes once per request and shares the text with its other readers.
+    pub fn stats(&self, session_id: &str, price_per_byte: HoprBalance, telemetry: &str) -> SessionPix {
         let has_chunks = {
             let ledger = self.ledger.lock();
             ledger.sessions.iter().any(|s| s.session_id == session_id)
@@ -264,14 +264,11 @@ impl PixChunks {
         if !has_chunks {
             return free();
         }
-        let telemetry = super::telemetry()
-            .inspect_err(|err| tracing::warn!(%err, "no telemetry for PIX chunk stats"))
-            .unwrap_or_default();
         let mut ledger = self.ledger.lock();
-        ledger.settle(&telemetry);
+        ledger.settle(telemetry);
         match take(&mut ledger.sessions, session_id) {
             Some(session) => {
-                let stats = derive(&session, &telemetry, price_per_byte);
+                let stats = derive(&session, telemetry, price_per_byte);
                 ledger.sessions.push_back(session);
                 stats
             }
@@ -428,19 +425,13 @@ mod tests {
         HoprBalance::from(1u64)
     }
 
-    /// `PixChunks::stats` with a given scrape instead of the live registry.
     fn stats_with(chunks: &PixChunks, session_id: &str, telemetry: &str) -> SessionPix {
-        let mut ledger = chunks.ledger.lock();
-        ledger.settle(telemetry);
-        match ledger.sessions.iter().find(|s| s.session_id == session_id) {
-            Some(session) => derive(session, telemetry, price()),
-            None => free(),
-        }
+        chunks.stats(session_id, price(), telemetry)
     }
 
     #[test]
     fn a_session_without_chunks_is_free() {
-        let stats = PixChunks::default().stats("s1", price());
+        let stats = stats_with(&PixChunks::default(), "s1", "");
         assert_eq!(stats.chunk.phase, ipc::PixPhase::Free);
         assert_eq!(stats.chunk.bytes_bought, 0);
     }
@@ -936,7 +927,7 @@ mod tests {
         chunks.record("main", 1, CHUNK, "");
         for i in 0..MAX_SESSIONS {
             chunks.record(&format!("bridge{i}"), 1, CHUNK, "");
-            chunks.stats("main", price());
+            stats_with(&chunks, "main", "");
         }
         assert_ne!(stats_with(&chunks, "main", "").chunk.phase, ipc::PixPhase::Free);
     }
