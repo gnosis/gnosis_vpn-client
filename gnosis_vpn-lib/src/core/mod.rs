@@ -1014,9 +1014,13 @@ impl Core {
                 self.spawn_routability_runner(results_sender, delay);
             }
 
-            Results::ConnectionEvent(evt) => {
+            Results::ConnectionEvent { generation, evt } => {
                 tracing::debug!(%evt, "handling connection runner event");
                 match self.phase.clone() {
+                    _ if generation != self.connection_generation => {
+                        tracing::warn!(generation, current = self.connection_generation, %evt, "dropping connection event of a replaced attempt");
+                        self.cancel_late_session_deposits(&evt);
+                    }
                     Phase::Connecting(mut conn) => match evt {
                         connection::up::Event::Progress(e) => {
                             if self.connect_issue.as_ref().is_some_and(|issue| e.resolves(issue.kind)) {
@@ -1034,16 +1038,6 @@ impl Core {
                     },
                     phase => {
                         tracing::warn!(%evt, ?phase, "received connection event in unexpected phase");
-                        // Teardown ran before this session was known, so it missed its deposits.
-                        if let connection::up::Event::Progress(progress) = &evt
-                            && let connection::up::Progress::MainSessionOpen(session) = progress.as_ref()
-                        {
-                            let late_session = session_pseudonym(session);
-                            let carried_over = self.resume.as_ref().and_then(|resume| resume.paid_pseudonym);
-                            if late_session != carried_over {
-                                self.cancel_session_deposits(late_session);
-                            }
-                        }
                     }
                 }
             }
@@ -3084,6 +3078,21 @@ impl Core {
         main_session(conn).filter(|session| pix_chunks.has_paid(session.as_ref()))
     }
 
+    /// Teardown ran before this session was known, so it missed its deposits.
+    fn cancel_late_session_deposits(&self, evt: &connection::up::Event) {
+        let connection::up::Event::Progress(progress) = evt else {
+            return;
+        };
+        let connection::up::Progress::MainSessionOpen(session) = progress.as_ref() else {
+            return;
+        };
+        let late_session = session_pseudonym(session);
+        let carried_over = self.resume.as_ref().and_then(|resume| resume.paid_pseudonym);
+        if late_session != carried_over {
+            self.cancel_session_deposits(late_session);
+        }
+    }
+
     /// A user action rotates the key: the kept registration is removed at the exit and the device torn down.
     async fn abandon_resume(&mut self, results_sender: &mpsc::Sender<Results>) {
         let Some(resume) = self.resume.take() else { return };
@@ -4099,6 +4108,30 @@ mod tests {
         .await;
 
         assert!(matches!(core.phase, Phase::Connected(_)));
+        core.cancel_on_shutdown.cancel();
+    }
+
+    #[tokio::test]
+    async fn a_main_session_of_a_replaced_attempt_does_not_land_on_the_next_one() {
+        let TestCore { mut core, results, .. } = fresh_core().await;
+        core.phase = Phase::Connecting(attempt("exit", UpPhase::ConnectionEstablished));
+        core.connection_generation = 1;
+
+        core.on_results(
+            Results::ConnectionEvent {
+                generation: 0,
+                evt: connection::up::Event::Progress(Box::new(connection::up::Progress::MainSessionOpen(
+                    session_metadata(),
+                ))),
+            },
+            &results,
+        )
+        .await;
+
+        let Phase::Connecting(conn) = &core.phase else {
+            panic!("still connecting")
+        };
+        assert!(conn.ping_session.is_none());
         core.cancel_on_shutdown.cancel();
     }
 
