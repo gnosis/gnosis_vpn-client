@@ -42,7 +42,7 @@ pub enum Progress {
     WgGenerated(WireGuard),
     RegisterWg,
     /// Sent only on refusal: a cancelled open keeps the pseudonym for the retry.
-    PaidPseudonymRefused,
+    PaidPseudonymRefused(HoprPseudonym),
     /// Published before the join so a failed registration still finds the session's paid pseudonym.
     MainSessionOpen(SessionClientMetadata),
     /// Sent as soon as registration succeeds, so core stops treating the probe session as needed.
@@ -647,7 +647,7 @@ impl Up {
             Progress::GenerateWg => self.phase = (now, Phase::GeneratingWg),
             Progress::WgGenerated(wg) => self.wireguard = Some(wg),
             Progress::RegisterWg => self.phase = (now, Phase::RegisterWg),
-            Progress::PaidPseudonymRefused => self.unoffered_paid_pseudonym = None,
+            Progress::PaidPseudonymRefused(_) => self.unoffered_paid_pseudonym = None,
             Progress::MainSessionOpen(session) => self.ping_session = Some((SessionKind::Ping, session)),
             Progress::Registered(reg) => self.registration = Some(reg),
             Progress::OpenPing => self.phase = (now, Phase::OpeningPing),
@@ -760,7 +760,7 @@ impl Display for Progress {
             Progress::GenerateWg => write!(f, "Generating WireGuard keypairs"),
             Progress::WgGenerated(_) => write!(f, "WireGuard keypair generated"),
             Progress::RegisterWg => write!(f, "Registering WireGuard public key"),
-            Progress::PaidPseudonymRefused => write!(f, "Exit refused the paid session pseudonym"),
+            Progress::PaidPseudonymRefused(_) => write!(f, "Exit refused the paid session pseudonym"),
             Progress::MainSessionOpen(_) => write!(f, "Main connection open"),
             Progress::Registered(_) => write!(f, "Main connection registered"),
             Progress::OpenPing => write!(f, "Main connection registered and open"),

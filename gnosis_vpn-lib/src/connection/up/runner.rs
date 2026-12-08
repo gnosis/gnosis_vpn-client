@@ -370,7 +370,9 @@ async fn open_wg_session(
                 }
                 Err(err) => {
                     tracing::info!(%pseudonym, error = %err, "exit refused paid session pseudonym - opening a fresh session");
-                    let _ = results_sender.send(progress(Progress::PaidPseudonymRefused)).await;
+                    let _ = results_sender
+                        .send(progress(Progress::PaidPseudonymRefused(pseudonym)))
+                        .await;
                     None
                 }
             }

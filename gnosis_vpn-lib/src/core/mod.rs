@@ -1045,6 +1045,9 @@ impl Core {
                             if self.connect_issue.as_ref().is_some_and(|issue| e.resolves(issue.kind)) {
                                 self.connect_issue = None;
                             }
+                            if let connection::up::Progress::PaidPseudonymRefused(session) = e.as_ref() {
+                                self.cancel_session_deposits([*session]);
+                            }
                             conn.connect_progress(*e);
                             self.phase = Phase::Connecting(conn);
                         }
@@ -1054,6 +1057,16 @@ impl Core {
                     },
                     phase => {
                         tracing::warn!(%evt, ?phase, "received connection event in unexpected phase");
+                        // Teardown ran before this session was known, so it missed its deposits.
+                        if let connection::up::Event::Progress(progress) = &evt
+                            && let connection::up::Progress::MainSessionOpen(session) = progress.as_ref()
+                        {
+                            let late_session = session_pseudonym(session);
+                            let carried_over = self.resume.as_ref().and_then(|resume| resume.paid_pseudonym);
+                            if late_session != carried_over {
+                                self.cancel_session_deposits(late_session);
+                            }
+                        }
                     }
                 }
             }
@@ -2586,10 +2599,14 @@ impl Core {
         tokio::spawn(async move { hopr.close_relayer_sidecar(&sidecar).await });
     }
 
-    /// Run at teardown, past the strategy's batching window, so a late deposit of the closed session waits here too.
-    fn drop_held_deposits(&self) {
-        if let Some(pool) = &self.pix_pool {
-            pool.drop_held_deposits();
+    /// A closed session's deposit would only hold up the next one and pay an SSA the exit has retired.
+    fn cancel_session_deposits(&self, sessions: impl IntoIterator<Item = HoprPseudonym>) {
+        let Some(pool) = &self.pix_pool else { return };
+        for session in sessions {
+            pool.cancel_session_deposits(session);
+            if let Some(hopr) = &self.hopr {
+                hopr.pix_chunks().cancel_session(session.as_ref());
+            }
         }
     }
 
@@ -2636,6 +2653,7 @@ impl Core {
         let mut resume = self.resume.take();
         if let Some(stale) = resume.take_if(|r| !r.destination.same_exit(&destination)) {
             tracing::warn!(resume = %stale, %destination, "dropping a resume kept for another exit");
+            self.cancel_session_deposits(stale.paid_pseudonym);
             self.spawn_unregister_retry(&stale.into(), results_sender);
         }
         self.retry_pending_unregisters(&destination, results_sender);
@@ -3165,7 +3183,7 @@ impl Core {
 
     fn disconnect_from_connection(&mut self, conn: &connection::up::Up, results_sender: &mpsc::Sender<Results>) {
         self.close_relayer_sidecar(conn);
-        self.drop_held_deposits();
+        self.cancel_session_deposits(closed_sessions(conn, None));
         self.cancel_connection.cancel();
         self.connect_retries = None;
         self.connect_issue = None;
@@ -3197,7 +3215,12 @@ impl Core {
         self.phase = Phase::HoprRunning;
         self.sync_pix_deposit_hold();
         self.close_relayer_sidecar(&conn);
-        self.drop_held_deposits();
+        let resume = connection::up::Resume::try_from(&conn).map(|mut resume| {
+            resume.paid_pseudonym = self.paid_pseudonym(&conn).or(conn.unoffered_paid_pseudonym);
+            resume
+        });
+        let carried_over = resume.as_ref().ok().and_then(|resume| resume.paid_pseudonym);
+        self.cancel_session_deposits(closed_sessions(&conn, carried_over));
         self.cancel_connection.cancel();
         self.connection_generation += 1;
         self.cancel_connection = self.cancel_on_shutdown.child_token();
@@ -3217,11 +3240,8 @@ impl Core {
                 .await;
         }
 
-        match connection::up::Resume::try_from(&conn) {
-            Ok(mut resume) => {
-                if let Some(pseudonym) = self.paid_pseudonym(&conn) {
-                    resume.paid_pseudonym = Some(pseudonym);
-                }
+        match resume {
+            Ok(resume) => {
                 tracing::info!(%resume, keep_device, "reconnecting in place");
                 self.resume = Some(resume);
             }
@@ -3231,21 +3251,15 @@ impl Core {
     }
 
     fn paid_pseudonym(&self, conn: &connection::up::Up) -> Option<HoprPseudonym> {
-        let (_, session) = conn.ping_session.as_ref()?;
-        let session_id = session.active_clients.first()?;
-        let has_paid = self.hopr.as_ref()?.pix_chunks().has_paid(session_id);
-        if !has_paid {
-            return None;
-        }
-        HoprPseudonym::from_hex(session_id)
-            .inspect_err(|err| tracing::warn!(%err, %session_id, "paid session id is not a pseudonym"))
-            .ok()
+        let pix_chunks = self.hopr.as_ref()?.pix_chunks();
+        main_session(conn).filter(|session| pix_chunks.has_paid(session.as_ref()))
     }
 
     /// A user action rotates the key: the kept registration is removed at the exit and the device torn down.
     async fn abandon_resume(&mut self, results_sender: &mpsc::Sender<Results>) {
         let Some(resume) = self.resume.take() else { return };
         tracing::info!(%resume, "explicit command replaces pending reconnect - new key");
+        self.cancel_session_deposits(resume.paid_pseudonym);
         // Awaited: after a disconnect no later SetupTunnel would replace the kept device.
         if let Err(err) = self
             .outgoing_sender
@@ -3497,6 +3511,29 @@ fn refuel_reaches_cow(phase: &Phase, killswitch_armed: bool, has_target: bool) -
         Phase::Starting { .. } | Phase::HoprSyncing => !killswitch_armed,
         _ => !has_target,
     }
+}
+
+fn main_session(conn: &connection::up::Up) -> Option<HoprPseudonym> {
+    let (_, session) = conn.ping_session.as_ref()?;
+    session_pseudonym(session)
+}
+
+fn session_pseudonym(session: &SessionClientMetadata) -> Option<HoprPseudonym> {
+    let session_id = session.active_clients.first()?;
+    HoprPseudonym::from_hex(session_id)
+        .inspect_err(|err| tracing::warn!(%err, %session_id, "main session id is not a pseudonym"))
+        .ok()
+}
+
+/// The sessions paying for `conn` that the next attempt does not take over.
+fn closed_sessions(conn: &connection::up::Up, carried_over: Option<HoprPseudonym>) -> Vec<HoprPseudonym> {
+    let main = main_session(conn);
+    // A reused pseudonym stays unoffered until refused, so it can be the main session too.
+    let unoffered = conn.unoffered_paid_pseudonym.filter(|session| Some(*session) != main);
+    main.into_iter()
+        .chain(unoffered)
+        .filter(|session| Some(*session) != carried_over)
+        .collect()
 }
 
 /// Deposits wait for the side-car (the only relayer route past the killswitch) and the registration (a failed one drops the session).
@@ -4573,12 +4610,35 @@ mod tests {
 
         let mut refused = connected_with_key("exit");
         refused.unoffered_paid_pseudonym = Some(pseudonym);
-        refused.connect_progress(connection::up::Progress::PaidPseudonymRefused);
+        refused.connect_progress(connection::up::Progress::PaidPseudonymRefused(pseudonym));
 
         core.reconnect_in_place(refused, true, &results).await;
 
         let resume = core.resume.take().expect("key kept");
         assert_eq!(resume.paid_pseudonym, None);
+    }
+
+    #[test]
+    fn a_closed_connection_cancels_every_session_it_paid_for_but_the_carried_one() {
+        use edgli::hopr_lib::api::types::crypto_random::Randomizable;
+        let main = HoprPseudonym::random();
+        let unoffered = HoprPseudonym::random();
+        let mut conn = connected_with_key("exit");
+        conn.ping_session = Some((
+            connection::up::SessionKind::Ping,
+            SessionClientMetadata {
+                active_clients: vec![main.to_string()],
+                ..session_metadata()
+            },
+        ));
+        conn.unoffered_paid_pseudonym = Some(unoffered);
+
+        assert_eq!(closed_sessions(&conn, None), vec![main, unoffered]);
+        assert_eq!(closed_sessions(&conn, Some(main)), vec![unoffered]);
+        assert_eq!(closed_sessions(&conn, Some(unoffered)), vec![main]);
+
+        conn.unoffered_paid_pseudonym = Some(main);
+        assert_eq!(closed_sessions(&conn, None), vec![main]);
     }
 
     #[test]

@@ -27,10 +27,10 @@ let
     "git+https://github.com/NordSecurity/neptun.git?tag=v3.0.6#ce185155e1639403cc40e01260d0830065a49555" =
       "sha256-3Hjb/OdjLwy2N3QAF+e8XlZ2YPp+k53Xt17jtUUP1XQ=";
     # Crane looks the hash up by the percent-decoded lock source, so the branch is spelled with its `/`.
-    "git+https://github.com/hoprnet/edge-client.git?branch=mj/cowswap-refuel#4149dfdcbebff3b336458176658ad284511d4907" =
-      "sha256-VF1VZW5t30o9pNDaIgS2zojnc1varG956TafhCTJCPo=";
-    "git+https://github.com/hoprnet/hoprnet?branch=master#470809c2e8a232feb9a3006f970e92e4cdcd8148" =
-      "sha256-pWKpc7WFTM8QjxBhLuXe2eWXm40ZbONYPoLP+hntWKY=";
+    "git+https://github.com/hoprnet/edge-client.git?branch=mj/cowswap-refuel#1e87e3010c565b8a077bee1e3b9ff2fc30777b86" =
+      "sha256-lmRDXRKE7opTLjXTztSSstdEPn7g9WmXad6i7wGD4VU=";
+    "git+https://github.com/hoprnet/hoprnet?branch=master#81b6aab9b812a5f6f1f6b908b6d3747473c70839" =
+      "sha256-lXacmmG2zgSjJ0dgm9XLVteNdQEBku6JEWGSTWeU0+0=";
   };
 
   builders = nixLib.mkRustBuilders {
