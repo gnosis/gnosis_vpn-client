@@ -37,6 +37,8 @@ struct Ledger {
     unsettled: VecDeque<(String, u32)>,
     /// Strategy counters as of the last settlement; `None` until the first chunk.
     counted: Option<Deposits>,
+    /// The strategy skips their late chunks uncounted, so the ledger must too.
+    cancelled: VecDeque<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -149,6 +151,10 @@ impl PixChunks {
         let mut ledger = self.ledger.lock();
         // Settled first, so deposits counted before this chunk can't be credited to it.
         ledger.settle(telemetry);
+        if ledger.cancelled.iter().any(|id| id == session_id) {
+            tracing::debug!(%session_id, chunk_index, "PIX chunk of a cancelled session ignored");
+            return;
+        }
         let entry = (session_id.to_string(), chunk_index);
         // Mirrors the strategy, which skips a chunk in flight or paid without counting anything.
         let is_unsettled = ledger.unsettled.contains(&entry);
@@ -226,6 +232,10 @@ impl PixChunks {
         let mut ledger = self.ledger.lock();
         ledger.settle(telemetry);
         ledger.unsettled.retain(|(id, _)| id != session_id);
+        if ledger.cancelled.len() == MAX_SESSIONS {
+            ledger.cancelled.pop_front();
+        }
+        ledger.cancelled.push_back(session_id.to_string());
     }
 
     /// Latest unpaid outcome and any unconfirmed refusal, from one ledger snapshot.
@@ -482,6 +492,17 @@ mod tests {
         chunks.record("s2", 1, CHUNK, &telemetry(0, 0.0, 0, 0));
 
         chunks.cancel_session_with("s1", &telemetry(0, 0.0, 0, 0));
+
+        assert!(chunks.has_paid_with("s2", &telemetry(0, 0.0, 1, 0)));
+        assert!(!chunks.has_paid_with("s1", ""));
+    }
+
+    #[test]
+    fn a_chunk_recorded_after_its_session_was_cancelled_takes_no_outcome() {
+        let chunks = PixChunks::default();
+        chunks.cancel_session_with("s1", &telemetry(0, 0.0, 0, 0));
+        chunks.record("s1", 1, CHUNK, &telemetry(0, 0.0, 0, 0));
+        chunks.record("s2", 1, CHUNK, &telemetry(0, 0.0, 0, 0));
 
         assert!(chunks.has_paid_with("s2", &telemetry(0, 0.0, 1, 0)));
         assert!(!chunks.has_paid_with("s1", ""));

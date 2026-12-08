@@ -1015,6 +1015,16 @@ impl Core {
                     },
                     phase => {
                         tracing::warn!(%evt, ?phase, "received connection event in unexpected phase");
+                        // Teardown ran before this session was known, so it missed its deposits.
+                        if let connection::up::Event::Progress(progress) = &evt
+                            && let connection::up::Progress::MainSessionOpen(session) = progress.as_ref()
+                        {
+                            let late_session = session_pseudonym(session);
+                            let carried_over = self.resume.as_ref().and_then(|resume| resume.paid_pseudonym);
+                            if late_session != carried_over {
+                                self.cancel_session_deposits(late_session);
+                            }
+                        }
                     }
                 }
             }
@@ -3229,6 +3239,10 @@ fn scrape_telemetry() -> Option<String> {
 
 fn main_session(conn: &connection::up::Up) -> Option<HoprPseudonym> {
     let (_, session) = conn.ping_session.as_ref()?;
+    session_pseudonym(session)
+}
+
+fn session_pseudonym(session: &SessionClientMetadata) -> Option<HoprPseudonym> {
     let session_id = session.active_clients.first()?;
     HoprPseudonym::from_hex(session_id)
         .inspect_err(|err| tracing::warn!(%err, %session_id, "main session id is not a pseudonym"))
