@@ -1191,6 +1191,11 @@ impl Core {
                         .as_ref()
                         .and_then(|(_, session)| session.active_clients.first().cloned());
                     let pix_chunks = self.hopr.as_ref().map(|hopr| hopr.pix_chunks().clone());
+                    if let (Some(chunks), Some(id)) = (&pix_chunks, &main_session_id)
+                        && stall.is_zero()
+                    {
+                        chunks.confirm_if_paid(id);
+                    }
                     let awaiting_payment = match (&pix_chunks, &main_session_id) {
                         (Some(chunks), Some(id)) => chunks.awaiting_payment(id),
                         _ => false,
