@@ -2597,13 +2597,16 @@ impl Core {
     }
 
     fn nerd_stats(&self, tickets: ipc::TicketStatsStatus) -> ipc::NerdStats {
-        let telemetry = nerd_stats_telemetry();
+        let telemetry = scrape_telemetry();
         let strategies = self
             .strategy_state
             .as_ref()
             .map(|h| command::strategy_stats(telemetry.as_deref().unwrap_or_default(), h.state()));
         let probing = self.probing_plan.as_ref().map(|plan| self.probing_view(plan));
-        let pix = self.main_session_pix().map(|stats| stats.counters);
+        let pix = self
+            .main_session_id()
+            .and_then(|id| self.main_session_pix(id, telemetry.as_deref().unwrap_or_default()))
+            .map(|stats| stats.counters);
         match &self.phase {
             Phase::Connecting(conn) => {
                 let bridge = self.probe_session_for(conn);
@@ -2688,7 +2691,11 @@ impl Core {
         };
 
         let reconnect_at = self.config.connection.health_check_intervals.tunnel_ping_max_failures;
-        let pix = self.main_session_pix().map(|stats| stats.chunk);
+        // no scrape without a main session
+        let pix = self
+            .main_session_id()
+            .and_then(|id| self.main_session_pix(id, &scrape_telemetry().unwrap_or_default()))
+            .map(|stats| stats.chunk);
         let checking_exit_since = self.target_since.filter(|_| self.checking_exit());
         let connection = connection_view(
             &self.phase,
@@ -2876,16 +2883,19 @@ impl Core {
     }
 
     /// The ping session becomes the main one, so it is the session that pays the exit.
-    fn main_session_pix(&self) -> Option<hopr::pix_chunks::SessionPix> {
+    fn main_session_id(&self) -> Option<&str> {
         let conn = match &self.phase {
             Phase::Connecting(conn) | Phase::Connected(conn) => conn,
             _ => return None,
         };
-        let hopr = self.hopr.as_ref()?;
         let (_, session) = conn.ping_session.as_ref()?;
-        let session_id = session.active_clients.first()?;
+        session.active_clients.first().map(String::as_str)
+    }
+
+    fn main_session_pix(&self, session_id: &str, telemetry: &str) -> Option<hopr::pix_chunks::SessionPix> {
+        let hopr = self.hopr.as_ref()?;
         let price_per_byte = self.config.pix_strategy.price_per_byte;
-        Some(hopr.pix_chunks().stats(session_id, price_per_byte))
+        Some(hopr.pix_chunks().stats(session_id, price_per_byte, telemetry))
     }
 
     #[tracing::instrument(skip(self, results_sender), level = "debug", ret)]
@@ -3267,12 +3277,12 @@ fn ticket_stats_status(ts: edgli::blokli::TicketStats) -> ipc::TicketStatsStatus
     })
 }
 
-/// Best-effort telemetry for nerd stats; one scrape feeds both the strategy counters and the SURB gauges.
-fn nerd_stats_telemetry() -> Option<String> {
+/// Best-effort, once per request: a scrape serializes the whole metrics registry.
+fn scrape_telemetry() -> Option<String> {
     match hopr::telemetry() {
         Ok(t) => Some(t),
         Err(err) => {
-            tracing::warn!(?err, "failed to collect hopr telemetry for nerd stats");
+            tracing::warn!(?err, "failed to collect hopr telemetry");
             None
         }
     }
