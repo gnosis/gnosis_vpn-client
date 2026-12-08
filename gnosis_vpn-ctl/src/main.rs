@@ -195,7 +195,6 @@ fn pretty_print(resp: &Response) {
                 probe,
                 pix_chunk_bytes,
                 pix_price_per_byte,
-                probing,
                 recent,
                 mode,
                 bootstrap_available: _,
@@ -230,11 +229,8 @@ fn pretty_print(resp: &Response) {
             if let Some(probe) = probe {
                 str_resp.push_str(&format!("---\n{probe}\n"));
             }
-            if let Some(probing) = probing {
-                str_resp.push_str(&format!("---\n{probing}\n"));
-            }
             if !recent.is_empty() {
-                str_resp.push_str(&format!("Recent exits: {}\n", ipc::join(recent)));
+                str_resp.push_str(&format!("---\nRecent exits: {}\n", ipc::join(recent)));
             }
             if !destinations.is_empty() {
                 str_resp.push_str("---\nDestinations - [c] configured, [d] discovered, (c) value from config\n");
@@ -543,18 +539,24 @@ fn format_pix_chunk_stats(pix: &ipc::PixChunkStats) -> String {
         ipc::PixPhase::PaymentFailed => "payment failed",
         ipc::PixPhase::Funded => "funded",
     };
+    let left = pix
+        .bytes_left
+        .map(|b| ByteSize(b).to_string())
+        .unwrap_or("--".to_string());
+    format!("PIX: {phase}, {left} left of {} bought\n", ByteSize(pix.bytes_bought))
+}
+
+fn format_pix_counters(pix: &ipc::PixCounters) -> String {
     let bytes = |v: Option<u64>| v.map(|b| ByteSize(b).to_string()).unwrap_or("--".to_string());
     let empty_in = pix
         .empty_in
         .map(|d| humantime::format_duration(Duration::from_secs(d.as_secs())).to_string())
         .unwrap_or("--".to_string());
     format!(
-        "PIX: {phase}, chunks {} committed / {} paid / {} failed\nPIX data: {} left of {} bought, {} spent, {} received, empty in {empty_in}, cost {}{}\n",
+        "---\nPIX chunks: {} committed / {} paid / {} failed\nPIX data: {} spent, {} received, empty in {empty_in}, cost {}{}\n",
         pix.chunks_committed,
         pix.chunks_paid,
         pix.chunks_failed,
-        bytes(pix.bytes_left),
-        ByteSize(pix.bytes_bought),
         bytes(pix.bytes_spent),
         bytes(pix.bytes_received),
         pix.cost,
@@ -582,31 +584,46 @@ fn print_ticket_stats_status(status: &ipc::TicketStatsStatus) {
 
 fn print_nerd_stats(nerd_stats: &ipc::NerdStats) {
     match nerd_stats {
-        ipc::NerdStats::NoInfo { tickets, strategies } => {
+        ipc::NerdStats::NoInfo {
+            tickets,
+            strategies,
+            probing,
+        } => {
             print_ticket_stats_status(tickets);
             print_strategy_stats(strategies.as_ref());
+            print_probing(probing.as_ref());
             println!("(connect to a destination to see more stats)");
         }
         ipc::NerdStats::Connecting {
             tickets,
             strategies,
+            probing,
             conn,
         } => {
             print_ticket_stats_status(tickets);
             print_strategy_stats(strategies.as_ref());
+            print_probing(probing.as_ref());
             println!("---");
             print_connecting_stats(conn);
         }
         ipc::NerdStats::Connected {
             tickets,
             strategies,
+            probing,
             conn,
         } => {
             print_ticket_stats_status(tickets);
             print_strategy_stats(strategies.as_ref());
+            print_probing(probing.as_ref());
             println!("---");
             print_connected_stats(conn);
         }
+    }
+}
+
+fn print_probing(probing: Option<&ipc::ProbingView>) {
+    if let Some(probing) = probing {
+        println!("---\n{probing}");
     }
 }
 
@@ -686,6 +703,9 @@ fn print_connecting_stats(stats: &ipc::ConnStats) {
     );
     str_resp.push_str(&print_wg_tunnel_stats(stats));
     str_resp.push_str(&print_surb_stats(stats));
+    if let Some(pix) = &stats.pix {
+        str_resp.push_str(&format_pix_counters(pix));
+    }
     println!("{str_resp}");
 }
 
@@ -707,6 +727,9 @@ fn print_connected_stats(stats: &ipc::ConnStats) {
     }
     str_resp.push_str(&print_wg_tunnel_stats(stats));
     str_resp.push_str(&print_surb_stats(stats));
+    if let Some(pix) = &stats.pix {
+        str_resp.push_str(&format_pix_counters(pix));
+    }
     println!("{str_resp}");
 }
 

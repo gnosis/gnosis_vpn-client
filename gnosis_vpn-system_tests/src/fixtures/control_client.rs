@@ -1,8 +1,8 @@
 use gnosis_vpn_ipc::{
     self as ipc, Address, Balance, Balances, CallError, ConnectResponse, Connection, Destination, DestinationId,
-    DestinationSource, DestinationStatus, DisconnectResponse, FundingLevel, PixChunkStats, PixPhase, QuickProbeCheck,
-    QuickProbeResponse, QuickProbeState, Request, Response, RouteHealthState, RunMode, StartClientResponse, Status,
-    StopClientResponse,
+    DestinationSource, DestinationStatus, DisconnectResponse, FundingLevel, NerdStats, PixChunkStats, PixCounters,
+    PixPhase, QuickProbeCheck, QuickProbeResponse, QuickProbeState, Request, Response, RouteHealthState, RunMode,
+    StartClientResponse, Status, StopClientResponse,
 };
 use std::{
     path::PathBuf,
@@ -66,6 +66,18 @@ impl ControlClient {
         match self.send(Request::Status).await {
             Ok(Response::Status(status)) => Ok(Some(*status)),
             Ok(resp) => Err(anyhow::anyhow!("unexpected status response {resp:?}")),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// The live connection's PIX counters, if a session is open.
+    pub async fn pix_counters(&self) -> anyhow::Result<Option<PixCounters>> {
+        match self.send(Request::NerdStats).await {
+            Ok(Response::NerdStats(stats)) => match *stats {
+                NerdStats::Connecting { conn, .. } | NerdStats::Connected { conn, .. } => Ok(conn.pix),
+                NerdStats::NoInfo { .. } => Ok(None),
+            },
+            Ok(resp) => Err(anyhow::anyhow!("unexpected nerd-stats response {resp:?}")),
             Err(e) => Err(e),
         }
     }
@@ -354,12 +366,7 @@ impl ControlClient {
                 // A failed deposit never recovers within its session
                 PixPhase::PaymentFailed => Err(anyhow::anyhow!("pix payment failed: {stats:?}")),
                 PixPhase::Free | PixPhase::PaymentPending => {
-                    warn!(
-                        phase = ?stats.phase,
-                        committed = stats.chunks_committed,
-                        paid = stats.chunks_paid,
-                        "waiting for pix chunks to be paid"
-                    );
+                    warn!(phase = ?stats.phase, bought = stats.bytes_bought, "waiting for pix chunks to be paid");
                     Ok(ConditionCheck::PendingWithValue(Some(stats)))
                 }
             }

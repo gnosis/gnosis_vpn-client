@@ -1559,7 +1559,6 @@ mod tunnel_ping_tests {
 mod connect_step_tests {
     use super::*;
     use crate::connection::destination::{Address, DestinationSource, HopRouting, Meta};
-    use gnosis_vpn_ipc::Balance;
 
     fn up_in(phase: Phase) -> Up {
         let mut up = Up::new(Destination::new(
@@ -1578,16 +1577,9 @@ mod connect_step_tests {
     fn pix(phase: PixPhase) -> PixChunkStats {
         PixChunkStats {
             phase,
-            chunks_committed: 1,
-            chunks_paid: 0,
-            chunks_failed: 0,
             chunk_bytes: 900,
             bytes_bought: 900,
-            cost: Balance::from_wei(900),
-            bytes_spent: None,
             bytes_left: None,
-            bytes_received: None,
-            empty_in: None,
         }
     }
 

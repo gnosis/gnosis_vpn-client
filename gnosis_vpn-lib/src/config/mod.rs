@@ -88,7 +88,6 @@ impl Config {
             probe: None,
             pix_chunk_bytes: None,
             pix_price_per_byte: crate::wire::wxhopr(self.pix_strategy.price_per_byte),
-            probing: None,
             recent: vec![],
             mode: self.mode,
             bootstrap_available: self.bootstrap.is_some(),
