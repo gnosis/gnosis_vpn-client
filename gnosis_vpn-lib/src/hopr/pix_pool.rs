@@ -1,3 +1,5 @@
+use edgli::hopr_lib::api::types::internal::protocol::HoprPseudonym;
+
 use crate::balance::{Balance, WxHOPR};
 
 use super::HoprError;
@@ -9,6 +11,8 @@ pub struct PixPool {
     float: edgli::PixFloatHandle,
     #[cfg(feature = "pix-curvy")]
     hold: edgli::PixDepositHold,
+    #[cfg(feature = "pix-curvy")]
+    cancel: edgli::PixDepositCancel,
     #[cfg(feature = "pix-curvy")]
     reserve: edgli::SafeReserve,
     // `pix-test` pays straight from the Safe, so it never has a pool to construct.
@@ -23,9 +27,11 @@ impl PixPool {
             .pix_float
             .clone()
             .zip(reactor.pix_deposits.clone())
-            .map(|(float, hold)| Self {
+            .zip(reactor.pix_deposit_cancel.clone())
+            .map(|((float, hold), cancel)| Self {
                 float,
                 hold,
+                cancel,
                 reserve: reactor.safe_reserve.clone(),
             });
         #[cfg(not(feature = "pix-curvy"))]
@@ -50,12 +56,15 @@ impl PixPool {
         }
     }
 
-    /// Fails the held deposits without paying them: the only session that pays, the main one, has closed.
-    pub fn drop_held_deposits(&self) {
+    /// Queued and retrying deposits of the session are dropped; an attempt already submitted still completes.
+    pub fn cancel_session_deposits(&self, session: HoprPseudonym) {
         #[cfg(feature = "pix-curvy")]
-        self.hold.drop_held_deposits();
+        self.cancel.cancel_session(session);
         #[cfg(not(feature = "pix-curvy"))]
-        match self.never {}
+        {
+            let _ = session;
+            match self.never {}
+        }
     }
 
     pub async fn balance(&self) -> Result<Balance<WxHOPR>, HoprError> {
