@@ -7,7 +7,7 @@ mod workflow;
 
 use anyhow::Result;
 use clap::Parser;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 fn main() {
     let env_filter = match tracing_subscriber::EnvFilter::try_from_default_env() {
@@ -49,7 +49,19 @@ fn main() {
 /// Entry point for the asynchronous system test workflow.
 async fn main_inner() -> Result<()> {
     let cli = cli::Cli::parse();
-    let wf = workflow::SystemTestWorkflow::new(cli).await?;
+    let summary_file = cli.shared.summary_file.clone();
+    let wf = match workflow::SystemTestWorkflow::new(cli).await {
+        Ok(wf) => wf,
+        Err(error) => {
+            let outcome = Err(error);
+            if let Some(path) = &summary_file
+                && let Err(error) = summary::JobSummary::default().append_to(path, &outcome)
+            {
+                warn!(%error, path = %path.display(), "cannot write the job summary");
+            }
+            return outcome;
+        }
+    };
 
     wf.run().await
 }
