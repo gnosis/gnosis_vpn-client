@@ -1721,7 +1721,14 @@ impl Core {
             return;
         }
         if !self.refuel_reaches_cow(false) {
-            tracing::info!("gas empty - refuel waits for the tunnel");
+            // Without gas this node never runs, so no tunnel will come up for the refuel to wait for.
+            if matches!(self.phase, Phase::Starting { .. } | Phase::HoprSyncing) && !self.killswitch_armed {
+                tracing::warn!(
+                    "gas empty before the first connection - `gnosis_vpn-ctl refuel --force` refuels outside the tunnel"
+                );
+            } else {
+                tracing::info!("gas empty - refuel waits for the tunnel");
+            }
             return;
         }
         let Some(safe_address) = self.refuel_safe else {
