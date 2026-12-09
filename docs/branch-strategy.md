@@ -14,8 +14,8 @@ resolution graph. Its last release is 0.98.1 (installer 0.97.1, the final v4 sta
 backport/forwardport automation between the two branches is gone.
 
 `pr.yml` picks the CI network via `SYSTEM_TEST_NETWORK`, which selects the non-secret fixture in
-`gnosis_vpn-system_tests/networks/<network>/` — blokli endpoint and the client config carrying that network's
-destinations. The safe/module pair is resolved on chain from the identity at startup. Only the hoprd keystore and its
+`gnosis_vpn-system_tests/networks/<network>/` — blokli endpoint and the client config users run on that network.
+The safe/module pair is resolved on chain from the identity at startup. Only the hoprd keystore and its
 password remain repository secrets, suffixed per network (`SYSTEM_TEST_HOPRD_ID_PIZ_PALU_PROD` and its `_PASSWORD_`
 pair).
 

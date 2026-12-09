@@ -53,9 +53,7 @@ impl SystemTestWorkflow {
     pub async fn run(self) -> Result<()> {
         self.ensure_daemon_ready().await?;
 
-        if self.cli.shared.expect_discovery {
-            self.verify_exit_discovery().await?;
-        }
+        self.verify_exit_discovery().await?;
 
         let readiness = self
             .client
@@ -93,9 +91,7 @@ impl SystemTestWorkflow {
             None => info!("no additional commands to run"),
         };
 
-        if self.cli.shared.expect_pix {
-            self.verify_pix_funded(&destination).await?;
-        }
+        self.verify_pix_funded(&destination).await?;
 
         self.close_connection(DISCONNECTION_TIMEOUT).await?;
         self.client.stop().await?;

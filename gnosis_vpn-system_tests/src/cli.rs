@@ -46,18 +46,6 @@ pub struct SharedArgs {
         default_value = "gvpn-test"
     )]
     pub worker_user: String,
-
-    /// Destinations come from the exit registry; at least one must be discovered and each must geolocate.
-    #[arg(
-        long = "expectDiscovery",
-        env = "SYSTEM_TEST_EXPECT_DISCOVERY",
-        default_value_t = false
-    )]
-    pub expect_discovery: bool,
-
-    /// Exits sell PIX chunks; the connection must pay for one.
-    #[arg(long = "expectPix", env = "SYSTEM_TEST_EXPECT_PIX", default_value_t = false)]
-    pub expect_pix: bool,
 }
 
 #[derive(Debug, Clone, Copy, Args)]
