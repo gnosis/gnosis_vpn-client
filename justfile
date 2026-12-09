@@ -155,5 +155,11 @@ system-tests test_binary="gnosis_vpn-system_tests":
     sudo chown -R "${worker_user}:${worker_user}" "${worker_home}"
     sudo chmod 0755 "${worker_binary}" "${ctl_binary}"
 
+    # sudo drops the environment, so GitHub's summary path goes in as an argument
+    summary_args=()
+    if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+        summary_args=(--summaryFile "${GITHUB_STEP_SUMMARY}")
+    fi
+
     # Run the test binary with the appropriate environment variables
-    sudo CARGO_BIN_EXE_GNOSIS_VPN_ROOT="${SYSTEM_TEST_ROOT_BINARY}" CARGO_BIN_EXE_GNOSIS_VPN_CTL="${ctl_binary}" SYSTEM_TEST_WORKER_USER="${worker_user}" GNOSISVPN_WORKER_BINARY="${worker_binary}" RUST_LOG="debug" {{ test_binary }} --blokliUrl "${blokli_url}"
+    sudo CARGO_BIN_EXE_GNOSIS_VPN_ROOT="${SYSTEM_TEST_ROOT_BINARY}" CARGO_BIN_EXE_GNOSIS_VPN_CTL="${ctl_binary}" SYSTEM_TEST_WORKER_USER="${worker_user}" GNOSISVPN_WORKER_BINARY="${worker_binary}" RUST_LOG="debug" {{ test_binary }} --blokliUrl "${blokli_url}" "${summary_args[@]}"
