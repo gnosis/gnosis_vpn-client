@@ -12,6 +12,9 @@ pub enum Error {
     #[cfg(target_os = "linux")]
     #[error(transparent)]
     Rtnetlink(#[from] rtnetlink::Error),
+    #[cfg(target_os = "macos")]
+    #[error("cannot read the routing table: {0}")]
+    Netstat(#[from] crate::shell_command_ext::Error),
 }
 
 #[cfg(target_os = "linux")]
@@ -138,16 +141,25 @@ mod linux {
 
 #[cfg(target_os = "macos")]
 mod macos {
+    use std::collections::HashSet;
     use std::net::IpAddr;
 
-    use super::Error;
+    use tokio::process::Command;
 
-    /// Names of the up `utun` devices besides `own` that carry a routable address.
+    use super::Error;
+    use crate::shell_command_ext::{Logs, ShellCommandExt};
+
+    /// Names of the up `utun` devices besides `own` that carry a routable IPv4 address or a default route.
     pub(crate) async fn active_tunnels(own: &str) -> Result<Vec<String>, Error> {
+        let routes = Command::new("netstat").arg("-rn").run_stdout(Logs::Suppress).await?;
+        let default_route_devices = default_route_devices(&routes);
         let tunnels = pnet_datalink::interfaces()
             .into_iter()
             .filter(|link| link.is_up() && is_foreign_tunnel(&link.name, own))
-            .filter(|link| link.ips.iter().any(|network| is_routable(network.ip())))
+            .filter(|link| {
+                let has_ipv4 = link.ips.iter().any(|network| is_routable_ipv4(network.ip()));
+                has_ipv4 || default_route_devices.contains(link.name.as_str())
+            })
             .map(|link| link.name)
             .collect();
         Ok(tunnels)
@@ -157,26 +169,71 @@ mod macos {
         name.starts_with("utun") && name != own
     }
 
-    // The system keeps utun0-3 up with only link-local IPv6 for its own services.
-    fn is_routable(ip: IpAddr) -> bool {
-        let is_link_local = match ip {
-            IpAddr::V4(v4) => v4.is_link_local(),
-            IpAddr::V6(v6) => v6.is_unicast_link_local(),
-        };
-        !is_link_local && !ip.is_loopback() && !ip.is_unspecified()
+    // macOS services keep utuns up with link-local or ULA IPv6 that route nothing; a VPN has IPv4 or takes the default route.
+    fn is_routable_ipv4(ip: IpAddr) -> bool {
+        match ip {
+            IpAddr::V4(v4) => !v4.is_link_local() && !v4.is_loopback() && !v4.is_unspecified(),
+            IpAddr::V6(_) => false,
+        }
+    }
+
+    /// Devices of the default or split-default routes in `netstat -rn` output, both families.
+    fn default_route_devices(netstat: &str) -> HashSet<&str> {
+        const DEFAULT_DESTINATIONS: [&str; 5] = ["default", "0/1", "128.0/1", "::/1", "8000::/1"];
+        netstat
+            .lines()
+            .filter_map(|line| {
+                let tokens: Vec<&str> = line.split_whitespace().collect();
+                let [destination, _gateway, _flags, netif, ..] = tokens[..] else {
+                    return None;
+                };
+                DEFAULT_DESTINATIONS.contains(&destination).then_some(netif)
+            })
+            .collect()
     }
 
     #[cfg(test)]
     mod tests {
         use super::*;
 
+        const NETSTAT: &str = "\
+Routing tables
+
+Internet:
+Destination        Gateway            Flags               Netif Expire
+default            192.168.1.254      UGScg                 en4
+0/1                10.64.0.1          UGScg               utun7
+10.64.0.1          10.64.0.2          UH                  utun7
+128.0/1            10.64.0.1          UGSc                utun7
+
+Internet6:
+Destination                             Gateway                                 Flags               Netif Expire
+default                                 fe80::3a07:16ff:fecb:4ad5%en4           UGcg                  en4
+::/1                                    fd00::1                                 UGSc                utun9
+fd71::/64                               link#21                                 UCS                 utun4
+8000::/1                                fd00::1                                 UGSc                utun9
+";
+
         #[test]
-        fn a_utun_with_a_routable_address_besides_ours_is_another_vpn() {
+        fn a_utun_besides_ours_is_foreign() {
             assert!(is_foreign_tunnel("utun5", "utun8"));
             assert!(!is_foreign_tunnel("utun8", "utun8"));
             assert!(!is_foreign_tunnel("en0", "utun8"));
-            assert!(is_routable("100.101.102.103".parse().expect("ip")));
-            assert!(!is_routable("fe80::1".parse().expect("ip")));
+        }
+
+        #[test]
+        fn only_a_routable_ipv4_address_marks_a_vpn() {
+            assert!(is_routable_ipv4("100.101.102.103".parse().expect("ip")));
+            assert!(!is_routable_ipv4("169.254.1.1".parse().expect("ip")));
+            assert!(!is_routable_ipv4("fd71::1".parse().expect("ip")));
+            assert!(!is_routable_ipv4("2a01:e0a::1".parse().expect("ip")));
+        }
+
+        #[test]
+        fn split_default_routes_of_either_family_mark_their_device() {
+            let devices = default_route_devices(NETSTAT);
+
+            assert_eq!(devices, HashSet::from(["en4", "utun7", "utun9"]));
         }
     }
 }
