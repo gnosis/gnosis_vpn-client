@@ -48,6 +48,7 @@ pub struct SpawnParams {
     blokli_url: Url,
     /// Set while root's killswitch blocks DNS: the address the previous worker used.
     pinned_blokli_ip: Option<Ipv4Addr>,
+    cow_api_url: Url,
     /// Set while root's killswitch blocks DNS: what announced peer hostnames resolved to for the previous worker.
     pinned_peer_hosts: BTreeMap<String, Vec<Ipv4Addr>>,
     user_dirs: UserDirs,
@@ -62,6 +63,7 @@ pub struct WorkerParams {
     blokli_ip: Ipv4Addr,
     /// The killswitch was armed when this worker spawned, so DNS stays blocked.
     spawned_armed: bool,
+    cow_api_url: Url,
     pinned_peer_hosts: BTreeMap<String, Vec<Ipv4Addr>>,
     user_dirs: UserDirs,
     /// Blokli's `chainInfo.network`; it keys identity, safe cache and PIX state.
@@ -97,12 +99,19 @@ pub struct AllowFlags {
 }
 
 impl SpawnParams {
-    pub fn new(allow: AllowFlags, blokli_url: Url, pinned_blokli_ip: Option<Ipv4Addr>, user_dirs: UserDirs) -> Self {
+    pub fn new(
+        allow: AllowFlags,
+        blokli_url: Url,
+        pinned_blokli_ip: Option<Ipv4Addr>,
+        cow_api_url: Url,
+        user_dirs: UserDirs,
+    ) -> Self {
         Self {
             allow_insecure: allow.insecure,
             allow_experimental: allow.experimental,
             blokli_url,
             pinned_blokli_ip,
+            cow_api_url,
             pinned_peer_hosts: BTreeMap::new(),
             user_dirs,
         }
@@ -176,6 +185,7 @@ impl WorkerParams {
             allow_experimental,
             blokli_url,
             pinned_blokli_ip,
+            cow_api_url,
             pinned_peer_hosts,
             user_dirs,
         } = spawn;
@@ -185,6 +195,7 @@ impl WorkerParams {
             blokli_url,
             blokli_ip,
             spawned_armed: pinned_blokli_ip.is_some(),
+            cow_api_url,
             pinned_peer_hosts,
             user_dirs,
             network,
@@ -300,6 +311,10 @@ impl WorkerParams {
         self.blokli_url.clone()
     }
 
+    pub fn cow_api_url(&self) -> Url {
+        self.cow_api_url.clone()
+    }
+
     /// The address edgli's clients are built with; root exempts it from the killswitch and routes it via the WAN.
     pub fn blokli_ip(&self) -> Ipv4Addr {
         self.blokli_ip
@@ -409,7 +424,13 @@ mod tests {
     const BLOKLI_IP: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 7);
 
     fn spawn(blokli_url: Url, user_dirs: UserDirs) -> SpawnParams {
-        SpawnParams::new(AllowFlags::default(), blokli_url, Some(BLOKLI_IP), user_dirs)
+        SpawnParams::new(
+            AllowFlags::default(),
+            blokli_url,
+            Some(BLOKLI_IP),
+            crate::hopr::DEFAULT_COW_API_URL.parse().unwrap(),
+            user_dirs,
+        )
     }
 
     fn params(blokli_url: Url) -> WorkerParams {

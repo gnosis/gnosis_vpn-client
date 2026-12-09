@@ -114,6 +114,12 @@ sudo apparmor_parser -r /etc/apparmor.d/wg-quick`
 - `GNOSISVPN_WORKER_BINARY` / `--worker-binary`: the worker binary to spawn.
   Defaults to `./gnosis_vpn-worker`.
 
+### CoW Protocol orderbook
+
+`GNOSISVPN_COW_API_URL` (or `--cow-api-url`) sets the CoW Protocol orderbook the
+gasless xDAI refuel talks to. Defaults to `https://api.cow.fi/xdai/api/v1`; point
+it at `https://barn.api.cow.fi/xdai/api/v1` for CoW's staging orderbook.
+
 ## Testing
 
 ### Unit tests

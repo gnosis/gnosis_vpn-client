@@ -133,6 +133,7 @@ fn respond(request: Request, run_mode: RunMode) -> Response {
         Request::QuickProbe { .. } => Response::QuickProbe(QuickProbeResponse::DestinationNotFound),
         Request::ProbingBoost => Response::ProbingBoost,
         Request::FundPixPool { .. } => Response::FundPixPool(FundPixPoolResponse::NotReady),
+        Request::Refuel { .. } => Response::Refuel(RefuelResponse::NotReady),
         Request::TrafficInterfaces => Response::TrafficInterfaces(vec![]),
         Request::TrafficStart(request) => Response::TrafficStart(traffic::StartReply::Failed {
             reason: format!("Interface {} is not available", request.interface_id),

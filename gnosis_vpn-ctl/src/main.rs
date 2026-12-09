@@ -177,6 +177,26 @@ fn pretty_print(resp: &Response) {
         Response::FundPixPool(ipc::FundPixPoolResponse::Failed { reason }) => {
             eprintln!("Funding the PIX pool failed: {reason}");
         }
+        Response::Refuel(ipc::RefuelResponse::Started) => {
+            println!("Gas refuel started - it trades only while node xDAI is below the refuel target; check `balance`");
+        }
+        Response::Refuel(ipc::RefuelResponse::Disabled) => {
+            eprintln!("Gas refuel is switched off - set `enabled = true` in the [refuel] config section");
+        }
+        Response::Refuel(ipc::RefuelResponse::NotReady) => {
+            eprintln!("No Safe confirmed on chain yet - retry once the node has its Safe");
+        }
+        Response::Refuel(ipc::RefuelResponse::AlreadyRunning) => {
+            eprintln!("A gas refuel is already running - check `balance` for the node's xDAI");
+        }
+        Response::Refuel(ipc::RefuelResponse::NotConnected) => {
+            eprintln!("Gas refuel waits for the VPN connection - use `refuel --force` to run it without one");
+        }
+        Response::Refuel(ipc::RefuelResponse::KillswitchArmed) => {
+            eprintln!(
+                "The killswitch blocks the refuel until the VPN is connected - retry then, or `disconnect` first"
+            );
+        }
         Response::QuickProbe(
             res @ (ipc::QuickProbeResponse::Checking { .. } | ipc::QuickProbeResponse::AlreadyChecking { .. }),
         ) => {
@@ -504,6 +524,8 @@ fn determine_exitcode(resp: &Response) -> ExitCode {
         Response::FundPixPool(ipc::FundPixPoolResponse::NotReady) => exitcode::UNAVAILABLE,
         Response::FundPixPool(ipc::FundPixPoolResponse::AlreadyFunding) => exitcode::UNAVAILABLE,
         Response::FundPixPool(ipc::FundPixPoolResponse::Failed { .. }) => exitcode::SOFTWARE,
+        Response::Refuel(ipc::RefuelResponse::Started) => exitcode::OK,
+        Response::Refuel(..) => exitcode::UNAVAILABLE,
         Response::Status(..) => exitcode::OK,
         Response::Balance(ipc::BalanceResponse::Available(..)) => exitcode::OK,
         Response::Balance(ipc::BalanceResponse::Unavailable { .. }) => exitcode::SOFTWARE,

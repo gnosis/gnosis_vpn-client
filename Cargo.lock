@@ -3709,11 +3709,12 @@ dependencies = [
 [[package]]
 name = "edgli"
 version = "5.4.0"
-source = "git+https://github.com/hoprnet/edge-client.git?branch=main#758a5a406b3df1e72cb585eb63c6b8593473e6d9"
+source = "git+https://github.com/hoprnet/edge-client.git?branch=main#8f6ace5c7d61101313224aa0e75685b51d802372"
 dependencies = [
  "anyhow",
  "async-signal",
  "async-trait",
+ "backon",
  "blokli-client",
  "bytesize",
  "cfg-if",
