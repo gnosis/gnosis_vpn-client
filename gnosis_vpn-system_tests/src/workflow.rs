@@ -58,9 +58,18 @@ impl SystemTestWorkflow {
         let Some(path) = &self.cli.shared.summary_file else {
             return outcome;
         };
+        // A run that failed early still reports what it held and paid.
         let has_end_funds = summary.end.is_some();
         if !has_end_funds && let Ok(balances) = self.client.balance().await {
-            summary.end = Some(Funds::from_balances(&balances));
+            // Nothing is spent before the funding check, so without a start this read is the start.
+            if summary.start.is_none() {
+                summary.record_start(&balances);
+            } else {
+                summary.end = Some(Funds::from_balances(&balances));
+            }
+        }
+        if summary.pix.is_none() {
+            summary.pix = self.client.pix_counters().await.ok().flatten();
         }
         if let Err(error) = summary.append_to(path, &outcome) {
             warn!(%error, path = %path.display(), "cannot write the job summary");
@@ -181,7 +190,7 @@ impl SystemTestWorkflow {
             .inspect_err(|error| warn!(%error, "no pix counters"))
             .ok()
             .flatten();
-        summary.pix_cost = counters.as_ref().map(|c| c.cost);
+        summary.pix = counters.clone();
 
         let mut report = ReportTable::new(
             "destination",

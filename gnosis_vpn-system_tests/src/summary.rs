@@ -1,6 +1,6 @@
 use std::{fmt::Write, io::Write as _, path::Path};
 
-use gnosis_vpn_ipc::{Address, Balance, Balances, WxHopr, XDai};
+use gnosis_vpn_ipc::{Address, Balance, Balances, PixCounters, WxHopr, XDai};
 
 const EXPLORER: &str = "https://gnosisscan.io/address";
 
@@ -9,7 +9,8 @@ const EXPLORER: &str = "https://gnosisscan.io/address";
 pub struct Funds {
     pub node_xdai: Balance<XDai>,
     pub safe: Balance<WxHopr>,
-    pub pix_pool: Balance<WxHopr>,
+    /// None when the worker could not read the pool.
+    pub pix_pool: Option<Balance<WxHopr>>,
     pub channels: Balance<WxHopr>,
 }
 
@@ -18,13 +19,14 @@ impl Funds {
         Self {
             node_xdai: balances.node,
             safe: balances.safe,
-            pix_pool: balances.pix_pool.unwrap_or_default(),
+            pix_pool: balances.pix_pool,
             channels: balances.channels_out.iter().map(|channel| channel.balance).sum(),
         }
     }
 
-    fn wxhopr(&self) -> Balance<WxHopr> {
-        [self.safe, self.pix_pool, self.channels].into_iter().sum()
+    fn wxhopr(&self) -> Option<Balance<WxHopr>> {
+        self.pix_pool
+            .map(|pool| [self.safe, pool, self.channels].into_iter().sum())
     }
 }
 
@@ -41,7 +43,7 @@ pub struct JobSummary {
     pub safe: Option<Address>,
     pub start: Option<Funds>,
     pub end: Option<Funds>,
-    pub pix_cost: Option<Balance<WxHopr>>,
+    pub pix: Option<PixCounters>,
 }
 
 impl JobSummary {
@@ -78,20 +80,29 @@ impl JobSummary {
 
         out.push_str("### Funds\n\n| | start | end | change |\n| --- | --- | --- | --- |\n");
         let end = self.end;
-        write_funds_row(&mut out, "node gas", start.node_xdai, end.map(|e| e.node_xdai));
-        write_funds_row(&mut out, "Safe", start.safe, end.map(|e| e.safe));
-        write_funds_row(&mut out, "PIX pool", start.pix_pool, end.map(|e| e.pix_pool));
-        write_funds_row(&mut out, "channel stakes", start.channels, end.map(|e| e.channels));
-        write_funds_row(&mut out, "wxHOPR total", start.wxhopr(), end.map(|e| e.wxhopr()));
+        write_funds_row(&mut out, "node gas", Some(start.node_xdai), end.map(|e| e.node_xdai));
+        write_funds_row(&mut out, "Safe", Some(start.safe), end.map(|e| e.safe));
+        write_funds_row(&mut out, "PIX pool", start.pix_pool, end.and_then(|e| e.pix_pool));
+        write_funds_row(
+            &mut out,
+            "channel stakes",
+            Some(start.channels),
+            end.map(|e| e.channels),
+        );
+        write_funds_row(&mut out, "wxHOPR total", start.wxhopr(), end.and_then(|e| e.wxhopr()));
         out.push('\n');
 
-        if let Some(cost) = self.pix_cost {
-            let _ = writeln!(out, "PIX chunks paid this run: {cost}\n");
+        if let Some(pix) = &self.pix {
+            let _ = writeln!(
+                out,
+                "PIX chunks: {} committed, {} paid, {} failed (cost of committed chunks: {})\n",
+                pix.chunks_committed, pix.chunks_paid, pix.chunks_failed, pix.cost
+            );
         }
 
-        let runs_left = match end.and_then(|end| runs_left(&start, &end)) {
-            Some(left) => format!("at most {} more runs, {} runs out first", left.runs, left.limited_by),
-            None => "unknown, this run spent nothing measurable".to_string(),
+        let runs_left = match end {
+            None => "unknown, no end figures".to_string(),
+            Some(end) => describe_runs_left(&start, &end),
         };
         // Spend lags (tickets redeem later, pool top-ups move Safe funds), so one run's delta is only a rough rate.
         let _ = writeln!(out, "**Runs left:** {runs_left} (from this run's spend).");
@@ -109,11 +120,11 @@ fn address_link(address: Option<Address>) -> String {
 fn write_funds_row<C: gnosis_vpn_ipc::Currency>(
     out: &mut String,
     label: &str,
-    start: Balance<C>,
+    start: Option<Balance<C>>,
     end: Option<Balance<C>>,
 ) {
-    let Some(end) = end else {
-        let _ = writeln!(out, "| {label} | {start} | - | - |");
+    let (Some(start), Some(end)) = (start, end) else {
+        let _ = writeln!(out, "| {label} | {} | {} | - |", figure(start), figure(end));
         return;
     };
     let change = if end.wei() == start.wei() {
@@ -126,9 +137,28 @@ fn write_funds_row<C: gnosis_vpn_ipc::Currency>(
     let _ = writeln!(out, "| {label} | {start} | {end} | {change} |");
 }
 
+fn figure<C: gnosis_vpn_ipc::Currency>(balance: Option<Balance<C>>) -> String {
+    match balance {
+        Some(balance) => balance.to_string(),
+        None => "not read".to_string(),
+    }
+}
+
+fn describe_runs_left(start: &Funds, end: &Funds) -> String {
+    // An xDAI-only estimate would wrongly name xDAI as the limit.
+    let pool_known = start.pix_pool.is_some() && end.pix_pool.is_some();
+    if !pool_known {
+        return "unknown, PIX pool not read".to_string();
+    }
+    match runs_left(start, end) {
+        Some(left) => format!("at most {} more runs, {} runs out first", left.runs, left.limited_by),
+        None => "unknown, this run spent nothing measurable".to_string(),
+    }
+}
+
 /// Runs the remaining funds cover at this run's spend; none when nothing was spent.
 fn runs_left(start: &Funds, end: &Funds) -> Option<RunsLeft> {
-    let by_wxhopr = runs_covered(start.wxhopr().wei(), end.wxhopr().wei()).map(|runs| RunsLeft {
+    let by_wxhopr = runs_covered(start.wxhopr()?.wei(), end.wxhopr()?.wei()).map(|runs| RunsLeft {
         runs,
         limited_by: "wxHOPR",
     });
@@ -155,7 +185,7 @@ mod tests {
         Funds {
             node_xdai: Balance::from_wei(node_xdai),
             safe: Balance::from_wei(safe),
-            pix_pool: Balance::from_wei(pix_pool),
+            pix_pool: Some(Balance::from_wei(pix_pool)),
             channels: Balance::zero(),
         }
     }
@@ -179,6 +209,16 @@ mod tests {
         let start = funds(100, 50, 0);
         let end = funds(100, 10, 40);
         assert_eq!(runs_left(&start, &end), None);
+    }
+
+    #[test]
+    fn an_unread_pool_gives_no_runs_left() {
+        let start = funds(100, 50, 40);
+        let end = Funds {
+            pix_pool: None,
+            ..funds(90, 50, 40)
+        };
+        assert_eq!(describe_runs_left(&start, &end), "unknown, PIX pool not read");
     }
 
     #[test]
