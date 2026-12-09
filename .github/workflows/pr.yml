@@ -138,9 +138,9 @@ jobs:
       - name: Run the system test
         env:
           # Both secret names must exist: a missing one yields '' and falls through to the other network
-          SYSTEM_TEST_NETWORK: "${{ startsWith(github.event.merge_group.base_ref, 'refs/heads/release/') && 'jura-dev' || 'piz-palu-dev' }}"
-          SYSTEM_TEST_HOPRD_ID: "${{ startsWith(github.event.merge_group.base_ref, 'refs/heads/release/') && secrets.SYSTEM_TEST_HOPRD_ID_JURA_DEV || secrets.SYSTEM_TEST_HOPRD_ID_PIZ_PALU_DEV }}"
-          SYSTEM_TEST_HOPRD_ID_PASSWORD: "${{ startsWith(github.event.merge_group.base_ref, 'refs/heads/release/') && secrets.SYSTEM_TEST_HOPRD_ID_PASSWORD_JURA_DEV || secrets.SYSTEM_TEST_HOPRD_ID_PASSWORD_PIZ_PALU_DEV }}"
+          SYSTEM_TEST_NETWORK: "${{ startsWith(github.event.merge_group.base_ref, 'refs/heads/release/') && 'jura-dev' || 'piz-palu-prod' }}"
+          SYSTEM_TEST_HOPRD_ID: "${{ startsWith(github.event.merge_group.base_ref, 'refs/heads/release/') && secrets.SYSTEM_TEST_HOPRD_ID_JURA_DEV || secrets.SYSTEM_TEST_HOPRD_ID_PIZ_PALU_PROD }}"
+          SYSTEM_TEST_HOPRD_ID_PASSWORD: "${{ startsWith(github.event.merge_group.base_ref, 'refs/heads/release/') && secrets.SYSTEM_TEST_HOPRD_ID_PASSWORD_JURA_DEV || secrets.SYSTEM_TEST_HOPRD_ID_PASSWORD_PIZ_PALU_PROD }}"
           SYSTEM_TEST_WORKER_BINARY: ${{ github.workspace }}/result-release/bin/gnosis_vpn-worker
           SYSTEM_TEST_ROOT_BINARY: ${{ github.workspace }}/result-release/bin/gnosis_vpn-root
           SYSTEM_TEST_CTL_BINARY: ${{ github.workspace }}/result-release/bin/gnosis_vpn-ctl
