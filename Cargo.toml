@@ -25,6 +25,7 @@ edgli = { git = "https://github.com/hoprnet/edge-client.git", branch = "main", d
   # feature listed on a workspace dependency cannot be switched off by a member. Every crate
   # forwards one, `pix-curvy` by default; see the `pix-test` build in nix/gnosisvpn.nix.
   "blokli",
+  "cowswap",
   "pix",
   "runtime-tokio",
   "state-dump",

@@ -1,9 +1,9 @@
 default:
     just --list
 
-# run root binary locally with a config file and Blokli URL
+# run root binary locally with a config file and Blokli URL; GNOSISVPN_COW_API_URL overrides the CoW orderbook (e.g. staging)
 run-local config_file blokli_url binary="./target/release/gnosis_vpn-root" worker_binary="./target/release/gnosis_vpn-worker" rust_log="info":
-    sudo RUST_LOG="{{ rust_log }}" "{{ binary }}" --config-path "{{ config_file }}" --hopr-blokli-url "{{ blokli_url }}" --worker-binary "{{ worker_binary }}"
+    sudo --preserve-env=GNOSISVPN_COW_API_URL RUST_LOG="{{ rust_log }}" "{{ binary }}" --config-path "{{ config_file }}" --hopr-blokli-url "{{ blokli_url }}" --worker-binary "{{ worker_binary }}"
 
 # build static linux binary (x86_64)
 build:
@@ -52,6 +52,7 @@ docker-run:
         --env RUST_LOG="${RUST_LOG:-info}" \
         --env GNOSISVPN_CONFIG_PATH=/config/client.toml \
         --env GNOSISVPN_HOPR_BLOKLI_URL="${blokli_url}" \
+        --env GNOSISVPN_COW_API_URL \
         --volume "${config_dir}:/config:ro" \
         "${identity_mount[@]}" \
         --cap-add=NET_ADMIN \

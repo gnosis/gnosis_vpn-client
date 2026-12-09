@@ -1,6 +1,7 @@
 use backon::{BackoffBuilder, ExponentialBackoff, ExponentialBuilder};
 use edgli::EdgliInitState;
 use edgli::blokli::IncentiveOperations;
+use edgli::cowswap;
 use edgli::hopr_lib::api::types::internal::protocol::HoprPseudonym;
 use edgli::hopr_lib::api::types::primitive::prelude::ToHex;
 use edgli::hopr_lib::builder::Keypair;
@@ -130,6 +131,17 @@ pub struct Core {
 
     // runtime data
     phase: Phase,
+    refuel: RefuelState,
+    /// Known before the node runs, so the refuel can fund a node that cannot start without gas.
+    /// Only a Safe the chain confirmed, as the node EOA signs orders in its name.
+    refuel_safe: Option<Address>,
+    /// The chain named another Safe than the cached one the node start is already past aborting on.
+    refuel_safe_denied: bool,
+    /// A permanent failure is a verdict on the Safe that got it, not on its replacement.
+    refuel_disabled_safe: Option<Address>,
+    cancel_refuel: CancellationToken,
+    /// Numbers the attempt whose result counts; a cancelled one may already have queued its own.
+    refuel_attempt: u64,
     incentive_operations: Option<Arc<dyn IncentiveOperations>>,
     /// Dropping it stops the watch task.
     ticket_params: Option<edgli::TicketParamsWatcher>,
@@ -318,6 +330,12 @@ impl Core {
 
             // runtime data
             phase: Phase::Initial { issue: None },
+            refuel: RefuelState::Idle,
+            refuel_safe: None,
+            refuel_safe_denied: false,
+            refuel_disabled_safe: None,
+            cancel_refuel: cancel_on_shutdown.child_token(),
+            refuel_attempt: 0,
             hopr: None,
             hopr_runner: None,
             incentive_operations: None,
@@ -429,6 +447,7 @@ impl Core {
                     self.sync_root_probe_hold().await;
                     self.sync_network_probing();
                     self.sync_pix_deposit_hold();
+                    self.sync_refuel_reach();
                     self.sync_other_vpn_watch(&results_sender);
                 }
 
@@ -440,6 +459,7 @@ impl Core {
                     self.sync_root_probe_hold().await;
                     self.sync_network_probing();
                     self.sync_pix_deposit_hold();
+                    self.sync_refuel_reach();
                     self.sync_other_vpn_watch(&results_sender);
                 }
 
@@ -729,6 +749,10 @@ impl Core {
 
                     WorkerCommand::FundPixPool { amount } => self.spawn_fund_pix_pool(amount, resp),
 
+                    WorkerCommand::Refuel { force } => {
+                        let _ = resp.send(Response::Refuel(self.refuel_on_request(force, results_sender)));
+                    }
+
                     WorkerCommand::Balance => {
                         let _ = resp.send(Response::Balance(self.balance_response()));
                     }
@@ -848,6 +872,7 @@ impl Core {
             Results::Balances { res } => match res {
                 Ok(balances) => {
                     tracing::info!(%balances, "received balances from hopr");
+                    self.trigger_refuel(balances.node_xdai, results_sender);
                     self.balances = Some(balances);
                     // Re-read while the channel list loads, so the first released balances see it.
                     let next_read = if self.channel_settle.is_settled(Instant::now()) {
@@ -876,6 +901,7 @@ impl Core {
                 self.on_results_cached_safe_checked(chain_safe, results_sender).await
             }
             Results::DeploySafe { res } => self.on_results_deploy_safe(res, results_sender).await,
+            Results::Refuel { safe, attempt, res } => self.on_results_refuel(safe, attempt, res),
 
             Results::PersistSafe { res, safe_module } => match res {
                 Ok(()) => {
@@ -894,6 +920,7 @@ impl Core {
                 match res {
                     Ok(hopr) => {
                         tracing::info!("hopr runner started successfully");
+                        self.adopt_unchecked_safe_for_refuel(results_sender);
                         self.phase = Phase::HoprSyncing;
                         self.hopr = Some(Arc::new(hopr));
                         self.spawn_node_wxhopr_withdraw_runner(results_sender, Duration::ZERO);
@@ -1541,6 +1568,17 @@ impl Core {
                 };
                 self.spawn_node_balance_runner(results_sender, Duration::from_secs(10));
             }
+            // hopr-lib refuses to start an unfunded node, so the running node's balances tick never comes.
+            (res, Phase::Starting { .. } | Phase::HoprSyncing) => {
+                match res {
+                    Ok(presafe) => self.trigger_refuel(presafe.node_xdai, results_sender),
+                    Err(err) => tracing::warn!(?err, "failed to read node xDAI while starting - retrying"),
+                }
+                // Replaced so a stale pre-Safe result cannot start a second chain.
+                self.cancel_presafe_queries.cancel();
+                self.cancel_presafe_queries = self.cancel_on_shutdown.child_token();
+                self.spawn_node_balance_runner(results_sender, Duration::from_secs(60));
+            }
             (res, phase) => {
                 tracing::warn!(?res, ?phase, "ignoring presafe node balance result in unexpected phase");
             }
@@ -1559,6 +1597,7 @@ impl Core {
                 self.cancel_presafe_queries = self.cancel_on_shutdown.child_token();
                 // start edge client with queried safe module
                 self.start_hopr_runner(safe_module.clone(), results_sender, Duration::ZERO);
+                self.watch_gas_for_refuel(&safe_module, results_sender);
                 // try persisting safe module to disk - might fail but we consider this non critical
                 self.spawn_store_safe(safe_module, results_sender, Duration::ZERO);
             }
@@ -1612,6 +1651,7 @@ impl Core {
                 tracing::info!(?safe_module, "deployed safe module");
                 // start edge client with new safe module
                 self.start_hopr_runner(safe_module.clone(), results_sender, Duration::ZERO);
+                self.watch_gas_for_refuel(&safe_module, results_sender);
                 // try persisting safe module to disk - might fail but we consider this non critical
                 self.spawn_store_safe(safe_module, results_sender, Duration::ZERO);
             }
@@ -1636,6 +1676,167 @@ impl Core {
                 tracing::warn!(?res, ?phase, "ignoring deploy safe result in unexpected phase");
             }
         }
+    }
+
+    fn on_results_refuel(&mut self, safe: Address, attempt: u64, res: Result<cowswap::Outcome, runner::Error>) {
+        if attempt != self.refuel_attempt {
+            tracing::debug!(%safe, ?res, "ignoring result of a cancelled refuel attempt");
+            return;
+        }
+        // Its verdict is about another Safe, e.g. a signature the replaced one rejects for good.
+        if self.refuel_safe != Some(safe) {
+            tracing::warn!(%safe, ?res, "ignoring refuel result for a replaced safe");
+            self.refuel = RefuelState::Idle;
+            return;
+        }
+        self.refuel = match res {
+            Ok(cowswap::Outcome::Filled { uid }) => {
+                tracing::info!(%uid, "refuel order filled - node xDAI topped up");
+                // A later drop below the line is a new need, not a retry; the cooldown only throttles failures.
+                RefuelState::Idle
+            }
+            Ok(cowswap::Outcome::AlreadyRefueled) => RefuelState::Idle,
+            Err(runner::Error::Refuel(err)) if err.is_permanent() => {
+                tracing::error!(%err, %safe, "refuel failed permanently - auto-refuel disabled for this safe until restart");
+                self.refuel_disabled_safe = Some(safe);
+                RefuelState::Disabled
+            }
+            Err(err) => {
+                tracing::warn!(%err, "refuel failed - next attempt after cooldown");
+                RefuelState::CoolingDown(Instant::now())
+            }
+        };
+    }
+
+    fn trigger_refuel(&mut self, node_xdai: balance::Balance<balance::XDai>, results_sender: &mpsc::Sender<Results>) {
+        let cfg = &self.config.refuel;
+        if !cfg.enabled || balance::gas_level(node_xdai) != balance::FundingLevel::Empty {
+            return;
+        }
+        if matches!(self.refuel, RefuelState::InFlight { .. } | RefuelState::Disabled) {
+            return;
+        }
+        if let Some(remaining) = self.refuel.cooldown_remaining(cfg.cooldown, Instant::now()) {
+            tracing::info!(%node_xdai, ?remaining, "gas empty - refuel cooling down after a failed attempt");
+            return;
+        }
+        if !self.refuel_reaches_cow(false) {
+            // Without gas this node never runs, so no tunnel will come up for the refuel to wait for.
+            if matches!(self.phase, Phase::Starting { .. } | Phase::HoprSyncing) && !self.killswitch_armed {
+                tracing::warn!(
+                    "gas empty before the first connection - `gnosis_vpn-ctl refuel --force` refuels outside the tunnel"
+                );
+            } else {
+                tracing::info!("gas empty - refuel waits for the tunnel");
+            }
+            return;
+        }
+        let Some(safe_address) = self.refuel_safe else {
+            return;
+        };
+        self.refuel = RefuelState::InFlight { forced: false };
+        self.refuel_attempt += 1;
+        tracing::info!(%node_xdai, "gas empty - refueling via cow protocol");
+        self.spawn_refuel_runner(safe_address, false, results_sender);
+    }
+
+    /// Asked for by hand, so neither the cooldown nor an earlier permanent failure holds it back.
+    fn refuel_on_request(&mut self, force: bool, results_sender: &mpsc::Sender<Results>) -> ipc::RefuelResponse {
+        if !self.config.refuel.enabled {
+            return ipc::RefuelResponse::Disabled;
+        }
+        if matches!(self.refuel, RefuelState::InFlight { .. }) {
+            return ipc::RefuelResponse::AlreadyRunning;
+        }
+        let Some(safe_address) = self.refuel_safe else {
+            return ipc::RefuelResponse::NotReady;
+        };
+        if !self.refuel_reaches_cow(force) {
+            return if force {
+                ipc::RefuelResponse::KillswitchArmed
+            } else {
+                ipc::RefuelResponse::NotConnected
+            };
+        }
+        self.refuel = RefuelState::InFlight { forced: force };
+        self.refuel_attempt += 1;
+        tracing::info!(force, "refueling via cow protocol on request");
+        self.spawn_refuel_runner(safe_address, true, results_sender);
+        ipc::RefuelResponse::Started
+    }
+
+    /// `forced` leaves only the armed killswitch in the way, which blocks the call anyway.
+    fn refuel_reaches_cow(&self, forced: bool) -> bool {
+        match (&self.phase, forced, self.config.refuel.only_when_connected) {
+            (Phase::Connected(_), ..) => true,
+            (_, true, _) => !self.killswitch_armed,
+            (_, false, true) => false,
+            (phase, false, false) => refuel_reaches_cow_directly(phase, self.killswitch_armed, self.target.is_some()),
+        }
+    }
+
+    fn sync_refuel_reach(&mut self) {
+        if let RefuelState::InFlight { forced } = self.refuel
+            && !self.refuel_reaches_cow(forced)
+        {
+            tracing::info!("refuel can no longer reach cow - attempt stopped until it can");
+            self.cancel_refuel_attempt();
+        }
+    }
+
+    /// Dropping the attempt abandons only its wait; the next one resumes the open order.
+    fn cancel_refuel_attempt(&mut self) {
+        if matches!(self.refuel, RefuelState::InFlight { .. }) {
+            self.cancel_refuel.cancel();
+            self.cancel_refuel = self.cancel_on_shutdown.child_token();
+            self.refuel_attempt += 1;
+            self.refuel = RefuelState::Idle;
+        }
+    }
+
+    /// The cached safe check never answered, but the node now runs on that Safe.
+    fn adopt_unchecked_safe_for_refuel(&mut self, results_sender: &mpsc::Sender<Results>) {
+        if self.refuel_safe_denied {
+            return;
+        }
+        if let (None, Phase::Starting { safe_module, .. }) = (self.refuel_safe, &self.phase) {
+            let safe_module = safe_module.clone();
+            self.watch_gas_for_refuel(&safe_module, results_sender);
+        }
+    }
+
+    /// The chain's answer came too late to restart the node on its Safe; the refuel must still not sell from another.
+    fn deny_refuel_safe_unless(&mut self, chain_safe: Option<&SafeModule>) {
+        let chain_address: Option<Address> = chain_safe.and_then(|safe| safe.safe_address.parse().ok());
+        if self.refuel_safe.is_some() && self.refuel_safe == chain_address {
+            return;
+        }
+        tracing::warn!(refuel_safe = ?self.refuel_safe, ?chain_safe, "safe not confirmed on chain - refuel off until restart");
+        self.refuel_safe = None;
+        self.refuel_safe_denied = true;
+        self.cancel_refuel_attempt();
+    }
+
+    fn spawn_refuel_runner(&self, safe_address: Address, manual: bool, results_sender: &mpsc::Sender<Results>) {
+        let cancel = self.cancel_refuel.clone();
+        let attempt = self.refuel_attempt;
+        let worker_params = self.worker_params.clone();
+        let blokli_timeout = self.config.blokli.request_timeout;
+        let cfg = self.config.refuel.clone();
+        let results_sender = results_sender.clone();
+        tokio::spawn(async move {
+            cancel
+                .run_until_cancelled(runner::refuel(
+                    worker_params,
+                    blokli_timeout,
+                    cfg,
+                    safe_address,
+                    attempt,
+                    manual,
+                    results_sender,
+                ))
+                .await
+        });
     }
 
     fn trigger_deploy_safe(&mut self, results_sender: &mpsc::Sender<Results>) {
@@ -1901,7 +2102,25 @@ impl Core {
             edgli_init_state: None,
             issue: None,
         };
+        // The disk cache may name another identity's Safe; `watch_gas_for_refuel` follows once the chain confirms it.
+        self.refuel_safe = None;
+        self.refuel_safe_denied = false;
+        self.cancel_refuel_attempt();
         self.spawn_hopr_runner(safe_module, results_sender, delay);
+    }
+
+    /// Lets the refuel sell from a Safe the chain confirmed, and watches the gas of the node starting on it.
+    fn watch_gas_for_refuel(&mut self, safe_module: &SafeModule, results_sender: &mpsc::Sender<Results>) {
+        // An unparsable address fails the node start itself; the pre-Safe poll keeps watching the gas until it runs.
+        self.refuel_safe = safe_module.safe_address.parse().ok();
+        if matches!(self.refuel, RefuelState::Disabled) && self.refuel_disabled_safe != self.refuel_safe {
+            self.refuel = RefuelState::Idle;
+        }
+        if self.config.refuel.enabled {
+            self.spawn_node_balance_runner(results_sender, Duration::ZERO);
+        } else {
+            tracing::info!("auto-refuel disabled by [refuel] enabled = false");
+        }
     }
 
     fn spawn_cached_safe_check_runner(&self, results_sender: &mpsc::Sender<Results>) {
@@ -1943,12 +2162,15 @@ impl Core {
             ..
         } = &self.phase
         else {
-            tracing::warn!(?chain_safe, phase = ?self.phase, "ignoring cached safe check in unexpected phase");
+            tracing::warn!(?chain_safe, phase = ?self.phase, "cached safe check answered in unexpected phase");
+            self.deny_refuel_safe_unless(chain_safe.as_ref());
             return;
         };
         let cache_confirmed = chain_safe.as_ref().is_some_and(|chain| chain.matches(cached_safe));
         if cache_confirmed {
             tracing::info!("cached safe module confirmed on chain");
+            let cached_safe = cached_safe.clone();
+            self.watch_gas_for_refuel(&cached_safe, results_sender);
             return;
         }
         if !self.abort_hopr_runner().await {
@@ -1956,6 +2178,7 @@ impl Core {
                 ?chain_safe,
                 "cached safe differs from chain but the hopr runner already finished"
             );
+            self.deny_refuel_safe_unless(chain_safe.as_ref());
             return;
         }
         self.set_aside_cached_safe().await;
@@ -1966,6 +2189,7 @@ impl Core {
                     "cached safe module differs from chain - restarting hopr runner"
                 );
                 self.start_hopr_runner(chain_safe.clone(), results_sender, Duration::ZERO);
+                self.watch_gas_for_refuel(&chain_safe, results_sender);
                 self.spawn_store_safe(chain_safe, results_sender, Duration::ZERO);
             }
             None => {
@@ -3123,6 +3347,8 @@ impl Core {
 
     fn on_hopr_running(&mut self, results_sender: &mpsc::Sender<Results>) {
         self.phase = Phase::HoprRunning;
+        // The balances tick takes the gas watch over from the pre-Safe poll.
+        self.cancel_presafe_queries.cancel();
         // Its chain graph duplicates the node's; in-flight runners hold their own clone.
         self.incentive_operations = None;
         self.channel_settle = balance::ChannelSettle::new(Instant::now());
@@ -3325,6 +3551,42 @@ fn scrape_telemetry() -> Option<String> {
             tracing::warn!(?err, "failed to collect hopr telemetry");
             None
         }
+    }
+}
+
+/// What Core keeps between refuel attempts to decide whether the next one may start.
+#[derive(Debug)]
+enum RefuelState {
+    Idle,
+    /// `forced` was asked for by hand to run outside the tunnel.
+    InFlight {
+        forced: bool,
+    },
+    /// Since when; set after a failed or expired attempt, a fill does not wait.
+    CoolingDown(Instant),
+    /// A permanent failure; stays until the process restarts or the Safe is replaced.
+    Disabled,
+}
+
+impl RefuelState {
+    fn cooldown_remaining(&self, cooldown: Duration, now: Instant) -> Option<Duration> {
+        match self {
+            RefuelState::CoolingDown(at) => cooldown.checked_sub(now.saturating_duration_since(*at)),
+            _ => None,
+        }
+    }
+}
+
+/// Whether a refuel may call api.cow.fi outside a tunnel; asked only with `refuel.only_when_connected` off.
+///
+/// A target without a tunnel means the killswitch blocks the call, or a WAN call would leak the real IP.
+/// A node that has yet to run cannot have a tunnel and already starts over the WAN, so only the armed
+/// killswitch holds its refuel back; waiting for a tunnel there would wait for the gas it is missing.
+/// A worker spawned armed has no target yet, and nothing but a tunnel gets past its lockdown.
+fn refuel_reaches_cow_directly(phase: &Phase, killswitch_armed: bool, has_target: bool) -> bool {
+    match phase {
+        Phase::Starting { .. } | Phase::HoprSyncing => !killswitch_armed,
+        _ => !has_target && !killswitch_armed,
     }
 }
 
@@ -3622,6 +3884,7 @@ mod tests {
             crate::worker_params::AllowFlags::default(),
             "https://blokli.invalid".parse().expect("valid url"),
             None,
+            cowswap::DEFAULT_API_URL.parse().expect("valid url"),
             crate::dirs::user_dirs(state_home.path()),
         );
         let spawn = adjust(spawn);
@@ -3785,6 +4048,252 @@ mod tests {
         assert!(core.hopr_runner.is_none());
         assert!(!hopr_config::safe_file(&cache_dir).exists());
         assert!(cache_dir.join("hopr.safe.stale").exists());
+    }
+
+    fn safe_address(safe_module: &SafeModule) -> Address {
+        safe_module.safe_address.parse().expect("valid safe address")
+    }
+
+    #[tokio::test]
+    async fn a_cached_safe_is_kept_from_the_refuel_until_the_chain_confirms_it() {
+        let TestCore {
+            mut core,
+            results,
+            _state_home,
+            ..
+        } = fresh_core().await;
+
+        core.start_hopr_runner(cached_safe(), &results, Duration::ZERO);
+        assert_eq!(core.refuel_safe, None);
+
+        core.on_results(
+            Results::CachedSafeChecked {
+                chain_safe: Some(cached_safe()),
+            },
+            &results,
+        )
+        .await;
+        core.cancel_on_shutdown.cancel();
+
+        assert_eq!(core.refuel_safe, Some(safe_address(&cached_safe())));
+    }
+
+    #[tokio::test]
+    async fn a_different_safe_on_chain_is_the_one_the_refuel_sells_from() {
+        let TestCore {
+            mut core,
+            results,
+            _state_home,
+            ..
+        } = core_starting_with_cached_safe().await;
+
+        core.on_results(
+            Results::CachedSafeChecked {
+                chain_safe: Some(chain_safe()),
+            },
+            &results,
+        )
+        .await;
+        core.cancel_on_shutdown.cancel();
+
+        assert_eq!(core.refuel_safe, Some(safe_address(&chain_safe())));
+    }
+
+    // The queued start result would otherwise adopt the cached Safe the chain just denied.
+    #[tokio::test]
+    async fn a_safe_denied_after_the_node_start_finished_is_not_adopted_for_the_refuel() {
+        let TestCore {
+            mut core,
+            results,
+            _state_home,
+            ..
+        } = core_starting_with_cached_safe().await;
+        let finished = tokio::spawn(async {});
+        while !finished.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        core.hopr_runner = Some(finished);
+
+        core.on_results(
+            Results::CachedSafeChecked {
+                chain_safe: Some(chain_safe()),
+            },
+            &results,
+        )
+        .await;
+        core.adopt_unchecked_safe_for_refuel(&results);
+        core.cancel_on_shutdown.cancel();
+
+        assert_eq!(core.refuel_safe, None);
+    }
+
+    #[tokio::test]
+    async fn a_safe_denied_once_the_node_runs_on_it_stops_its_refuel() {
+        let TestCore {
+            mut core,
+            results,
+            _state_home,
+            ..
+        } = fresh_core().await;
+        core.phase = Phase::HoprSyncing;
+        core.refuel_safe = Some(safe_address(&cached_safe()));
+        core.refuel = RefuelState::InFlight { forced: false };
+        let attempt = core.cancel_refuel.clone();
+
+        let confirmed = Results::CachedSafeChecked {
+            chain_safe: Some(cached_safe()),
+        };
+        core.on_results(confirmed, &results).await;
+        assert_eq!(core.refuel_safe, Some(safe_address(&cached_safe())));
+        assert!(!attempt.is_cancelled());
+
+        let denied = Results::CachedSafeChecked {
+            chain_safe: Some(chain_safe()),
+        };
+        core.on_results(denied, &results).await;
+        assert_eq!(core.refuel_safe, None);
+        assert!(attempt.is_cancelled());
+        assert!(matches!(core.refuel, RefuelState::Idle));
+    }
+
+    #[test]
+    fn a_refuel_cools_down_only_after_a_failed_attempt() {
+        let failed_at = Instant::now();
+        let cooldown = Duration::from_secs(1800);
+        for state in [
+            RefuelState::Idle,
+            RefuelState::InFlight { forced: false },
+            RefuelState::Disabled,
+        ] {
+            assert_eq!(state.cooldown_remaining(cooldown, failed_at), None);
+        }
+        let cooling = RefuelState::CoolingDown(failed_at);
+        let after = |secs| cooling.cooldown_remaining(cooldown, failed_at + Duration::from_secs(secs));
+        assert_eq!(after(600), Some(Duration::from_secs(1200)));
+        assert_eq!(after(1801), None);
+    }
+
+    #[tokio::test]
+    async fn a_permanent_refuel_failure_does_not_outlive_its_safe() {
+        let TestCore {
+            mut core,
+            results,
+            _state_home,
+            ..
+        } = fresh_core().await;
+        core.refuel_safe = Some(safe_address(&cached_safe()));
+        core.refuel = RefuelState::InFlight { forced: false };
+        core.on_results_refuel(
+            safe_address(&cached_safe()),
+            core.refuel_attempt,
+            Err(cowswap::Error::UnsupportedChain(1).into()),
+        );
+
+        core.watch_gas_for_refuel(&cached_safe(), &results);
+        assert!(matches!(core.refuel, RefuelState::Disabled));
+
+        core.watch_gas_for_refuel(&chain_safe(), &results);
+        core.cancel_on_shutdown.cancel();
+        assert!(matches!(core.refuel, RefuelState::Idle));
+    }
+
+    #[tokio::test]
+    async fn a_node_restart_stops_the_refuel_running_on_the_replaced_safe() {
+        let TestCore {
+            mut core,
+            results,
+            _state_home,
+            ..
+        } = fresh_core().await;
+        core.refuel_safe = Some(safe_address(&cached_safe()));
+        core.refuel = RefuelState::InFlight { forced: false };
+        let attempt = core.cancel_refuel.clone();
+
+        core.start_hopr_runner(chain_safe(), &results, Duration::ZERO);
+        core.cancel_on_shutdown.cancel();
+
+        assert!(attempt.is_cancelled());
+        assert!(matches!(core.refuel, RefuelState::Idle));
+    }
+
+    #[tokio::test]
+    async fn a_refuel_in_flight_stops_once_cow_is_out_of_reach() {
+        let TestCore {
+            mut core, _state_home, ..
+        } = fresh_core().await;
+        core.refuel = RefuelState::InFlight { forced: false };
+        core.phase = Phase::Connected(attempt("exit", UpPhase::AdjustToMain));
+        core.target = Some("exit".to_string());
+        let attempt = core.cancel_refuel.clone();
+
+        core.sync_refuel_reach();
+        assert!(!attempt.is_cancelled());
+
+        core.phase = Phase::HoprRunning;
+        core.sync_refuel_reach();
+        assert!(attempt.is_cancelled());
+        assert!(!core.cancel_refuel.is_cancelled());
+        assert!(matches!(core.refuel, RefuelState::Idle));
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_refuel_attempt_cannot_decide_for_the_next_one() {
+        let TestCore {
+            mut core, _state_home, ..
+        } = fresh_core().await;
+        core.refuel_safe = Some(safe_address(&chain_safe()));
+        core.refuel = RefuelState::InFlight { forced: false };
+        core.phase = Phase::HoprRunning;
+        core.target = Some("exit".to_string());
+        let cancelled = core.refuel_attempt;
+        core.sync_refuel_reach();
+        core.refuel = RefuelState::InFlight { forced: false };
+
+        core.on_results_refuel(
+            safe_address(&chain_safe()),
+            cancelled,
+            Err(cowswap::Error::UnsupportedChain(1).into()),
+        );
+        assert!(matches!(core.refuel, RefuelState::InFlight { .. }));
+    }
+
+    #[tokio::test]
+    async fn a_refuel_result_for_a_replaced_safe_does_not_disable_refueling() {
+        let TestCore {
+            mut core, _state_home, ..
+        } = fresh_core().await;
+        core.refuel_safe = Some(safe_address(&chain_safe()));
+        core.refuel = RefuelState::InFlight { forced: false };
+
+        core.on_results_refuel(
+            safe_address(&cached_safe()),
+            core.refuel_attempt,
+            Err(cowswap::Error::UnsupportedChain(1).into()),
+        );
+        assert!(matches!(core.refuel, RefuelState::Idle));
+
+        core.refuel = RefuelState::InFlight { forced: false };
+        core.on_results_refuel(
+            safe_address(&chain_safe()),
+            core.refuel_attempt,
+            Err(cowswap::Error::UnsupportedChain(1).into()),
+        );
+        assert!(matches!(core.refuel, RefuelState::Disabled));
+    }
+
+    // The attempt never reached edgli, so nothing says the next one would fail too.
+    #[tokio::test]
+    async fn a_refuel_that_could_not_read_its_key_is_retried_after_the_cooldown() {
+        let TestCore {
+            mut core, _state_home, ..
+        } = fresh_core().await;
+        core.refuel_safe = Some(safe_address(&chain_safe()));
+        core.refuel = RefuelState::InFlight { forced: false };
+
+        let unreadable = worker_params::Error::PassFileMissing { dir: "identity".into() };
+        core.on_results_refuel(safe_address(&chain_safe()), core.refuel_attempt, Err(unreadable.into()));
+
+        assert!(matches!(core.refuel, RefuelState::CoolingDown(_)));
     }
 
     #[tokio::test]
@@ -4465,6 +4974,136 @@ mod tests {
         let keys = latched_on_a_moved_target(&destinations, &route_healths, &before);
 
         assert!(keys.is_empty());
+    }
+
+    fn starting() -> Phase {
+        Phase::Starting {
+            safe_module: cached_safe(),
+            edgli_init_state: None,
+            issue: None,
+        }
+    }
+
+    // A node without gas never runs, so a refuel waiting for its tunnel would wait forever.
+    #[test]
+    fn a_node_yet_to_run_refuels_directly_with_a_target_set() {
+        assert!(refuel_reaches_cow_directly(&starting(), false, true));
+        assert!(refuel_reaches_cow_directly(&Phase::HoprSyncing, false, true));
+    }
+
+    #[test]
+    fn a_node_yet_to_run_does_not_refuel_through_the_armed_killswitch() {
+        assert!(!refuel_reaches_cow_directly(&starting(), true, true));
+        assert!(!refuel_reaches_cow_directly(&Phase::HoprSyncing, true, false));
+    }
+
+    #[test]
+    fn a_running_node_refuels_directly_only_without_a_target_or_an_armed_killswitch() {
+        assert!(!refuel_reaches_cow_directly(&Phase::HoprRunning, false, true));
+        assert!(!refuel_reaches_cow_directly(
+            &Phase::Connecting(attempt("exit", UpPhase::KillswitchLockdown)),
+            true,
+            true
+        ));
+        assert!(refuel_reaches_cow_directly(&Phase::HoprRunning, false, false));
+        assert!(!refuel_reaches_cow_directly(&Phase::HoprRunning, true, false));
+    }
+
+    #[tokio::test]
+    async fn a_requested_refuel_needs_force_to_run_without_a_connection() {
+        let TestCore {
+            mut core,
+            results,
+            _state_home,
+            ..
+        } = fresh_core().await;
+        core.refuel_safe = Some(safe_address(&chain_safe()));
+        core.phase = Phase::HoprRunning;
+
+        assert_eq!(
+            core.refuel_on_request(false, &results),
+            ipc::RefuelResponse::NotConnected
+        );
+        assert!(matches!(core.refuel, RefuelState::Idle));
+
+        assert_eq!(core.refuel_on_request(true, &results), ipc::RefuelResponse::Started);
+        let attempt = core.cancel_refuel.clone();
+        core.sync_refuel_reach();
+        assert!(!attempt.is_cancelled());
+        assert_eq!(
+            core.refuel_on_request(true, &results),
+            ipc::RefuelResponse::AlreadyRunning
+        );
+
+        core.killswitch_armed = true;
+        core.sync_refuel_reach();
+        core.cancel_on_shutdown.cancel();
+        assert!(attempt.is_cancelled());
+        assert_eq!(
+            core.refuel_on_request(true, &results),
+            ipc::RefuelResponse::KillswitchArmed
+        );
+    }
+
+    #[tokio::test]
+    async fn a_requested_refuel_skips_the_cooldown_and_an_earlier_permanent_failure() {
+        let TestCore {
+            mut core,
+            results,
+            _state_home,
+            ..
+        } = fresh_core().await;
+        core.refuel_safe = Some(safe_address(&chain_safe()));
+        core.phase = Phase::Connected(attempt("exit", UpPhase::AdjustToMain));
+
+        for state in [RefuelState::CoolingDown(Instant::now()), RefuelState::Disabled] {
+            core.refuel = state;
+            assert_eq!(core.refuel_on_request(false, &results), ipc::RefuelResponse::Started);
+            core.cancel_refuel_attempt();
+        }
+        core.cancel_on_shutdown.cancel();
+    }
+
+    #[tokio::test]
+    async fn a_requested_refuel_is_refused_without_a_safe_or_when_switched_off() {
+        let TestCore {
+            mut core,
+            results,
+            _state_home,
+            ..
+        } = fresh_core().await;
+        core.phase = Phase::Connected(attempt("exit", UpPhase::AdjustToMain));
+
+        assert_eq!(core.refuel_on_request(true, &results), ipc::RefuelResponse::NotReady);
+
+        core.refuel_safe = Some(safe_address(&chain_safe()));
+        core.config.refuel.enabled = false;
+        assert_eq!(core.refuel_on_request(true, &results), ipc::RefuelResponse::Disabled);
+    }
+
+    #[tokio::test]
+    async fn a_refuel_leaves_only_through_the_tunnel_unless_the_config_allows_more() {
+        let TestCore {
+            mut core, _state_home, ..
+        } = fresh_core().await;
+        assert!(core.config.refuel.only_when_connected);
+
+        for phase in [starting(), Phase::HoprSyncing, Phase::HoprRunning] {
+            core.phase = phase;
+            assert!(!core.refuel_reaches_cow(false), "{:?}", core.phase);
+        }
+        core.phase = Phase::Connected(attempt("exit", UpPhase::AdjustToMain));
+        core.killswitch_armed = true;
+        core.target = Some("exit".to_string());
+        assert!(core.refuel_reaches_cow(false));
+
+        core.config.refuel.only_when_connected = false;
+        assert!(core.refuel_reaches_cow(false));
+        core.phase = Phase::HoprRunning;
+        assert!(!core.refuel_reaches_cow(false));
+        core.killswitch_armed = false;
+        core.target = None;
+        assert!(core.refuel_reaches_cow(false));
     }
 
     fn with_sidecar(mut conn: connection::up::Up) -> connection::up::Up {

@@ -343,3 +343,33 @@ path    = { hops = 1 }
 # max_funding_time = "5m"
 # how long an unconfirmed shield is waited for before it is resent; default: 3m
 # direct_shield_settle_grace = "3m"
+
+###
+## refuel section - tops up the node's xDAI by selling a little Safe wxHOPR on CoW Protocol
+##
+## Fires only while gas is Empty (node xDAI below 0.0015). The trade is gasless: the CoW solver
+## unwraps the wxHOPR and pays itself from the sold xHOPR, the node signs but never sends a
+## transaction. By default the refuel runs only while the VPN is connected, so api.cow.fi is reached
+## through the tunnel. A node that is out of gas before its first connection cannot start, so it is
+## never refuelled on its own: run `gnosis_vpn-ctl refuel --force`, or set only_when_connected = false.
+## `gnosis_vpn-ctl refuel` starts one attempt by hand, trading whenever the node is below the target;
+## `--force` also runs it without a VPN connection.
+## The orderbook URL comes from --cow-api-url / GNOSISVPN_COW_API_URL.
+
+# [refuel]
+# set to false to never trade Safe wxHOPR; default: true
+# enabled = true
+# set to false to also refuel outside the tunnel - with no destination set, or while the node is
+# still starting or syncing - unless the killswitch is armed; CoW then sees the real IP next to the
+# Safe and node addresses; default: true
+# only_when_connected = true
+# xDAI bought per refuel, above the 0.0015 xDai empty line; default: 0.01 xDai
+# target = "0.01 xDai"
+# extra xHOPR offered on top of the quoted price, as a fraction in [0.0, 0.5]; default: 0.02
+# slippage = 0.02
+# wait after a failed or expired attempt before trying again (a fill re-arms immediately); default: 30m
+# cooldown = "30m"
+# how long a placed order stays fillable, at least 2m; default: 30m
+# order_validity = "30m"
+# bound on a single request to api.cow.fi (Blokli requests use blokli.request_timeout); default: 20s
+# request_timeout = "20s"

@@ -294,6 +294,18 @@ fn fund_pix_pool_already_funding_is_tagged() {
 }
 
 #[test]
+fn refuel_request_carries_its_force_flag() {
+    let json = serde_json::to_value(Request::Refuel { force: true }).expect("serialize");
+    assert_eq!(json, json!({"type": "refuel", "force": true}));
+}
+
+#[test]
+fn refuel_response_is_tagged_inside_the_response_data() {
+    let json = serde_json::to_value(Response::Refuel(RefuelResponse::NotConnected)).expect("serialize");
+    assert_eq!(json, json!({"type": "refuel", "data": {"type": "not_connected"}}));
+}
+
+#[test]
 fn nerd_stats_carry_tagged_strategy_health_and_optional_counters() {
     let stats = NerdStats::NoInfo {
         tickets: TicketStatsStatus::Waiting,
