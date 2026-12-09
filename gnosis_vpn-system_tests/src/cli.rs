@@ -1,4 +1,5 @@
 use clap::{Args, Parser, Subcommand};
+use std::path::PathBuf;
 use url::Url;
 
 #[derive(Debug, Parser)]
@@ -46,6 +47,10 @@ pub struct SharedArgs {
         default_value = "gvpn-test"
     )]
     pub worker_user: String,
+
+    /// Markdown file the run's summary is appended to, e.g. GitHub's `$GITHUB_STEP_SUMMARY`.
+    #[arg(long = "summaryFile", value_name = "PATH")]
+    pub summary_file: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Copy, Args)]

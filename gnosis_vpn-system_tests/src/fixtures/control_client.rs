@@ -183,9 +183,9 @@ impl ControlClient {
         Ok(())
     }
 
-    /// Waits for the worker's funding figures, then fails at once if they can't pay for a run.
-    pub async fn check_funding(&self, timeout: Duration) -> anyhow::Result<()> {
-        let balances = lib::wait_for_condition("funding figures", timeout, Duration::from_secs(5), || async {
+    /// Waits until the worker reports its funding figures.
+    pub async fn wait_for_funding_figures(&self, timeout: Duration) -> anyhow::Result<Balances> {
+        lib::wait_for_condition("funding figures", timeout, Duration::from_secs(5), || async {
             match self.balance().await {
                 Ok(balances) if balances.ideal_balance.is_some() && balances.funding_status.is_some() => {
                     Ok(ConditionCheck::Ready(balances))
@@ -197,8 +197,7 @@ impl ControlClient {
                 }
             }
         })
-        .await?;
-        ensure_run_funded(&balances)
+        .await
     }
 
     /// Waits until the node reports a running state.
@@ -414,7 +413,7 @@ impl ControlClient {
 }
 
 /// A Safe that can't cover the PIX pool top-up only surfaces as a failed payment minutes into the run.
-fn ensure_run_funded(balances: &Balances) -> anyhow::Result<()> {
+pub fn ensure_run_funded(balances: &Balances) -> anyhow::Result<()> {
     let (Some(ideal), Some(funding)) = (&balances.ideal_balance, &balances.funding_status) else {
         return Err(anyhow::anyhow!("worker reports no funding figures"));
     };

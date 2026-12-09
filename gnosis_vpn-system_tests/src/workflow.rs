@@ -6,11 +6,12 @@ use crate::{
     cli::{Cli, Command},
     download,
     fixtures::{
-        control_client::{ControlClient, RankedDestination},
+        control_client::{self, ControlClient, RankedDestination},
         lib,
         service::{Service, ServiceGuard},
     },
     report::{ReportTable, RowStatus},
+    summary::{Funds, JobSummary},
 };
 use gnosis_vpn_ipc::{Destination, PixPhase};
 
@@ -51,7 +52,33 @@ impl SystemTestWorkflow {
     }
 
     pub async fn run(self) -> Result<()> {
-        self.ensure_daemon_ready().await?;
+        let mut summary = JobSummary::default();
+        let outcome = self.run_steps(&mut summary).await;
+
+        let Some(path) = &self.cli.shared.summary_file else {
+            return outcome;
+        };
+        // A run that failed early still reports what it held and paid.
+        let has_end_funds = summary.end.is_some();
+        if !has_end_funds && let Ok(balances) = self.client.balance().await {
+            // Nothing is spent before the funding check, so without a start this read is the start.
+            if summary.start.is_none() {
+                summary.record_start(&balances);
+            } else {
+                summary.end = Some(Funds::from_balances(&balances));
+            }
+        }
+        if summary.pix.is_none() {
+            summary.pix = self.client.pix_counters().await.ok().flatten();
+        }
+        if let Err(error) = summary.append_to(path, &outcome) {
+            warn!(%error, path = %path.display(), "cannot write the job summary");
+        }
+        outcome
+    }
+
+    async fn run_steps(&self, summary: &mut JobSummary) -> Result<()> {
+        self.ensure_daemon_ready(summary).await?;
 
         self.verify_exit_discovery().await?;
 
@@ -91,22 +118,28 @@ impl SystemTestWorkflow {
             None => info!("no additional commands to run"),
         };
 
-        self.verify_pix_funded(&destination).await?;
+        self.verify_pix_funded(&destination, summary).await?;
 
         self.close_connection(DISCONNECTION_TIMEOUT).await?;
+        match self.client.balance().await {
+            Ok(balances) => summary.end = Some(Funds::from_balances(&balances)),
+            Err(error) => warn!(%error, "no balances after the run"),
+        }
         self.client.stop().await?;
 
         Ok(())
     }
 
-    async fn ensure_daemon_ready(&self) -> Result<()> {
+    async fn ensure_daemon_ready(&self, summary: &mut JobSummary) -> Result<()> {
         self.client.wait_for_service_running(SERVICE_TIMEOUT).await?;
 
         self.client.start().await?;
 
         self.client.wait_for_safe_created(SAFE_TIMEOUT).await?;
         self.client.wait_for_node_running(NODE_RUNNING_TIMEOUT).await?;
-        self.client.check_funding(NODE_FUNDING_TIMEOUT).await?;
+        let balances = self.client.wait_for_funding_figures(NODE_FUNDING_TIMEOUT).await?;
+        summary.record_start(&balances);
+        control_client::ensure_run_funded(&balances)?;
 
         Ok(())
     }
@@ -148,7 +181,7 @@ impl SystemTestWorkflow {
         Ok(())
     }
 
-    async fn verify_pix_funded(&self, destination: &Destination) -> Result<()> {
+    async fn verify_pix_funded(&self, destination: &Destination, summary: &mut JobSummary) -> Result<()> {
         let stats = self.client.wait_for_pix_funded(destination, PIX_FUNDED_TIMEOUT).await?;
         let counters = self
             .client
@@ -157,6 +190,7 @@ impl SystemTestWorkflow {
             .inspect_err(|error| warn!(%error, "no pix counters"))
             .ok()
             .flatten();
+        summary.pix = counters.clone();
 
         let mut report = ReportTable::new(
             "destination",
