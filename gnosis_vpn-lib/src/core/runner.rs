@@ -362,9 +362,10 @@ pub(crate) async fn refuel(
     cfg: RefuelConfig,
     safe_address: Address,
     attempt: u64,
+    manual: bool,
     results_sender: mpsc::Sender<Results>,
 ) {
-    let res = run_refuel(&worker_params, blokli_timeout, &cfg, safe_address).await;
+    let res = run_refuel(&worker_params, blokli_timeout, &cfg, safe_address, manual).await;
     let _ = results_sender
         .send(Results::Refuel {
             safe: safe_address,
@@ -634,10 +635,15 @@ async fn run_refuel(
     blokli_timeout: Duration,
     cfg: &RefuelConfig,
     safe_address: Address,
+    manual: bool,
 ) -> Result<cowswap::Outcome, Error> {
     let chain_key = worker_params.calc_keys().await?.chain_key;
     let endpoint = worker_params.blokli_endpoint(blokli_timeout);
-    let attempt = cfg.attempt(worker_params.cow_api_url());
+    let attempt = if manual {
+        cfg.manual_attempt(worker_params.cow_api_url())
+    } else {
+        cfg.attempt(worker_params.cow_api_url())
+    };
     Ok(cowswap::refuel(&endpoint, &chain_key, safe_address, &attempt).await?)
 }
 

@@ -351,6 +351,8 @@ path    = { hops = 1 }
 ## unwraps the wxHOPR and pays itself from the sold xHOPR, the node signs but never sends a
 ## transaction. By default the refuel runs only while the VPN is connected, so api.cow.fi is reached
 ## through the tunnel; a node whose gas runs out before it ever connects is not refuelled until then.
+## `gnosis_vpn-ctl refuel` starts one attempt by hand, trading whenever the node is below the target;
+## `gnosis_vpn-ctl refuel --force` also runs it without a VPN connection.
 ## The orderbook URL comes from --cow-api-url / GNOSISVPN_COW_API_URL.
 
 # [refuel]

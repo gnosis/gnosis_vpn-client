@@ -749,6 +749,10 @@ impl Core {
 
                     WorkerCommand::FundPixPool { amount } => self.spawn_fund_pix_pool(amount, resp),
 
+                    WorkerCommand::Refuel { force } => {
+                        let _ = resp.send(Response::Refuel(self.refuel_on_request(force, results_sender)));
+                    }
+
                     WorkerCommand::Balance => {
                         let _ = resp.send(Response::Balance(self.balance_response()));
                     }
@@ -1709,36 +1713,65 @@ impl Core {
         if !cfg.enabled || balance::gas_level(node_xdai) != balance::FundingLevel::Empty {
             return;
         }
-        if matches!(self.refuel, RefuelState::InFlight | RefuelState::Disabled) {
+        if matches!(self.refuel, RefuelState::InFlight { .. } | RefuelState::Disabled) {
             return;
         }
         if let Some(remaining) = self.refuel.cooldown_remaining(cfg.cooldown, Instant::now()) {
             tracing::info!(%node_xdai, ?remaining, "gas empty - refuel cooling down after a failed attempt");
             return;
         }
-        if !self.refuel_reaches_cow() {
+        if !self.refuel_reaches_cow(false) {
             tracing::info!("gas empty - refuel waits for the tunnel");
             return;
         }
         let Some(safe_address) = self.refuel_safe else {
             return;
         };
-        self.refuel = RefuelState::InFlight;
+        self.refuel = RefuelState::InFlight { forced: false };
         self.refuel_attempt += 1;
         tracing::info!(%node_xdai, "gas empty - refueling via cow protocol");
-        self.spawn_refuel_runner(safe_address, results_sender);
+        self.spawn_refuel_runner(safe_address, false, results_sender);
     }
 
-    fn refuel_reaches_cow(&self) -> bool {
-        match (&self.phase, self.config.refuel.only_when_connected) {
-            (Phase::Connected(_), _) => true,
-            (_, true) => false,
-            (phase, false) => refuel_reaches_cow_directly(phase, self.killswitch_armed, self.target.is_some()),
+    /// Asked for by hand, so neither the cooldown nor an earlier permanent failure holds it back.
+    fn refuel_on_request(&mut self, force: bool, results_sender: &mpsc::Sender<Results>) -> ipc::RefuelResponse {
+        if !self.config.refuel.enabled {
+            return ipc::RefuelResponse::Disabled;
+        }
+        if matches!(self.refuel, RefuelState::InFlight { .. }) {
+            return ipc::RefuelResponse::AlreadyRunning;
+        }
+        let Some(safe_address) = self.refuel_safe else {
+            return ipc::RefuelResponse::NotReady;
+        };
+        if !self.refuel_reaches_cow(force) {
+            return if force {
+                ipc::RefuelResponse::KillswitchArmed
+            } else {
+                ipc::RefuelResponse::NotConnected
+            };
+        }
+        self.refuel = RefuelState::InFlight { forced: force };
+        self.refuel_attempt += 1;
+        tracing::info!(force, "refueling via cow protocol on request");
+        self.spawn_refuel_runner(safe_address, true, results_sender);
+        ipc::RefuelResponse::Started
+    }
+
+    /// `forced` leaves only the armed killswitch in the way, which blocks the call anyway.
+    fn refuel_reaches_cow(&self, forced: bool) -> bool {
+        match (&self.phase, forced, self.config.refuel.only_when_connected) {
+            (Phase::Connected(_), ..) => true,
+            (_, true, _) => !self.killswitch_armed,
+            (_, false, true) => false,
+            (phase, false, false) => refuel_reaches_cow_directly(phase, self.killswitch_armed, self.target.is_some()),
         }
     }
 
     fn sync_refuel_reach(&mut self) {
-        if matches!(self.refuel, RefuelState::InFlight) && !self.refuel_reaches_cow() {
+        if let RefuelState::InFlight { forced } = self.refuel
+            && !self.refuel_reaches_cow(forced)
+        {
             tracing::info!("refuel can no longer reach cow - attempt stopped until it can");
             self.cancel_refuel_attempt();
         }
@@ -1746,7 +1779,7 @@ impl Core {
 
     /// Dropping the attempt abandons only its wait; the next one resumes the open order.
     fn cancel_refuel_attempt(&mut self) {
-        if matches!(self.refuel, RefuelState::InFlight) {
+        if matches!(self.refuel, RefuelState::InFlight { .. }) {
             self.cancel_refuel.cancel();
             self.cancel_refuel = self.cancel_on_shutdown.child_token();
             self.refuel_attempt += 1;
@@ -1777,7 +1810,7 @@ impl Core {
         self.cancel_refuel_attempt();
     }
 
-    fn spawn_refuel_runner(&self, safe_address: Address, results_sender: &mpsc::Sender<Results>) {
+    fn spawn_refuel_runner(&self, safe_address: Address, manual: bool, results_sender: &mpsc::Sender<Results>) {
         let cancel = self.cancel_refuel.clone();
         let attempt = self.refuel_attempt;
         let worker_params = self.worker_params.clone();
@@ -1792,6 +1825,7 @@ impl Core {
                     cfg,
                     safe_address,
                     attempt,
+                    manual,
                     results_sender,
                 ))
                 .await
@@ -3517,7 +3551,10 @@ fn scrape_telemetry() -> Option<String> {
 #[derive(Debug)]
 enum RefuelState {
     Idle,
-    InFlight,
+    /// `forced` was asked for by hand to run outside the tunnel.
+    InFlight {
+        forced: bool,
+    },
     /// Since when; set after a failed or expired attempt, a fill does not wait.
     CoolingDown(Instant),
     /// A permanent failure; stays until the process restarts or the Safe is replaced.
@@ -4093,7 +4130,7 @@ mod tests {
         } = fresh_core().await;
         core.phase = Phase::HoprSyncing;
         core.refuel_safe = Some(safe_address(&cached_safe()));
-        core.refuel = RefuelState::InFlight;
+        core.refuel = RefuelState::InFlight { forced: false };
         let attempt = core.cancel_refuel.clone();
 
         let confirmed = Results::CachedSafeChecked {
@@ -4116,7 +4153,11 @@ mod tests {
     fn a_refuel_cools_down_only_after_a_failed_attempt() {
         let failed_at = Instant::now();
         let cooldown = Duration::from_secs(1800);
-        for state in [RefuelState::Idle, RefuelState::InFlight, RefuelState::Disabled] {
+        for state in [
+            RefuelState::Idle,
+            RefuelState::InFlight { forced: false },
+            RefuelState::Disabled,
+        ] {
             assert_eq!(state.cooldown_remaining(cooldown, failed_at), None);
         }
         let cooling = RefuelState::CoolingDown(failed_at);
@@ -4134,7 +4175,7 @@ mod tests {
             ..
         } = fresh_core().await;
         core.refuel_safe = Some(safe_address(&cached_safe()));
-        core.refuel = RefuelState::InFlight;
+        core.refuel = RefuelState::InFlight { forced: false };
         core.on_results_refuel(
             safe_address(&cached_safe()),
             core.refuel_attempt,
@@ -4158,7 +4199,7 @@ mod tests {
             ..
         } = fresh_core().await;
         core.refuel_safe = Some(safe_address(&cached_safe()));
-        core.refuel = RefuelState::InFlight;
+        core.refuel = RefuelState::InFlight { forced: false };
         let attempt = core.cancel_refuel.clone();
 
         core.start_hopr_runner(chain_safe(), &results, Duration::ZERO);
@@ -4173,7 +4214,7 @@ mod tests {
         let TestCore {
             mut core, _state_home, ..
         } = fresh_core().await;
-        core.refuel = RefuelState::InFlight;
+        core.refuel = RefuelState::InFlight { forced: false };
         core.phase = Phase::Connected(attempt("exit", UpPhase::AdjustToMain));
         core.target = Some("exit".to_string());
         let attempt = core.cancel_refuel.clone();
@@ -4194,19 +4235,19 @@ mod tests {
             mut core, _state_home, ..
         } = fresh_core().await;
         core.refuel_safe = Some(safe_address(&chain_safe()));
-        core.refuel = RefuelState::InFlight;
+        core.refuel = RefuelState::InFlight { forced: false };
         core.phase = Phase::HoprRunning;
         core.target = Some("exit".to_string());
         let cancelled = core.refuel_attempt;
         core.sync_refuel_reach();
-        core.refuel = RefuelState::InFlight;
+        core.refuel = RefuelState::InFlight { forced: false };
 
         core.on_results_refuel(
             safe_address(&chain_safe()),
             cancelled,
             Err(cowswap::Error::UnsupportedChain(1).into()),
         );
-        assert!(matches!(core.refuel, RefuelState::InFlight));
+        assert!(matches!(core.refuel, RefuelState::InFlight { .. }));
     }
 
     #[tokio::test]
@@ -4215,7 +4256,7 @@ mod tests {
             mut core, _state_home, ..
         } = fresh_core().await;
         core.refuel_safe = Some(safe_address(&chain_safe()));
-        core.refuel = RefuelState::InFlight;
+        core.refuel = RefuelState::InFlight { forced: false };
 
         core.on_results_refuel(
             safe_address(&cached_safe()),
@@ -4224,7 +4265,7 @@ mod tests {
         );
         assert!(matches!(core.refuel, RefuelState::Idle));
 
-        core.refuel = RefuelState::InFlight;
+        core.refuel = RefuelState::InFlight { forced: false };
         core.on_results_refuel(
             safe_address(&chain_safe()),
             core.refuel_attempt,
@@ -4240,7 +4281,7 @@ mod tests {
             mut core, _state_home, ..
         } = fresh_core().await;
         core.refuel_safe = Some(safe_address(&chain_safe()));
-        core.refuel = RefuelState::InFlight;
+        core.refuel = RefuelState::InFlight { forced: false };
 
         let unreadable = worker_params::Error::PassFileMissing { dir: "identity".into() };
         core.on_results_refuel(safe_address(&chain_safe()), core.refuel_attempt, Err(unreadable.into()));
@@ -4962,6 +5003,78 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_requested_refuel_needs_force_to_run_without_a_connection() {
+        let TestCore {
+            mut core,
+            results,
+            _state_home,
+            ..
+        } = fresh_core().await;
+        core.refuel_safe = Some(safe_address(&chain_safe()));
+        core.phase = Phase::HoprRunning;
+
+        assert_eq!(
+            core.refuel_on_request(false, &results),
+            ipc::RefuelResponse::NotConnected
+        );
+        assert!(matches!(core.refuel, RefuelState::Idle));
+
+        assert_eq!(core.refuel_on_request(true, &results), ipc::RefuelResponse::Started);
+        let attempt = core.cancel_refuel.clone();
+        core.sync_refuel_reach();
+        assert!(!attempt.is_cancelled());
+        assert_eq!(
+            core.refuel_on_request(true, &results),
+            ipc::RefuelResponse::AlreadyRunning
+        );
+
+        core.killswitch_armed = true;
+        core.sync_refuel_reach();
+        core.cancel_on_shutdown.cancel();
+        assert!(attempt.is_cancelled());
+        assert_eq!(
+            core.refuel_on_request(true, &results),
+            ipc::RefuelResponse::KillswitchArmed
+        );
+    }
+
+    #[tokio::test]
+    async fn a_requested_refuel_skips_the_cooldown_and_an_earlier_permanent_failure() {
+        let TestCore {
+            mut core,
+            results,
+            _state_home,
+            ..
+        } = fresh_core().await;
+        core.refuel_safe = Some(safe_address(&chain_safe()));
+        core.phase = Phase::Connected(attempt("exit", UpPhase::AdjustToMain));
+
+        for state in [RefuelState::CoolingDown(Instant::now()), RefuelState::Disabled] {
+            core.refuel = state;
+            assert_eq!(core.refuel_on_request(false, &results), ipc::RefuelResponse::Started);
+            core.cancel_refuel_attempt();
+        }
+        core.cancel_on_shutdown.cancel();
+    }
+
+    #[tokio::test]
+    async fn a_requested_refuel_is_refused_without_a_safe_or_when_switched_off() {
+        let TestCore {
+            mut core,
+            results,
+            _state_home,
+            ..
+        } = fresh_core().await;
+        core.phase = Phase::Connected(attempt("exit", UpPhase::AdjustToMain));
+
+        assert_eq!(core.refuel_on_request(true, &results), ipc::RefuelResponse::NotReady);
+
+        core.refuel_safe = Some(safe_address(&chain_safe()));
+        core.config.refuel.enabled = false;
+        assert_eq!(core.refuel_on_request(true, &results), ipc::RefuelResponse::Disabled);
+    }
+
+    #[tokio::test]
     async fn a_refuel_leaves_only_through_the_tunnel_unless_the_config_allows_more() {
         let TestCore {
             mut core, _state_home, ..
@@ -4970,20 +5083,20 @@ mod tests {
 
         for phase in [starting(), Phase::HoprSyncing, Phase::HoprRunning] {
             core.phase = phase;
-            assert!(!core.refuel_reaches_cow(), "{:?}", core.phase);
+            assert!(!core.refuel_reaches_cow(false), "{:?}", core.phase);
         }
         core.phase = Phase::Connected(attempt("exit", UpPhase::AdjustToMain));
         core.killswitch_armed = true;
         core.target = Some("exit".to_string());
-        assert!(core.refuel_reaches_cow());
+        assert!(core.refuel_reaches_cow(false));
 
         core.config.refuel.only_when_connected = false;
-        assert!(core.refuel_reaches_cow());
+        assert!(core.refuel_reaches_cow(false));
         core.phase = Phase::HoprRunning;
-        assert!(!core.refuel_reaches_cow());
+        assert!(!core.refuel_reaches_cow(false));
         core.killswitch_armed = false;
         core.target = None;
-        assert!(core.refuel_reaches_cow());
+        assert!(core.refuel_reaches_cow(false));
     }
 
     fn with_sidecar(mut conn: connection::up::Up) -> connection::up::Up {

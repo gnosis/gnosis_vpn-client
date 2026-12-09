@@ -99,6 +99,14 @@ pub enum Command {
         amount: ipc::Balance<ipc::WxHopr>,
     },
 
+    /// Top up the node's gas now by selling Safe wxHOPR; trades only while node xDAI is below the refuel target
+    #[command()]
+    Refuel {
+        /// Also refuel without a VPN connection; the orderbook then sees your IP next to your Safe and node addresses
+        #[arg(short, long)]
+        force: bool,
+    },
+
     /// Solicit a ping response ("pong") from the service and it's worker process to check if it is alive
     #[command()]
     Ping {},
@@ -158,6 +166,7 @@ impl From<Command> for Request {
             Command::ProbingBoost {} => Request::ProbingBoost,
             Command::Balance {} => Request::Balance,
             Command::FundPixPool { amount } => Request::FundPixPool { amount },
+            Command::Refuel { force } => Request::Refuel { force },
             Command::Ping {} => Request::Ping,
             Command::Telemetry {} => Request::Telemetry,
             Command::NerdStats {} => Request::NerdStats,

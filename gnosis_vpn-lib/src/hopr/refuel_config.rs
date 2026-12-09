@@ -58,6 +58,16 @@ impl RefuelConfig {
     }
 }
 
+impl RefuelConfig {
+    /// An attempt asked for by hand tops up early: it trades whenever the node is below the target.
+    pub(crate) fn manual_attempt(&self, api_url: Url) -> cowswap::RefuelConfig {
+        cowswap::RefuelConfig {
+            empty_below: self.target,
+            ..self.attempt(api_url)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -81,6 +91,23 @@ mod tests {
         assert_eq!(attempt.slippage_bps, 500);
         assert_eq!(attempt.order_validity, Duration::from_secs(15 * 60));
         assert_eq!(attempt.request_timeout, Duration::from_secs(45));
+    }
+
+    #[test]
+    fn a_manual_attempt_trades_whenever_the_node_is_below_the_target() {
+        let config = RefuelConfig::default();
+        let api_url: Url = crate::hopr::DEFAULT_COW_API_URL.parse().unwrap();
+
+        let manual = config.manual_attempt(api_url.clone());
+
+        assert_eq!(manual.empty_below, config.target);
+        assert_eq!(
+            cowswap::RefuelConfig {
+                empty_below: balance::gas_empty_below(),
+                ..manual
+            },
+            config.attempt(api_url)
+        );
     }
 
     // Core triggers on Empty; an attempt drawing the line elsewhere would skip or trade against it.

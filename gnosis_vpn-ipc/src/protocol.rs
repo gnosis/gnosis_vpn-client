@@ -53,6 +53,10 @@ pub enum Request {
     FundPixPool {
         amount: Balance<WxHopr>,
     },
+    /// Starts one gas refuel attempt now; `force` lets it run outside the tunnel.
+    Refuel {
+        force: bool,
+    },
     /// Runs the worker in `mode`; a change restarts it and ends any connection.
     SetMode {
         mode: Mode,
@@ -114,6 +118,7 @@ pub enum Response {
     QuickProbe(QuickProbeResponse),
     ProbingBoost,
     FundPixPool(FundPixPoolResponse),
+    Refuel(RefuelResponse),
     SetMode(SetModeResponse),
     TrafficInterfaces(Vec<traffic::Interface>),
     TrafficStart(traffic::StartReply),
@@ -883,6 +888,22 @@ pub enum FundPixPoolResponse {
     Failed {
         reason: String,
     },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum RefuelResponse {
+    /// The attempt runs on in the service; it trades only while node xDAI is below the refuel target.
+    Started,
+    /// `[refuel] enabled = false`.
+    Disabled,
+    /// No Safe confirmed on chain yet.
+    NotReady,
+    AlreadyRunning,
+    /// The config keeps the refuel inside the tunnel; `force` overrides it.
+    NotConnected,
+    /// The armed killswitch blocks the orderbook until the tunnel is up.
+    KillswitchArmed,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
