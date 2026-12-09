@@ -686,6 +686,7 @@ impl From<Option<PixStrategy>> for PixConfig {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(super) struct Refuel {
     pub(super) enabled: Option<bool>,
+    pub(super) only_when_connected: Option<bool>,
     #[serde_as(as = "Option<DisplayFromStr>")]
     #[serde(default)]
     pub(super) target: Option<XDaiBalance>,
@@ -704,6 +705,10 @@ impl From<Option<Refuel>> for RefuelConfig {
         let def = RefuelConfig::default();
         Self {
             enabled: v.as_ref().and_then(|r| r.enabled).unwrap_or(def.enabled),
+            only_when_connected: v
+                .as_ref()
+                .and_then(|r| r.only_when_connected)
+                .unwrap_or(def.only_when_connected),
             target: v.as_ref().and_then(|r| r.target).unwrap_or(def.target),
             slippage: v.as_ref().and_then(|r| r.slippage).unwrap_or(def.slippage),
             cooldown: v.as_ref().and_then(|r| r.cooldown).unwrap_or(def.cooldown),
@@ -1095,7 +1100,13 @@ pub fn wrong_keys(table: &toml::Table) -> Vec<String> {
                 for (k, _) in refuel.iter() {
                     if matches!(
                         k.as_str(),
-                        "enabled" | "target" | "slippage" | "cooldown" | "order_validity" | "request_timeout"
+                        "enabled"
+                            | "only_when_connected"
+                            | "target"
+                            | "slippage"
+                            | "cooldown"
+                            | "order_validity"
+                            | "request_timeout"
                     ) {
                         continue;
                     }
@@ -2269,6 +2280,7 @@ version = 7
 
 [refuel]
 enabled = false
+only_when_connected = false
 target = "0.02 xDai"
 slippage = 0.05
 cooldown = "1h"
@@ -2278,6 +2290,7 @@ request_timeout = "45s"
         );
         let converted: RefuelConfig = cfg.refuel.into();
         assert!(!converted.enabled);
+        assert!(!converted.only_when_connected);
         assert_eq!(converted.target, "0.02 xDai".parse().unwrap());
         assert_eq!(converted.slippage, 0.05);
         assert_eq!(converted.cooldown, Duration::from_secs(60 * 60));
@@ -2298,6 +2311,7 @@ enabled = false
         let converted: RefuelConfig = cfg.refuel.into();
         let def = RefuelConfig::default();
         assert!(!converted.enabled);
+        assert!(converted.only_when_connected);
         assert_eq!(converted.target, def.target);
         assert_eq!(converted.slippage, def.slippage);
         assert_eq!(converted.cooldown, def.cooldown);
@@ -2312,6 +2326,7 @@ version = 7
 
 [refuel]
 enabled = true
+only_when_connected = false
 target = "0.02 xDai"
 slippage = 0.05
 cooldown = "1h"

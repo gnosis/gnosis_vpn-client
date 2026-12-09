@@ -14,6 +14,8 @@ const APP_CODE: &str = "gnosis_vpn";
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RefuelConfig {
     pub enabled: bool,
+    /// Off lets a refuel leave outside the tunnel, where CoW sees the real IP next to the Safe.
+    pub only_when_connected: bool,
     /// xDAI bought per refuel; lands an Empty EOA well above the Low line.
     pub target: XDaiBalance,
     /// Sell-side buffer as a fraction; unused buffer comes back as xDAI surplus.
@@ -30,6 +32,7 @@ impl Default for RefuelConfig {
     fn default() -> Self {
         Self {
             enabled: true,
+            only_when_connected: true,
             target: "0.01 xDai".parse().expect("valid default refuel target"),
             slippage: 0.02,
             cooldown: Duration::from_secs(30 * 60),
@@ -40,7 +43,7 @@ impl Default for RefuelConfig {
 }
 
 impl RefuelConfig {
-    /// What one attempt trades; `enabled` and `cooldown` stay with Core's trigger.
+    /// What one attempt trades; `enabled`, `only_when_connected` and `cooldown` stay with Core's trigger.
     pub(crate) fn attempt(&self, api_url: Url) -> cowswap::RefuelConfig {
         cowswap::RefuelConfig {
             api_url,

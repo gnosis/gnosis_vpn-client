@@ -1716,7 +1716,7 @@ impl Core {
             tracing::info!(%node_xdai, ?remaining, "gas empty - refuel cooling down after a failed attempt");
             return;
         }
-        if !refuel_reaches_cow(&self.phase, self.killswitch_armed, self.target.is_some()) {
+        if !self.refuel_reaches_cow() {
             tracing::info!("gas empty - refuel waits for the tunnel");
             return;
         }
@@ -1729,10 +1729,16 @@ impl Core {
         self.spawn_refuel_runner(safe_address, results_sender);
     }
 
+    fn refuel_reaches_cow(&self) -> bool {
+        match (&self.phase, self.config.refuel.only_when_connected) {
+            (Phase::Connected(_), _) => true,
+            (_, true) => false,
+            (phase, false) => refuel_reaches_cow_directly(phase, self.killswitch_armed, self.target.is_some()),
+        }
+    }
+
     fn sync_refuel_reach(&mut self) {
-        if matches!(self.refuel, RefuelState::InFlight)
-            && !refuel_reaches_cow(&self.phase, self.killswitch_armed, self.target.is_some())
-        {
+        if matches!(self.refuel, RefuelState::InFlight) && !self.refuel_reaches_cow() {
             tracing::info!("refuel can no longer reach cow - attempt stopped until it can");
             self.cancel_refuel_attempt();
         }
@@ -3527,15 +3533,14 @@ impl RefuelState {
     }
 }
 
-/// Whether a refuel may call api.cow.fi now.
+/// Whether a refuel may call api.cow.fi outside a tunnel; asked only with `refuel.only_when_connected` off.
 ///
 /// A target without a tunnel means the killswitch blocks the call, or a WAN call would leak the real IP.
 /// A node that has yet to run cannot have a tunnel and already starts over the WAN, so only the armed
 /// killswitch holds its refuel back; waiting for a tunnel there would wait for the gas it is missing.
 /// A worker spawned armed has no target yet, and nothing but a tunnel gets past its lockdown.
-fn refuel_reaches_cow(phase: &Phase, killswitch_armed: bool, has_target: bool) -> bool {
+fn refuel_reaches_cow_directly(phase: &Phase, killswitch_armed: bool, has_target: bool) -> bool {
     match phase {
-        Phase::Connected(_) => true,
         Phase::Starting { .. } | Phase::HoprSyncing => !killswitch_armed,
         _ => !has_target && !killswitch_armed,
     }
@@ -4169,7 +4174,7 @@ mod tests {
             mut core, _state_home, ..
         } = fresh_core().await;
         core.refuel = RefuelState::InFlight;
-        core.phase = Phase::HoprSyncing;
+        core.phase = Phase::Connected(attempt("exit", UpPhase::AdjustToMain));
         core.target = Some("exit".to_string());
         let attempt = core.cancel_refuel.clone();
 
@@ -4933,36 +4938,52 @@ mod tests {
 
     // A node without gas never runs, so a refuel waiting for its tunnel would wait forever.
     #[test]
-    fn a_node_yet_to_run_refuels_with_a_target_set() {
-        assert!(refuel_reaches_cow(&starting(), false, true));
-        assert!(refuel_reaches_cow(&Phase::HoprSyncing, false, true));
+    fn a_node_yet_to_run_refuels_directly_with_a_target_set() {
+        assert!(refuel_reaches_cow_directly(&starting(), false, true));
+        assert!(refuel_reaches_cow_directly(&Phase::HoprSyncing, false, true));
     }
 
     #[test]
     fn a_node_yet_to_run_does_not_refuel_through_the_armed_killswitch() {
-        assert!(!refuel_reaches_cow(&starting(), true, true));
-        assert!(!refuel_reaches_cow(&Phase::HoprSyncing, true, false));
+        assert!(!refuel_reaches_cow_directly(&starting(), true, true));
+        assert!(!refuel_reaches_cow_directly(&Phase::HoprSyncing, true, false));
     }
 
     #[test]
-    fn a_running_node_with_a_target_refuels_only_through_its_tunnel() {
-        assert!(!refuel_reaches_cow(&Phase::HoprRunning, false, true));
-        assert!(!refuel_reaches_cow(
+    fn a_running_node_refuels_directly_only_without_a_target_or_an_armed_killswitch() {
+        assert!(!refuel_reaches_cow_directly(&Phase::HoprRunning, false, true));
+        assert!(!refuel_reaches_cow_directly(
             &Phase::Connecting(attempt("exit", UpPhase::KillswitchLockdown)),
             true,
             true
         ));
-        assert!(refuel_reaches_cow(
-            &Phase::Connected(attempt("exit", UpPhase::AdjustToMain)),
-            true,
-            true
-        ));
-        assert!(refuel_reaches_cow(&Phase::HoprRunning, false, false));
+        assert!(refuel_reaches_cow_directly(&Phase::HoprRunning, false, false));
+        assert!(!refuel_reaches_cow_directly(&Phase::HoprRunning, true, false));
     }
 
-    #[test]
-    fn a_running_node_without_a_target_does_not_refuel_through_the_armed_killswitch() {
-        assert!(!refuel_reaches_cow(&Phase::HoprRunning, true, false));
+    #[tokio::test]
+    async fn a_refuel_leaves_only_through_the_tunnel_unless_the_config_allows_more() {
+        let TestCore {
+            mut core, _state_home, ..
+        } = fresh_core().await;
+        assert!(core.config.refuel.only_when_connected);
+
+        for phase in [starting(), Phase::HoprSyncing, Phase::HoprRunning] {
+            core.phase = phase;
+            assert!(!core.refuel_reaches_cow(), "{:?}", core.phase);
+        }
+        core.phase = Phase::Connected(attempt("exit", UpPhase::AdjustToMain));
+        core.killswitch_armed = true;
+        core.target = Some("exit".to_string());
+        assert!(core.refuel_reaches_cow());
+
+        core.config.refuel.only_when_connected = false;
+        assert!(core.refuel_reaches_cow());
+        core.phase = Phase::HoprRunning;
+        assert!(!core.refuel_reaches_cow());
+        core.killswitch_armed = false;
+        core.target = None;
+        assert!(core.refuel_reaches_cow());
     }
 
     fn with_sidecar(mut conn: connection::up::Up) -> connection::up::Up {
