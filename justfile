@@ -73,7 +73,7 @@ system-tests test_binary="gnosis_vpn-system_tests":
 
     : "${SYSTEM_TEST_HOPRD_ID:?SYSTEM_TEST_HOPRD_ID must be set to run system tests}"
     : "${SYSTEM_TEST_HOPRD_ID_PASSWORD:?SYSTEM_TEST_HOPRD_ID_PASSWORD must be set to run system tests}"
-    : "${SYSTEM_TEST_NETWORK:?SYSTEM_TEST_NETWORK must be set to run system tests (jura-dev|piz-palu-dev)}"
+    : "${SYSTEM_TEST_NETWORK:?SYSTEM_TEST_NETWORK must be set to run system tests (piz-palu-prod)}"
     : "${SYSTEM_TEST_WORKER_BINARY:?SYSTEM_TEST_WORKER_BINARY must be set to run system tests}"
     : "${SYSTEM_TEST_ROOT_BINARY:?SYSTEM_TEST_ROOT_BINARY must be set to run system tests}"
     : "${SYSTEM_TEST_CTL_BINARY:?SYSTEM_TEST_CTL_BINARY must be set to run system tests}"
@@ -90,26 +90,11 @@ system-tests test_binary="gnosis_vpn-system_tests":
 
     blokli_url="${SYSTEM_TEST_BLOKLI_URL:-$(cat "${network_dir}/blokli-url")}"
 
-    # Discovery checks run only on networks that list the exits they must find
-    expected_exits_args=()
-    if [ -f "${network_dir}/expected-exits.toml" ]; then
-        expected_exits_args=(--expectedExits "${network_dir}/expected-exits.toml")
-    fi
-
-    # Networks whose client config sets a PIX strategy must pay for a chunk on the final connection
-    pix_args=()
-    if grep -q '^\[pix_strategy\]' "${network_dir}/config.toml"; then
-        pix_args=(--expectPix)
-    fi
-
     # Name the resolved target up front so a failed run does not need the secrets UI to explain itself
     echo "=== system test target ==="
     echo "  network:   ${SYSTEM_TEST_NETWORK}"
     echo "  blokli:    ${blokli_url}"
-    echo "  expected:  ${expected_exits_args[1]:-none}"
-    echo "  pix:       ${pix_args[0]:-off}"
-    grep -o '^\[destinations\.[^]]*\]' "${network_dir}/config.toml" | sed 's/^/  destination: /' || true
-    # Hashing the encrypted keystore leaks nothing but pins which identity ran; a hash matching the other line means the secret ternary fell through
+    # Hashing the encrypted keystore leaks nothing but pins which identity ran
     echo "  identity:  sha256:$(printf %s "${SYSTEM_TEST_HOPRD_ID}" | sha256sum | cut -c1-12)"
     echo "  root:      ${SYSTEM_TEST_ROOT_BINARY}"
     echo "  worker:    ${SYSTEM_TEST_WORKER_BINARY}"
@@ -171,4 +156,4 @@ system-tests test_binary="gnosis_vpn-system_tests":
     sudo chmod 0755 "${worker_binary}" "${ctl_binary}"
 
     # Run the test binary with the appropriate environment variables
-    sudo CARGO_BIN_EXE_GNOSIS_VPN_ROOT="${SYSTEM_TEST_ROOT_BINARY}" CARGO_BIN_EXE_GNOSIS_VPN_CTL="${ctl_binary}" SYSTEM_TEST_WORKER_USER="${worker_user}" GNOSISVPN_WORKER_BINARY="${worker_binary}" RUST_LOG="debug" {{ test_binary }} --blokliUrl "${blokli_url}" "${expected_exits_args[@]}" "${pix_args[@]}"
+    sudo CARGO_BIN_EXE_GNOSIS_VPN_ROOT="${SYSTEM_TEST_ROOT_BINARY}" CARGO_BIN_EXE_GNOSIS_VPN_CTL="${ctl_binary}" SYSTEM_TEST_WORKER_USER="${worker_user}" GNOSISVPN_WORKER_BINARY="${worker_binary}" RUST_LOG="debug" {{ test_binary }} --blokliUrl "${blokli_url}"

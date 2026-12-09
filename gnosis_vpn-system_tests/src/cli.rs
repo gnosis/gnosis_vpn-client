@@ -1,5 +1,4 @@
 use clap::{Args, Parser, Subcommand};
-use std::path::PathBuf;
 use url::Url;
 
 #[derive(Debug, Parser)]
@@ -23,7 +22,7 @@ pub struct SharedArgs {
         long = "blokliUrl",
         env = "SYSTEM_TEST_BLOKLI_URL",
         value_name = "URL",
-        default_value = "https://blokli.piz-palu.dev.gnosisvpn.io/"
+        default_value = "https://blokli.piz-palu.gnosisvpn.io/"
     )]
     pub blokli_url: Url,
 
@@ -47,14 +46,6 @@ pub struct SharedArgs {
         default_value = "gvpn-test"
     )]
     pub worker_user: String,
-
-    /// Exits the network must discover, with their expected countries; discovery checks are skipped without it.
-    #[arg(long = "expectedExits", env = "SYSTEM_TEST_EXPECTED_EXITS", value_name = "PATH")]
-    pub expected_exits: Option<PathBuf>,
-
-    /// Exits sell PIX chunks; the connection must pay for one.
-    #[arg(long = "expectPix", env = "SYSTEM_TEST_EXPECT_PIX", default_value_t = false)]
-    pub expect_pix: bool,
 }
 
 #[derive(Debug, Clone, Copy, Args)]

@@ -1,6 +1,5 @@
 use anyhow::{Result, anyhow};
-use serde::Deserialize;
-use std::{path::Path, time::Duration};
+use std::time::Duration;
 use tracing::{info, warn};
 
 use crate::{
@@ -13,7 +12,7 @@ use crate::{
     },
     report::{ReportTable, RowStatus},
 };
-use gnosis_vpn_ipc::{Address, Destination, PixPhase};
+use gnosis_vpn_ipc::{Destination, PixPhase};
 
 const SERVICE_TIMEOUT: Duration = Duration::from_secs(30);
 const SAFE_TIMEOUT: Duration = Duration::from_mins(1);
@@ -21,7 +20,6 @@ const NODE_RUNNING_TIMEOUT: Duration = Duration::from_mins(30);
 // Balances stay unavailable for up to a minute after Running while the channel list loads.
 const NODE_FUNDING_TIMEOUT: Duration = Duration::from_mins(2);
 const DISCOVERY_TIMEOUT: Duration = Duration::from_mins(5);
-const GEOLOCATION_TIMEOUT: Duration = Duration::from_mins(2);
 const PATH_SETTLE_TIME: Duration = Duration::from_mins(1);
 const READY_DESTINATIONS_TIMEOUT: Duration = Duration::from_mins(10);
 const QUICK_PROBE_TIMEOUT: Duration = Duration::from_mins(1);
@@ -30,17 +28,6 @@ const CONNECTION_TIMEOUT: Duration = Duration::from_mins(10);
 const DOWNLOAD_SIZE_BYTES: u64 = 250_000;
 const DISCONNECTION_TIMEOUT: Duration = Duration::from_secs(15);
 const PIX_FUNDED_TIMEOUT: Duration = Duration::from_mins(10);
-
-#[derive(Debug, Deserialize)]
-struct ExpectedExits {
-    exit: Vec<ExpectedExit>,
-}
-
-#[derive(Debug, Deserialize)]
-struct ExpectedExit {
-    address: String,
-    country: String,
-}
 
 pub struct SystemTestWorkflow {
     cli: Cli,
@@ -66,10 +53,7 @@ impl SystemTestWorkflow {
     pub async fn run(self) -> Result<()> {
         self.ensure_daemon_ready().await?;
 
-        match &self.cli.shared.expected_exits {
-            Some(path) => self.verify_exit_discovery(path).await?,
-            None => info!("no expected exits for this network, skipping discovery checks"),
-        }
+        self.verify_exit_discovery().await?;
 
         let readiness = self
             .client
@@ -107,9 +91,7 @@ impl SystemTestWorkflow {
             None => info!("no additional commands to run"),
         };
 
-        if self.cli.shared.expect_pix {
-            self.verify_pix_funded(&destination).await?;
-        }
+        self.verify_pix_funded(&destination).await?;
 
         self.close_connection(DISCONNECTION_TIMEOUT).await?;
         self.client.stop().await?;
@@ -129,56 +111,38 @@ impl SystemTestWorkflow {
         Ok(())
     }
 
-    /// Every expected exit must be discovered from the registry and placed in its expected country.
-    async fn verify_exit_discovery(&self, path: &Path) -> Result<()> {
-        let content = std::fs::read_to_string(path)?;
-        let expected = toml::from_str::<ExpectedExits>(&content)?.exit;
-        let addresses = expected
-            .iter()
-            .map(|exit| exit.address.parse::<Address>())
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|error| anyhow!("invalid expected exit address in {}: {error}", path.display()))?;
-
-        let discovered = self
-            .client
-            .wait_for_discovered_exits(&addresses, DISCOVERY_TIMEOUT)
-            .await?;
-        let mut discovery_report = ReportTable::new("exit", &[]);
-        for (exit, destination) in expected.iter().zip(&discovered) {
-            let status = match destination {
-                Some(_) => RowStatus::Success,
-                None => RowStatus::Failure("not discovered".to_string()),
-            };
-            discovery_report.add_row(exit.address.clone(), status, Vec::new());
+    /// The registry must yield exits, and each must geolocate to some country.
+    async fn verify_exit_discovery(&self) -> Result<()> {
+        let exits = self.client.wait_for_geolocated_exits(DISCOVERY_TIMEOUT).await?;
+        if exits.is_empty() {
+            return Err(anyhow!("no exits discovered from the registry"));
         }
-        info!("\n\n{}", discovery_report.render());
-        let undiscovered = discovered.iter().filter(|dest| dest.is_none()).count();
-        if undiscovered > 0 {
+
+        let mut report = ReportTable::new("exit", &["country"]);
+        let mut unresolved = 0;
+        for exit in &exits {
+            match &exit.geo {
+                Some(geo) => report.add_row(
+                    exit.address.to_string(),
+                    RowStatus::Success,
+                    vec![geo.country.to_string()],
+                ),
+                None => {
+                    unresolved += 1;
+                    report.add_row(
+                        exit.address.to_string(),
+                        RowStatus::Failure("no country".to_string()),
+                        vec!["-".to_string()],
+                    );
+                }
+            }
+        }
+        info!("\n\n{}", report.render());
+        if unresolved > 0 {
             return Err(anyhow!(
-                "{undiscovered} of {} expected exits not discovered",
-                expected.len()
+                "{unresolved} of {} discovered exits have no country",
+                exits.len()
             ));
-        }
-
-        let countries = self
-            .client
-            .wait_for_exit_countries(&addresses, GEOLOCATION_TIMEOUT)
-            .await?;
-        let mut location_report = ReportTable::new("exit", &["expected", "resolved"]);
-        let mut mislocated = 0;
-        for (exit, country) in expected.iter().zip(&countries) {
-            let resolved = country.clone().unwrap_or_else(|| "-".to_string());
-            let status = if resolved == exit.country {
-                RowStatus::Success
-            } else {
-                mislocated += 1;
-                RowStatus::Failure("country mismatch".to_string())
-            };
-            location_report.add_row(exit.address.clone(), status, vec![exit.country.clone(), resolved]);
-        }
-        info!("\n\n{}", location_report.render());
-        if mislocated > 0 {
-            return Err(anyhow!("{mislocated} of {} expected exits mislocated", expected.len()));
         }
 
         Ok(())

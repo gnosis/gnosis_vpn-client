@@ -1,0 +1,22 @@
+# piz-palu-prod system test client config; keep in sync with the gnosis_vpn installer's linux/resources/config-piz-palu-prod.toml, minus [bootstrap]
+
+version = 7
+
+[pix_strategy]
+deposit_buffer_period     = "500ms"
+funding_min_available     = "6 wxHOPR"
+funding_top_up            = "35.35 wxHOPR"
+max_deposit_retries       = 3
+max_deposit_tracking_time = "3m"
+max_ssa_allocation        = "9 wxHOPR"
+price_per_byte            = "9 000 000 000 wei wxHOPR"
+
+[connection.path_planner]
+# Prune to the 3 fastest candidate paths; the client preset keeps every relayer (0).
+min_paths_anonymity_floor = 3
+
+[connection.pix.dimensions]
+# Pinned to the exits' geometry so a hoprnet default change cannot desync client and exit.
+additional_shares = 79
+num_ssa_parts     = 4096
+ssa_part_size     = 32

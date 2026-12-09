@@ -1,5 +1,5 @@
 use gnosis_vpn_ipc::{
-    self as ipc, Address, Balance, Balances, CallError, ConnectResponse, Connection, Destination, DestinationId,
+    self as ipc, Balance, Balances, CallError, ConnectResponse, Connection, Destination, DestinationId,
     DestinationSource, DestinationStatus, DisconnectResponse, FundingLevel, NerdStats, PixChunkStats, PixCounters,
     PixPhase, QuickProbeCheck, QuickProbeResponse, QuickProbeState, Request, Response, RouteHealthState, RunMode,
     StartClientResponse, Status, StopClientResponse,
@@ -395,51 +395,19 @@ impl ControlClient {
         Ok(())
     }
 
-    /// Polls until every address is a discovered destination; on timeout returns the last snapshot, one entry per address.
-    pub async fn wait_for_discovered_exits(
-        &self,
-        addresses: &[Address],
-        timeout: Duration,
-    ) -> anyhow::Result<Vec<Option<Destination>>> {
-        lib::wait_for_condition("exit discovery", timeout, Duration::from_secs(10), || async {
+    /// Polls until the registry yielded exits and each has a country; on timeout returns the last snapshot.
+    pub async fn wait_for_geolocated_exits(&self, timeout: Duration) -> anyhow::Result<Vec<Destination>> {
+        lib::wait_for_condition("exit discovery", timeout, Duration::from_secs(5), || async {
             let Ok(Some(status)) = self.status().await else {
                 return Ok(ConditionCheck::Pending);
             };
-            let exits = discovered_exits(&status, addresses);
-            let missing = exits.iter().filter(|exit| exit.is_none()).count();
-            if missing == 0 {
+            let exits = discovered_exits(&status);
+            let unresolved = exits.iter().filter(|exit| exit.geo.is_none()).count();
+            if !exits.is_empty() && unresolved == 0 {
                 return Ok(ConditionCheck::Ready(exits));
             }
-            warn!(
-                missing,
-                expected = addresses.len(),
-                "waiting for exits to be discovered"
-            );
+            warn!(discovered = exits.len(), unresolved, "waiting for geolocated exits");
             Ok(ConditionCheck::PendingWithValue(exits))
-        })
-        .await
-    }
-
-    /// Polls until every discovered address has a country; on timeout returns the last snapshot, one entry per address.
-    pub async fn wait_for_exit_countries(
-        &self,
-        addresses: &[Address],
-        timeout: Duration,
-    ) -> anyhow::Result<Vec<Option<String>>> {
-        lib::wait_for_condition("exit geolocation", timeout, Duration::from_secs(5), || async {
-            let Ok(Some(status)) = self.status().await else {
-                return Ok(ConditionCheck::Pending);
-            };
-            let countries = discovered_exits(&status, addresses)
-                .into_iter()
-                .map(|exit| exit.and_then(|dest| dest.geo).map(|geo| geo.country.to_string()))
-                .collect::<Vec<_>>();
-            let unresolved = countries.iter().filter(|country| country.is_none()).count();
-            if unresolved == 0 {
-                return Ok(ConditionCheck::Ready(countries));
-            }
-            warn!(unresolved, expected = addresses.len(), "waiting for exit countries");
-            Ok(ConditionCheck::PendingWithValue(countries))
         })
         .await
     }
@@ -481,24 +449,19 @@ fn ensure_run_funded(balances: &Balances) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The destination discovered at each address; a configured-only entry does not count.
-fn discovered_exits(status: &Status, addresses: &[Address]) -> Vec<Option<Destination>> {
-    addresses
+/// A configured-only entry does not count.
+fn discovered_exits(status: &Status) -> Vec<Destination> {
+    status
+        .destinations
         .iter()
-        .map(|address| {
-            status
-                .destinations
-                .iter()
-                .map(|state| &state.destination)
-                .find(|dest| {
-                    let from_discovery = matches!(
-                        dest.source,
-                        DestinationSource::Discovered | DestinationSource::ConfiguredAndDiscovered
-                    );
-                    dest.address == *address && from_discovery
-                })
-                .cloned()
+        .map(|state| &state.destination)
+        .filter(|dest| {
+            matches!(
+                dest.source,
+                DestinationSource::Discovered | DestinationSource::ConfiguredAndDiscovered
+            )
         })
+        .cloned()
         .collect()
 }
 
@@ -555,7 +518,7 @@ impl DestinationReadiness {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gnosis_vpn_ipc::{BalanceRecommendation, FundingStatus, NodeInfo};
+    use gnosis_vpn_ipc::{Address, BalanceRecommendation, FundingStatus, NodeInfo};
 
     fn piz_palu_dev(safe: &str, pool: &str) -> Balances {
         Balances {
