@@ -2143,7 +2143,7 @@ impl Core {
             return Duration::ZERO;
         }
         let retries = self.start_retries.get_or_insert_with(|| HOPR_START_BACKOFF.build());
-        retries.next().unwrap_or(HOPR_START_MAX_DELAY)
+        retries.next().unwrap_or(HOPR_START_MAX_DELAY).min(HOPR_START_MAX_DELAY)
     }
 
     /// Lets the refuel sell from a Safe the chain confirmed, and watches the gas of the node starting on it.
@@ -4527,12 +4527,18 @@ mod tests {
         assert!(cache_dir.join("hopr.safe.stale").exists());
     }
 
-    #[test]
-    fn start_backoff_never_gives_up_and_stays_capped() {
-        let delays: Vec<Duration> = HOPR_START_BACKOFF.build().take(100).collect();
-        assert_eq!(delays.len(), 100);
-        // Jitter adds up to one more delay on top of the cap.
-        assert!(delays.iter().all(|d| *d <= 2 * HOPR_START_MAX_DELAY));
+    #[tokio::test]
+    async fn start_backoff_never_gives_up_and_stays_capped() {
+        let TestCore { mut core, .. } = fresh_core().await;
+        core.start_issue = Some(ipc::StartupIssue {
+            kind: ipc::StartupIssueKind::Other,
+            message: "insufficient funds".to_string(),
+            since: SystemTime::now(),
+        });
+
+        let delays: Vec<Duration> = (0..100).map(|_| core.next_start_delay()).collect();
+
+        assert!(delays.iter().all(|d| *d > Duration::ZERO && *d <= HOPR_START_MAX_DELAY));
     }
 
     #[tokio::test]
