@@ -197,7 +197,7 @@ impl Error {
         startup_issue::kind(failure)
     }
 
-    /// A node start that fails this way fails again on every retry: config, identity or version.
+    /// A node start that fails this way fails again on every retry: config or identity.
     pub(crate) fn is_final_start_error(&self) -> bool {
         use edgli::errors::EdgliError;
         use edgli::hopr_lib::errors::HoprLibError;
@@ -205,16 +205,13 @@ impl Error {
 
         match self {
             Error::WorkerParams(Params::IOFile { .. } | Params::HoprIdentity(_)) => true,
-            Error::Hopr(HoprError::Start(err)) => {
-                let is_config_error = matches!(
-                    err,
-                    EdgliError::ConfigError(_)
-                        | EdgliError::InvalidSetting { .. }
-                        | EdgliError::HoprLibError(HoprLibError::ConfigurationError(_) | HoprLibError::BuilderError(_))
-                );
-                let needs_update = err.failure_kind() == edgli::FailureKind::Incompatible;
-                is_config_error || needs_update
-            }
+            // Not `FailureKind::Incompatible`: edgli also gives it for one bad Blokli response.
+            Error::Hopr(HoprError::Start(err)) => matches!(
+                err,
+                EdgliError::ConfigError(_)
+                    | EdgliError::InvalidSetting { .. }
+                    | EdgliError::HoprLibError(HoprLibError::ConfigurationError(_) | HoprLibError::BuilderError(_))
+            ),
             _ => false,
         }
     }
