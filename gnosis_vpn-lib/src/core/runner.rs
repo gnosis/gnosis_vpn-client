@@ -196,6 +196,28 @@ impl Error {
         };
         startup_issue::kind(failure)
     }
+
+    /// A node start that fails this way fails again on every retry: config, identity or version.
+    pub(crate) fn is_final_start_error(&self) -> bool {
+        use edgli::errors::EdgliError;
+        use edgli::hopr_lib::errors::HoprLibError;
+        use worker_params::Error as Params;
+
+        match self {
+            Error::WorkerParams(Params::IOFile { .. } | Params::HoprIdentity(_) | Params::Config(_)) => true,
+            Error::Hopr(HoprError::Start(err)) => {
+                let is_config_error = matches!(
+                    err,
+                    EdgliError::ConfigError(_)
+                        | EdgliError::InvalidSetting { .. }
+                        | EdgliError::HoprLibError(HoprLibError::ConfigurationError(_) | HoprLibError::BuilderError(_))
+                );
+                let needs_update = err.failure_kind() == edgli::FailureKind::Incompatible;
+                is_config_error || needs_update
+            }
+            _ => false,
+        }
+    }
 }
 
 pub(crate) async fn minimum_balance_recommendation(
@@ -965,6 +987,54 @@ mod tests {
         Error::Hopr(HoprError::HoprLib(edgli::hopr_lib::errors::HoprLibError::GeneralError(
             "chain not ready".to_string(),
         )))
+    }
+
+    #[test]
+    fn config_and_identity_errors_end_the_start_retries() {
+        use edgli::errors::EdgliError;
+        use edgli::hopr_lib::errors::HoprLibError;
+
+        let finals = [
+            Error::WorkerParams(worker_params::Error::IOFile {
+                path: PathBuf::from("/identity.pass"),
+                source: std::io::Error::from(std::io::ErrorKind::PermissionDenied),
+            }),
+            Error::WorkerParams(worker_params::Error::HoprIdentity(
+                crate::hopr::identity::Error::KeyPair("wrong password".to_string()),
+            )),
+            Error::WorkerParams(worker_params::Error::Config(hopr_config::Error::Output(
+                "bad safe address".to_string(),
+            ))),
+            Error::Hopr(HoprError::Start(EdgliError::ConfigError("bad host".to_string()))),
+            Error::Hopr(HoprError::Start(EdgliError::HoprLibError(HoprLibError::BuilderError(
+                "missing",
+            )))),
+        ];
+        for err in finals {
+            assert!(err.is_final_start_error(), "{err} should be final");
+        }
+    }
+
+    #[test]
+    fn missing_funds_and_untyped_errors_keep_the_start_retrying() {
+        use edgli::errors::EdgliError;
+        use edgli::hopr_lib::errors::HoprLibError;
+
+        let transients = [
+            Error::Hopr(HoprError::Start(EdgliError::HoprLibError(
+                HoprLibError::InsufficientFunds("registering the safe".to_string()),
+            ))),
+            // Final, but only its message says so until hopr-lib types it.
+            Error::Hopr(HoprError::Start(EdgliError::HoprLibError(HoprLibError::GeneralError(
+                "node registered with different safe".to_string(),
+            )))),
+            Error::Hopr(HoprError::Construction(
+                "no local port for the relayer side-car".to_string(),
+            )),
+        ];
+        for err in transients {
+            assert!(!err.is_final_start_error(), "{err} should be retried");
+        }
     }
 
     // A connect waits for the first usable fetch; a 90 s wait would stall it.
