@@ -3,8 +3,7 @@ use std::time::{Duration, SystemTime};
 use tracing::{info, warn};
 
 use crate::{
-    cli::{Cli, Command},
-    download,
+    cli::Cli,
     fixtures::{
         control_client::{self, ConnectOutcome, ControlClient, RankedDestination},
         lib,
@@ -116,11 +115,6 @@ impl SystemTestWorkflow {
 
         summary.begin(Step::SmokeTest);
         self.run_smoke_test(summary).await?;
-
-        match &self.cli.command {
-            Some(Command::Download(args)) => download::run_downloads(args).await?,
-            None => info!("no additional commands to run"),
-        };
 
         summary.begin(Step::PixPayment);
         self.verify_pix_funded(&destination, summary).await?;

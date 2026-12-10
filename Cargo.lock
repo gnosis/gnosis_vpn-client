@@ -4554,7 +4554,6 @@ dependencies = [
  "clap",
  "exitcode",
  "gnosis_vpn-ipc",
- "reqwest",
  "rustix",
  "serde_json",
  "tokio",

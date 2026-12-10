@@ -1,5 +1,4 @@
 mod cli;
-mod download;
 mod fixtures;
 mod report;
 mod summary;
