@@ -1,10 +1,14 @@
 use anyhow::Context;
-use std::{path::PathBuf, time::Duration};
+use std::{
+    net::{IpAddr, Ipv4Addr},
+    path::PathBuf,
+    time::Duration,
+};
 use tokio::time::Instant;
 use tracing::{debug, warn};
-use url::{Url, form_urlencoded::Serializer};
 
-const BASE_DOWNLOAD_URL: &str = "https://speed.cloudflare.com/__down";
+// The smoke test's egress check reads the same endpoint.
+const TRACE_URL: &str = "https://cloudflare.com/cdn-cgi/trace";
 
 /// Result of a single condition evaluation.
 #[derive(Debug)]
@@ -56,49 +60,24 @@ where
     }
 }
 
-/// Downloads a file of the provided size.
-pub async fn download_file(size_bytes: u64) -> anyhow::Result<()> {
-    let mut download_url = Url::parse(BASE_DOWNLOAD_URL)?;
-
-    let existing_pairs = download_url
-        .query_pairs()
-        .map(|(k, v)| (k.into_owned(), v.into_owned()))
-        .collect::<Vec<_>>();
-
-    let size_param = size_bytes.to_string();
-    let mut serializer = Serializer::new(String::new());
-    for (k, v) in existing_pairs {
-        if k == "bytes" {
-            continue;
-        }
-        serializer.append_pair(&k, &v);
-    }
-    serializer.append_pair("bytes", &size_param);
-    let query = serializer.finish();
-    download_url.set_query(Some(&query));
-
-    debug!(url = %download_url, size_bytes, "downloading random file");
-    let mut resp = reqwest::Client::builder()
-        .timeout(Duration::from_secs(60))
+/// The public IPv4 address Cloudflare sees for this host.
+pub async fn public_ipv4() -> anyhow::Result<Ipv4Addr> {
+    // The tunnel blackholes IPv6, so a leak shows up on IPv4
+    let body = reqwest::Client::builder()
+        .local_address(IpAddr::V4(Ipv4Addr::UNSPECIFIED))
+        .timeout(Duration::from_secs(30))
         .build()?
-        .get(download_url.clone())
+        .get(TRACE_URL)
         .send()
         .await?
-        .error_for_status()?;
-    let mut total_bytes: u64 = 0;
-    while let Some(chunk) = resp.chunk().await? {
-        total_bytes = total_bytes.saturating_add(chunk.len() as u64);
-    }
-    if total_bytes == 0 {
-        warn!("downloaded body from {download_url} was empty");
-    } else if total_bytes != size_bytes {
-        warn!(
-            expected = size_bytes,
-            actual = total_bytes,
-            "downloaded body had unexpected size"
-        );
-    }
-    Ok(())
+        .error_for_status()?
+        .text()
+        .await?;
+    let ip = body
+        .lines()
+        .find_map(|line| line.strip_prefix("ip="))
+        .with_context(|| format!("no ip line in {TRACE_URL}"))?;
+    ip.parse().with_context(|| format!("{TRACE_URL} returned ip {ip}"))
 }
 
 /// Attempts to resolve the a binary path for the current build profile.

@@ -68,6 +68,22 @@
         "type": "github"
       }
     },
+    "gnosis_vpn-testenv": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1795601790,
+        "narHash": "sha256-uTN4cGH4khwdut86HNbL/RABVhagZKQv7PaRn5q2jKk=",
+        "owner": "gnosis",
+        "repo": "gnosis_vpn-testenv",
+        "rev": "897687039ea1931bdfed4cc4395f7bd14ae0322e",
+        "type": "github"
+      },
+      "original": {
+        "owner": "gnosis",
+        "repo": "gnosis_vpn-testenv",
+        "type": "github"
+      }
+    },
     "nix-lib": {
       "inputs": {
         "crane": [
@@ -159,6 +175,7 @@
       "inputs": {
         "crane": "crane",
         "flake-parts": "flake-parts",
+        "gnosis_vpn-testenv": "gnosis_vpn-testenv",
         "nix-lib": "nix-lib",
         "nixpkgs": "nixpkgs",
         "pre-commit": "pre-commit",

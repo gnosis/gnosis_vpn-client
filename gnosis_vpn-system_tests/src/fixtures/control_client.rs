@@ -1,5 +1,5 @@
 use gnosis_vpn_ipc::{
-    self as ipc, Balance, Balances, CallError, ConnectResponse, Connection, Destination, DestinationId,
+    self as ipc, Balance, Balances, CallError, ConnectIssue, ConnectResponse, Connection, Destination, DestinationId,
     DestinationSource, DestinationStatus, DisconnectResponse, FundingLevel, NerdStats, PixChunkStats, PixCounters,
     PixPhase, QuickProbeCheck, QuickProbeResponse, QuickProbeState, Request, Response, RouteHealthState, RunMode,
     StartClientResponse, Status, StopClientResponse,
@@ -14,6 +14,8 @@ use crate::fixtures::lib::{self, ConditionCheck};
 
 const STRONG_DESTINATIONS: usize = 3;
 const STRONG_PERCENT_OF_BEST: u8 = 60;
+// Fine enough to time the connect steps, which take seconds each.
+const CONNECT_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Thin wrapper around the gnosis_vpn control socket used during system tests.
 pub struct ControlClient {
@@ -266,40 +268,51 @@ impl ControlClient {
         .await
     }
 
-    /// Ensures a specific destination reaches the Connected state.
+    /// Polls until the destination is Connected, recording each step change since `requested_at`.
     pub async fn wait_for_connection_established(
         &self,
         destination: &Destination,
+        requested_at: SystemTime,
         timeout: Duration,
-    ) -> anyhow::Result<()> {
-        lib::wait_for_condition("connection settlement", timeout, Duration::from_secs(5), || async {
-            match self.status().await {
-                Ok(Some(status)) => {
-                    let dest_id = &destination.id;
-                    let is_ours = status.connection.destination() == Some(dest_id);
-                    let is_connected = is_ours && matches!(status.connection, Connection::Connected { .. });
-                    let connecting_phase = match &status.connection {
-                        Connection::Connecting { phase, .. } if is_ours => Some(phase),
-                        _ => None,
-                    };
-
-                    if is_connected {
-                        info!(%dest_id, "connection established successfully");
-                        Ok(ConditionCheck::Ready(()))
-                    } else if let Some(phase) = connecting_phase {
-                        warn!(?phase, %dest_id, "connection is being established");
-                        Ok(ConditionCheck::Pending)
-                    } else {
-                        warn!(%dest_id, "connection state is unknown");
-                        Ok(ConditionCheck::Pending)
+    ) -> ConnectReport {
+        let mut report = ConnectReport {
+            timeline: Vec::new(),
+            retries: 0,
+            outcome: ConnectOutcome::TimedOut,
+        };
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if let Ok(Some(status)) = self.status().await {
+                let is_ours = status.connection.destination() == Some(&destination.id);
+                match status.connection {
+                    Connection::Connected {
+                        since, tunnel_ping_rtt, ..
+                    } if is_ours => {
+                        let after = since.duration_since(requested_at).unwrap_or_default();
+                        info!(dest_id = %destination.id, ?after, "connection established");
+                        report.outcome = ConnectOutcome::Connected { after, tunnel_ping_rtt };
+                        return report;
                     }
+                    Connection::Connecting { phase, step, issue, .. } if is_ours => {
+                        let mut label = format!("{step:?} ({phase:?})");
+                        report.note_issue(&mut label, issue);
+                        report.record(label, requested_at);
+                    }
+                    Connection::Reconnecting { phase, step, issue, .. } if is_ours => {
+                        let mut label = match (step, phase) {
+                            (Some(step), Some(phase)) => format!("reconnecting: {step:?} ({phase:?})"),
+                            (Some(step), None) => format!("reconnecting: {step:?}"),
+                            (None, _) => "reconnecting".to_string(),
+                        };
+                        report.note_issue(&mut label, issue);
+                        report.record(label, requested_at);
+                    }
+                    _ => warn!(dest_id = %destination.id, "connection state is unknown"),
                 }
-                Ok(None) => Ok(ConditionCheck::Pending),
-                Err(_) => Ok(ConditionCheck::Pending),
             }
-        })
-        .await?;
-        Ok(())
+            tokio::time::sleep(CONNECT_POLL_INTERVAL).await;
+        }
+        report
     }
 
     /// Runs one quick probe against the destination and returns its result.
@@ -344,26 +357,13 @@ impl ControlClient {
         timeout: Duration,
     ) -> anyhow::Result<Option<PixChunkStats>> {
         lib::wait_for_condition("pix funded", timeout, Duration::from_secs(5), || async {
-            let Ok(Some(status)) = self.status().await else {
-                return Ok(ConditionCheck::Pending);
-            };
-            let pix = match status.connection {
-                Connection::Connecting {
-                    destination: dest, pix, ..
-                }
-                | Connection::Connected {
-                    destination: dest, pix, ..
-                } if dest == destination.id => pix,
-                _ => None,
-            };
-            let Some(stats) = pix else {
+            let Some(stats) = self.pix_stats(destination).await else {
                 warn!(dest_id = %destination.id, "no pix session yet");
                 return Ok(ConditionCheck::PendingWithValue(None));
             };
             match stats.phase {
-                PixPhase::Funded => Ok(ConditionCheck::Ready(Some(stats))),
                 // A failed deposit never recovers within its session
-                PixPhase::PaymentFailed => Err(anyhow::anyhow!("pix payment failed: {stats:?}")),
+                PixPhase::Funded | PixPhase::PaymentFailed => Ok(ConditionCheck::Ready(Some(stats))),
                 PixPhase::Free | PixPhase::PaymentPending => {
                     warn!(phase = ?stats.phase, bought = stats.bytes_bought, "waiting for pix chunks to be paid");
                     Ok(ConditionCheck::PendingWithValue(Some(stats)))
@@ -371,6 +371,20 @@ impl ControlClient {
             }
         })
         .await
+    }
+
+    /// The PIX session stats of the connection to `destination`, if it has one.
+    pub async fn pix_stats(&self, destination: &Destination) -> Option<PixChunkStats> {
+        let status = self.status().await.ok().flatten()?;
+        match status.connection {
+            Connection::Connecting {
+                destination: dest, pix, ..
+            }
+            | Connection::Connected {
+                destination: dest, pix, ..
+            } if dest == destination.id => pix,
+            _ => None,
+        }
     }
 
     /// Ensures there is no active VPN connection.
@@ -462,6 +476,49 @@ fn discovered_exits(status: &Status) -> Vec<Destination> {
         })
         .cloned()
         .collect()
+}
+
+/// How a connect went: the steps it passed and whether it got through.
+#[derive(Debug)]
+pub struct ConnectReport {
+    /// Each step change, offset from the connect request.
+    pub timeline: Vec<(Duration, String)>,
+    /// The longest streak of in-place retries seen.
+    pub retries: u32,
+    pub outcome: ConnectOutcome,
+}
+
+impl ConnectReport {
+    fn record(&mut self, label: String, requested_at: SystemTime) {
+        let is_new = self.timeline.last().is_none_or(|(_, last)| *last != label);
+        if !is_new {
+            return;
+        }
+        let offset = requested_at.elapsed().unwrap_or_default();
+        info!(?offset, step = %label, "connect step");
+        self.timeline.push((offset, label));
+    }
+
+    /// Appends what holds the attempt up and tracks the longest retry streak.
+    fn note_issue(&mut self, label: &mut String, issue: Option<ConnectIssue>) {
+        if let Some(issue) = issue {
+            self.retries = self.retries.max(issue.attempts);
+            label.push_str(&format!(", {:?} ×{}", issue.kind, issue.attempts));
+        }
+    }
+
+    pub fn last_step(&self) -> &str {
+        self.timeline.last().map_or("none seen", |(_, label)| label.as_str())
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum ConnectOutcome {
+    Connected {
+        after: Duration,
+        tunnel_ping_rtt: Option<Duration>,
+    },
+    TimedOut,
 }
 
 #[derive(Debug, Clone)]

@@ -135,6 +135,9 @@ jobs:
       - name: Build system test runner
         run: |
           nix build -L .#binary-gnosis_vpn-system_tests -o result-system-tests
+      - name: Fetch the smoke test script
+        run: |
+          nix build -L .#vpn-smoke-test -o result-smoke-test
       - name: Run the system test
         env:
           SYSTEM_TEST_NETWORK: piz-palu-prod
@@ -143,6 +146,7 @@ jobs:
           SYSTEM_TEST_WORKER_BINARY: ${{ github.workspace }}/result-release/bin/gnosis_vpn-worker
           SYSTEM_TEST_ROOT_BINARY: ${{ github.workspace }}/result-release/bin/gnosis_vpn-root
           SYSTEM_TEST_CTL_BINARY: ${{ github.workspace }}/result-release/bin/gnosis_vpn-ctl
+          SYSTEM_TEST_SMOKE_TEST_SCRIPT: ${{ github.workspace }}/result-smoke-test/bin/vpn-smoke-test
         run: just system-tests ${{ github.workspace }}/result-system-tests/bin/gnosis_vpn-system_tests
   ci-ok:
     name: CI OK

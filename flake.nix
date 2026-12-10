@@ -30,6 +30,11 @@
       inputs.crane.follows = "crane";
       inputs.rust-overlay.follows = "rust-overlay";
     };
+
+    gnosis_vpn-testenv = {
+      url = "github:gnosis/gnosis_vpn-testenv";
+      flake = false;
+    };
   };
 
   outputs =
@@ -164,6 +169,10 @@
               binary-gnosis_vpn-system_tests
               ;
             inherit pre-commit-check;
+            # The system test runs the connectivity checks of the manual smoke rounds
+            vpn-smoke-test = pkgs.runCommand "vpn-smoke-test" { } ''
+              install -Dm755 ${inputs.gnosis_vpn-testenv}/scripts/vpn-smoke-test.sh $out/bin/vpn-smoke-test
+            '';
             default = gnosisvpnPackages.binary-gnosis_vpn;
           }
           // lib.optionalAttrs pkgs.stdenv.hostPlatform.isDarwin {
