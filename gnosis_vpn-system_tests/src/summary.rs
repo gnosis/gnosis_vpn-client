@@ -1,6 +1,7 @@
 use std::{
     fmt::Write,
     io::Write as _,
+    net::Ipv4Addr,
     path::Path,
     time::{Duration, Instant},
 };
@@ -235,10 +236,10 @@ pub fn connect_section(report: &ConnectReport) -> String {
     out
 }
 
-pub fn smoke_section(passed: bool, output: &str) -> String {
+pub fn smoke_section(passed: bool, baseline_ip: Ipv4Addr, output: &str) -> String {
     let verdict = if passed { "✅ passed" } else { "❌ failed" };
     format!(
-        "{verdict} (`vpn-smoke-test.sh --quick` through the tunnel)\n\n<details><summary>Script output</summary>\n\n```\n{}\n```\n\n</details>",
+        "{verdict} (`vpn-smoke-test.sh --quick` through the tunnel)\n\n**Baseline IP:** `{baseline_ip}`, egress must differ.\n\n<details><summary>Script output</summary>\n\n```\n{}\n```\n\n</details>",
         output.trim_end()
     )
 }

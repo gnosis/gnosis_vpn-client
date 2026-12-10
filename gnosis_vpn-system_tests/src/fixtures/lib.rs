@@ -1,7 +1,14 @@
 use anyhow::Context;
-use std::{path::PathBuf, time::Duration};
+use std::{
+    net::{IpAddr, Ipv4Addr},
+    path::PathBuf,
+    time::Duration,
+};
 use tokio::time::Instant;
 use tracing::{debug, warn};
+
+// The smoke test's egress check reads the same endpoint.
+const TRACE_URL: &str = "https://cloudflare.com/cdn-cgi/trace";
 
 /// Result of a single condition evaluation.
 #[derive(Debug)]
@@ -51,6 +58,26 @@ where
         let sleep_duration = interval.min(timeout.saturating_sub(elapsed));
         tokio::time::sleep(sleep_duration).await;
     }
+}
+
+/// The public IPv4 address Cloudflare sees for this host.
+pub async fn public_ipv4() -> anyhow::Result<Ipv4Addr> {
+    // The tunnel blackholes IPv6, so a leak shows up on IPv4
+    let body = reqwest::Client::builder()
+        .local_address(IpAddr::V4(Ipv4Addr::UNSPECIFIED))
+        .timeout(Duration::from_secs(30))
+        .build()?
+        .get(TRACE_URL)
+        .send()
+        .await?
+        .error_for_status()?
+        .text()
+        .await?;
+    let ip = body
+        .lines()
+        .find_map(|line| line.strip_prefix("ip="))
+        .with_context(|| format!("no ip line in {TRACE_URL}"))?;
+    ip.parse().with_context(|| format!("{TRACE_URL} returned ip {ip}"))
 }
 
 /// Attempts to resolve the a binary path for the current build profile.

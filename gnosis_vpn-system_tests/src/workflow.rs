@@ -1,5 +1,8 @@
-use anyhow::{Result, anyhow};
-use std::time::{Duration, SystemTime};
+use anyhow::{Context, Result, anyhow};
+use std::{
+    net::Ipv4Addr,
+    time::{Duration, SystemTime},
+};
 use tracing::{info, warn};
 
 use crate::{
@@ -12,7 +15,7 @@ use crate::{
     report::{ReportTable, RowStatus},
     summary::{self, Funds, JobSummary, Step},
 };
-use gnosis_vpn_ipc::{Destination, PixPhase};
+use gnosis_vpn_ipc::{Destination, PixChunkStats, PixPhase};
 
 const SERVICE_TIMEOUT: Duration = Duration::from_secs(30);
 const SAFE_TIMEOUT: Duration = Duration::from_mins(1);
@@ -111,10 +114,15 @@ impl SystemTestWorkflow {
         let destination = self.select_best_probed(readiness.ready(), summary).await?;
 
         summary.begin(Step::Connect);
+        let baseline_ip = lib::public_ipv4().await.context("no public ip before connecting")?;
         self.establish_connection(&destination, summary).await?;
 
         summary.begin(Step::SmokeTest);
-        self.run_smoke_test(summary).await?;
+        if let Err(error) = self.run_smoke_test(baseline_ip, summary).await {
+            let stats = self.client.pix_stats(&destination).await;
+            self.record_pix(&destination, stats, summary).await;
+            return Err(error);
+        }
 
         summary.begin(Step::PixPayment);
         self.verify_pix_funded(&destination, summary).await?;
@@ -187,11 +195,22 @@ impl SystemTestWorkflow {
 
     async fn verify_pix_funded(&self, destination: &Destination, summary: &mut JobSummary) -> Result<()> {
         let stats = self.client.wait_for_pix_funded(destination, PIX_FUNDED_TIMEOUT).await?;
+        let phase = stats.as_ref().map(|s| s.phase);
+        self.record_pix(destination, stats, summary).await;
+        match phase {
+            Some(PixPhase::Funded) => Ok(()),
+            Some(PixPhase::PaymentFailed) => Err(anyhow!("pix payment failed")),
+            _ => Err(anyhow!("pix chunks not paid within {PIX_FUNDED_TIMEOUT:?}")),
+        }
+    }
+
+    /// Adds the PIX section; counters are best effort.
+    async fn record_pix(&self, destination: &Destination, stats: Option<PixChunkStats>, summary: &mut JobSummary) {
         let counters = self
             .client
             .pix_counters()
             .await
-            .inspect_err(|error| warn!(%error, "no pix counters"))
+            .inspect_err(|error| warn!(dest_id = %destination.id, %error, "no pix counters"))
             .ok()
             .flatten();
         summary.pix = counters.clone();
@@ -199,12 +218,6 @@ impl SystemTestWorkflow {
         let section = summary::pix_section(stats.as_ref(), counters.as_ref());
         info!("\n\n{section}");
         summary.add_section("PIX", section);
-
-        let is_funded = stats.as_ref().is_some_and(|s| s.phase == PixPhase::Funded);
-        if !is_funded {
-            return Err(anyhow!("pix chunks not paid within {PIX_FUNDED_TIMEOUT:?}"));
-        }
-        Ok(())
     }
 
     /// Quick-probes ready destinations best path first, a batch at a time, and picks the fastest of the first batch with an answer.
@@ -284,11 +297,11 @@ impl SystemTestWorkflow {
     }
 
     /// Fails on any FAIL check; WARNs, like an unblocked IPv6 egress, only show in the output.
-    async fn run_smoke_test(&self, summary: &mut JobSummary) -> Result<()> {
+    async fn run_smoke_test(&self, baseline_ip: Ipv4Addr, summary: &mut JobSummary) -> Result<()> {
         let script = &self.cli.shared.smoke_test;
-        info!(script = %script.display(), "running the smoke test through the tunnel");
+        info!(script = %script.display(), %baseline_ip, "running the smoke test through the tunnel");
         let output = tokio::process::Command::new(script)
-            .args(["--quick", "--no-color"])
+            .args(["--quick", "--no-color", "--baseline-ip", &baseline_ip.to_string()])
             .output()
             .await
             .map_err(|error| anyhow!("cannot run {}: {error}", script.display()))?;
@@ -297,7 +310,7 @@ impl SystemTestWorkflow {
         info!("\n\n{text}");
 
         let passed = output.status.success();
-        summary.add_section("Smoke test", summary::smoke_section(passed, &text));
+        summary.add_section("Smoke test", summary::smoke_section(passed, baseline_ip, &text));
         if passed {
             return Ok(());
         }

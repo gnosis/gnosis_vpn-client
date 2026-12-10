@@ -10,6 +10,7 @@ anyhow.workspace         = true
 clap.workspace           = true
 exitcode.workspace       = true
 gnosis_vpn-ipc.workspace = true
+reqwest.workspace        = true
 rustix                   = { workspace = true, features = ["process"] }
 serde_json.workspace     = true
 tokio.workspace          = true

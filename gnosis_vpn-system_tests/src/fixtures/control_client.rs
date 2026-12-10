@@ -1,5 +1,5 @@
 use gnosis_vpn_ipc::{
-    self as ipc, Balance, Balances, CallError, ConnectResponse, Connection, Destination, DestinationId,
+    self as ipc, Balance, Balances, CallError, ConnectIssue, ConnectResponse, Connection, Destination, DestinationId,
     DestinationSource, DestinationStatus, DisconnectResponse, FundingLevel, NerdStats, PixChunkStats, PixCounters,
     PixPhase, QuickProbeCheck, QuickProbeResponse, QuickProbeState, Request, Response, RouteHealthState, RunMode,
     StartClientResponse, Status, StopClientResponse,
@@ -295,14 +295,17 @@ impl ControlClient {
                     }
                     Connection::Connecting { phase, step, issue, .. } if is_ours => {
                         let mut label = format!("{step:?} ({phase:?})");
-                        if let Some(issue) = issue {
-                            report.retries = report.retries.max(issue.attempts);
-                            label.push_str(&format!(", {:?} ×{}", issue.kind, issue.attempts));
-                        }
+                        report.note_issue(&mut label, issue);
                         report.record(label, requested_at);
                     }
-                    Connection::Reconnecting { .. } if is_ours => {
-                        report.record("reconnecting".to_string(), requested_at)
+                    Connection::Reconnecting { phase, step, issue, .. } if is_ours => {
+                        let mut label = match (step, phase) {
+                            (Some(step), Some(phase)) => format!("reconnecting: {step:?} ({phase:?})"),
+                            (Some(step), None) => format!("reconnecting: {step:?}"),
+                            (None, _) => "reconnecting".to_string(),
+                        };
+                        report.note_issue(&mut label, issue);
+                        report.record(label, requested_at);
                     }
                     _ => warn!(dest_id = %destination.id, "connection state is unknown"),
                 }
@@ -354,26 +357,13 @@ impl ControlClient {
         timeout: Duration,
     ) -> anyhow::Result<Option<PixChunkStats>> {
         lib::wait_for_condition("pix funded", timeout, Duration::from_secs(5), || async {
-            let Ok(Some(status)) = self.status().await else {
-                return Ok(ConditionCheck::Pending);
-            };
-            let pix = match status.connection {
-                Connection::Connecting {
-                    destination: dest, pix, ..
-                }
-                | Connection::Connected {
-                    destination: dest, pix, ..
-                } if dest == destination.id => pix,
-                _ => None,
-            };
-            let Some(stats) = pix else {
+            let Some(stats) = self.pix_stats(destination).await else {
                 warn!(dest_id = %destination.id, "no pix session yet");
                 return Ok(ConditionCheck::PendingWithValue(None));
             };
             match stats.phase {
-                PixPhase::Funded => Ok(ConditionCheck::Ready(Some(stats))),
                 // A failed deposit never recovers within its session
-                PixPhase::PaymentFailed => Err(anyhow::anyhow!("pix payment failed: {stats:?}")),
+                PixPhase::Funded | PixPhase::PaymentFailed => Ok(ConditionCheck::Ready(Some(stats))),
                 PixPhase::Free | PixPhase::PaymentPending => {
                     warn!(phase = ?stats.phase, bought = stats.bytes_bought, "waiting for pix chunks to be paid");
                     Ok(ConditionCheck::PendingWithValue(Some(stats)))
@@ -381,6 +371,20 @@ impl ControlClient {
             }
         })
         .await
+    }
+
+    /// The PIX session stats of the connection to `destination`, if it has one.
+    pub async fn pix_stats(&self, destination: &Destination) -> Option<PixChunkStats> {
+        let status = self.status().await.ok().flatten()?;
+        match status.connection {
+            Connection::Connecting {
+                destination: dest, pix, ..
+            }
+            | Connection::Connected {
+                destination: dest, pix, ..
+            } if dest == destination.id => pix,
+            _ => None,
+        }
     }
 
     /// Ensures there is no active VPN connection.
@@ -493,6 +497,14 @@ impl ConnectReport {
         let offset = requested_at.elapsed().unwrap_or_default();
         info!(?offset, step = %label, "connect step");
         self.timeline.push((offset, label));
+    }
+
+    /// Appends what holds the attempt up and tracks the longest retry streak.
+    fn note_issue(&mut self, label: &mut String, issue: Option<ConnectIssue>) {
+        if let Some(issue) = issue {
+            self.retries = self.retries.max(issue.attempts);
+            label.push_str(&format!(", {:?} ×{}", issue.kind, issue.attempts));
+        }
     }
 
     pub fn last_step(&self) -> &str {
