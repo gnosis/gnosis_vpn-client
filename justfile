@@ -78,6 +78,7 @@ system-tests test_binary="gnosis_vpn-system_tests":
     : "${SYSTEM_TEST_WORKER_BINARY:?SYSTEM_TEST_WORKER_BINARY must be set to run system tests}"
     : "${SYSTEM_TEST_ROOT_BINARY:?SYSTEM_TEST_ROOT_BINARY must be set to run system tests}"
     : "${SYSTEM_TEST_CTL_BINARY:?SYSTEM_TEST_CTL_BINARY must be set to run system tests}"
+    : "${SYSTEM_TEST_SMOKE_TEST_SCRIPT:?SYSTEM_TEST_SMOKE_TEST_SCRIPT must be set to run system tests}"
 
     networks_root="{{ justfile_directory() }}/gnosis_vpn-system_tests/networks"
 
@@ -163,4 +164,4 @@ system-tests test_binary="gnosis_vpn-system_tests":
     fi
 
     # Run the test binary with the appropriate environment variables
-    sudo CARGO_BIN_EXE_GNOSIS_VPN_ROOT="${SYSTEM_TEST_ROOT_BINARY}" CARGO_BIN_EXE_GNOSIS_VPN_CTL="${ctl_binary}" SYSTEM_TEST_WORKER_USER="${worker_user}" GNOSISVPN_WORKER_BINARY="${worker_binary}" RUST_LOG="debug" {{ test_binary }} --blokliUrl "${blokli_url}" "${summary_args[@]}"
+    sudo CARGO_BIN_EXE_GNOSIS_VPN_ROOT="${SYSTEM_TEST_ROOT_BINARY}" CARGO_BIN_EXE_GNOSIS_VPN_CTL="${ctl_binary}" SYSTEM_TEST_WORKER_USER="${worker_user}" GNOSISVPN_WORKER_BINARY="${worker_binary}" RUST_LOG="debug" {{ test_binary }} --blokliUrl "${blokli_url}" --smokeTest "${SYSTEM_TEST_SMOKE_TEST_SCRIPT}" "${summary_args[@]}"

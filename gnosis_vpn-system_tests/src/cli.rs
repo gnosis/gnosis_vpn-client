@@ -48,6 +48,10 @@ pub struct SharedArgs {
     )]
     pub worker_user: String,
 
+    /// The `vpn-smoke-test.sh` run through the tunnel once connected.
+    #[arg(long = "smokeTest", env = "SYSTEM_TEST_SMOKE_TEST_SCRIPT", value_name = "PATH")]
+    pub smoke_test: PathBuf,
+
     /// Markdown file the run's summary is appended to, e.g. GitHub's `$GITHUB_STEP_SUMMARY`.
     #[arg(long = "summaryFile", value_name = "PATH")]
     pub summary_file: Option<PathBuf>,

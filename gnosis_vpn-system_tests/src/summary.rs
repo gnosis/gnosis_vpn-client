@@ -1,6 +1,13 @@
-use std::{fmt::Write, io::Write as _, path::Path};
+use std::{
+    fmt::Write,
+    io::Write as _,
+    path::Path,
+    time::{Duration, Instant},
+};
 
-use gnosis_vpn_ipc::{Address, Balance, Balances, PixCounters, WxHopr, XDai};
+use gnosis_vpn_ipc::{Address, Balance, Balances, PixChunkStats, PixCounters, WxHopr, XDai};
+
+use crate::fixtures::control_client::{ConnectOutcome, ConnectReport};
 
 const EXPLORER: &str = "https://gnosisscan.io/address";
 
@@ -36,7 +43,51 @@ struct RunsLeft {
     limited_by: &'static str,
 }
 
-/// The GitHub job summary: which identity ran, what it holds and how long that lasts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Step {
+    StartService,
+    StartNode,
+    CheckFunds,
+    DiscoverExits,
+    RankExits,
+    ProbeExits,
+    Connect,
+    SmokeTest,
+    PixPayment,
+    Disconnect,
+}
+
+impl Step {
+    fn label(self) -> &'static str {
+        match self {
+            Step::StartService => "start service",
+            Step::StartNode => "start node",
+            Step::CheckFunds => "check funds",
+            Step::DiscoverExits => "discover exits",
+            Step::RankExits => "rank exits",
+            Step::ProbeExits => "probe exits",
+            Step::Connect => "connect",
+            Step::SmokeTest => "smoke test",
+            Step::PixPayment => "PIX payment",
+            Step::Disconnect => "disconnect",
+        }
+    }
+}
+
+#[derive(Debug)]
+struct StepRecord {
+    step: Step,
+    started: Instant,
+    took: Option<Duration>,
+}
+
+#[derive(Debug)]
+struct Section {
+    title: String,
+    body: String,
+}
+
+/// The GitHub job summary: which identity ran, what it holds, and what each step saw.
 #[derive(Debug, Default)]
 pub struct JobSummary {
     pub node: Option<Address>,
@@ -44,9 +95,37 @@ pub struct JobSummary {
     pub start: Option<Funds>,
     pub end: Option<Funds>,
     pub pix: Option<PixCounters>,
+    steps: Vec<StepRecord>,
+    sections: Vec<Section>,
 }
 
 impl JobSummary {
+    /// Ends the running step; on failure the last begun step is the one that failed.
+    pub fn begin(&mut self, step: Step) {
+        self.finish_step();
+        self.steps.push(StepRecord {
+            step,
+            started: Instant::now(),
+            took: None,
+        });
+    }
+
+    pub fn finish_step(&mut self) {
+        if let Some(last) = self.steps.last_mut()
+            && last.took.is_none()
+        {
+            last.took = Some(last.started.elapsed());
+        }
+    }
+
+    /// Markdown shown below the steps, in the order the run added it.
+    pub fn add_section(&mut self, title: &str, body: String) {
+        self.sections.push(Section {
+            title: title.to_string(),
+            body,
+        });
+    }
+
     pub fn record_start(&mut self, balances: &Balances) {
         self.node = Some(balances.info.node_address);
         self.safe = Some(balances.info.safe_address);
@@ -61,35 +140,61 @@ impl JobSummary {
 
     fn render(&self, outcome: &anyhow::Result<()>) -> String {
         let mut out = String::new();
+        let failed_step = self
+            .steps
+            .last()
+            .map_or("before the first step", |last| last.step.label());
         match outcome {
             Ok(()) => out.push_str("## ✅ System test passed\n\n"),
             Err(error) => {
-                let _ = write!(out, "## ❌ System test failed\n\n```\n{error:#}\n```\n\n");
+                let _ = write!(
+                    out,
+                    "## ❌ System test failed at step: {failed_step}\n\n```\n{error:#}\n```\n\n"
+                );
             }
         }
 
+        self.write_funds(&mut out);
+        self.write_steps(&mut out, outcome.is_err());
+        for section in &self.sections {
+            let _ = write!(out, "### {}\n\n{}\n\n", section.title, section.body);
+        }
+        out
+    }
+
+    fn write_steps(&self, out: &mut String, run_failed: bool) {
+        if self.steps.is_empty() {
+            return;
+        }
+        out.push_str("### Steps\n\n| step | duration | result |\n| --- | --- | --- |\n");
+        let last_index = self.steps.len() - 1;
+        for (index, record) in self.steps.iter().enumerate() {
+            let took = record.took.unwrap_or_else(|| record.started.elapsed());
+            let is_failed = run_failed && index == last_index;
+            let result = if is_failed { "❌ failed" } else { "✅ ok" };
+            let _ = writeln!(out, "| {} | {} | {result} |", record.step.label(), secs(took));
+        }
+        out.push('\n');
+    }
+
+    fn write_funds(&self, out: &mut String) {
         out.push_str("### Test identity\n\n| | address |\n| --- | --- |\n");
         let _ = writeln!(out, "| node | {} |", address_link(self.node));
         let _ = writeln!(out, "| Safe | {} |", address_link(self.safe));
         out.push('\n');
 
         let Some(start) = self.start else {
-            out.push_str("Funds not read: the run failed before the worker reported balances.\n");
-            return out;
+            out.push_str("Funds not read: the run failed before the worker reported balances.\n\n");
+            return;
         };
 
         out.push_str("### Funds\n\n| | start | end | change |\n| --- | --- | --- | --- |\n");
         let end = self.end;
-        write_funds_row(&mut out, "node gas", Some(start.node_xdai), end.map(|e| e.node_xdai));
-        write_funds_row(&mut out, "Safe", Some(start.safe), end.map(|e| e.safe));
-        write_funds_row(&mut out, "PIX pool", start.pix_pool, end.and_then(|e| e.pix_pool));
-        write_funds_row(
-            &mut out,
-            "channel stakes",
-            Some(start.channels),
-            end.map(|e| e.channels),
-        );
-        write_funds_row(&mut out, "wxHOPR total", start.wxhopr(), end.and_then(|e| e.wxhopr()));
+        write_funds_row(out, "node gas", Some(start.node_xdai), end.map(|e| e.node_xdai));
+        write_funds_row(out, "Safe", Some(start.safe), end.map(|e| e.safe));
+        write_funds_row(out, "PIX pool", start.pix_pool, end.and_then(|e| e.pix_pool));
+        write_funds_row(out, "channel stakes", Some(start.channels), end.map(|e| e.channels));
+        write_funds_row(out, "wxHOPR total", start.wxhopr(), end.and_then(|e| e.wxhopr()));
         out.push('\n');
 
         if let Some(pix) = &self.pix {
@@ -105,9 +210,77 @@ impl JobSummary {
             Some(end) => describe_runs_left(&start, &end),
         };
         // Spend lags (tickets redeem later, pool top-ups move Safe funds), so one run's delta is only a rough rate.
-        let _ = writeln!(out, "**Runs left:** {runs_left} (from this run's spend).");
-        out
+        let _ = writeln!(out, "**Runs left:** {runs_left} (from this run's spend).\n");
     }
+}
+
+pub fn connect_section(report: &ConnectReport) -> String {
+    let mut out = String::new();
+    let (connected, tunnel_ping) = match report.outcome {
+        ConnectOutcome::Connected { after, tunnel_ping_rtt } => {
+            (secs(after), tunnel_ping_rtt.map_or("-".to_string(), ms))
+        }
+        ConnectOutcome::TimedOut => ("not connected".to_string(), "-".to_string()),
+    };
+    let metrics = [
+        ("time to connect", connected),
+        ("in-place retries", report.retries.to_string()),
+        ("tunnel ping RTT", tunnel_ping),
+    ];
+    out.push_str(&metric_table(&metrics));
+    out.push_str("\n| after | step (phase), issue |\n| --- | --- |\n");
+    for (offset, label) in &report.timeline {
+        let _ = writeln!(out, "| {} | {label} |", secs(*offset));
+    }
+    out
+}
+
+pub fn smoke_section(passed: bool, output: &str) -> String {
+    let verdict = if passed { "✅ passed" } else { "❌ failed" };
+    format!(
+        "{verdict} (`vpn-smoke-test.sh --quick` through the tunnel)\n\n<details><summary>Script output</summary>\n\n```\n{}\n```\n\n</details>",
+        output.trim_end()
+    )
+}
+
+pub fn pix_section(stats: Option<&PixChunkStats>, counters: Option<&PixCounters>) -> String {
+    let Some(stats) = stats else {
+        return "No PIX session on the connection.".to_string();
+    };
+    let counter = |read: fn(&PixCounters) -> String| counters.map_or("-".to_string(), read);
+    let metrics = [
+        ("phase", format!("{:?}", stats.phase)),
+        ("chunk size", mb(stats.chunk_bytes)),
+        ("bought", mb(stats.bytes_bought)),
+        ("left", stats.bytes_left.map_or("-".to_string(), mb)),
+        ("chunks committed", counter(|c| c.chunks_committed.to_string())),
+        ("chunks paid", counter(|c| c.chunks_paid.to_string())),
+        ("chunks failed", counter(|c| c.chunks_failed.to_string())),
+        ("cost", counter(|c| c.cost.to_string())),
+        ("spent", counter(|c| c.bytes_spent.map_or("-".to_string(), mb))),
+        ("received", counter(|c| c.bytes_received.map_or("-".to_string(), mb))),
+    ];
+    metric_table(&metrics)
+}
+
+fn metric_table(rows: &[(&str, String)]) -> String {
+    let mut out = "| metric | value |\n| --- | --- |\n".to_string();
+    for (name, value) in rows {
+        let _ = writeln!(out, "| {name} | {value} |");
+    }
+    out
+}
+
+pub fn secs(duration: Duration) -> String {
+    format!("{:.1} s", duration.as_secs_f64())
+}
+
+pub fn ms(duration: Duration) -> String {
+    format!("{} ms", duration.as_millis())
+}
+
+fn mb(bytes: u64) -> String {
+    format!("{:.1} MB", bytes as f64 / 1_000_000.0)
 }
 
 fn address_link(address: Option<Address>) -> String {
@@ -219,6 +392,30 @@ mod tests {
             ..funds(90, 50, 40)
         };
         assert_eq!(describe_runs_left(&start, &end), "unknown, PIX pool not read");
+    }
+
+    #[test]
+    fn a_failure_names_the_step_and_keeps_funds_above_the_steps() {
+        let mut summary = JobSummary {
+            start: Some(funds(100, 50, 40)),
+            ..Default::default()
+        };
+        summary.begin(Step::Connect);
+        summary.begin(Step::SmokeTest);
+        summary.add_section("Exit ranking", "ranking table".to_string());
+        summary.add_section("Connect", "connect table".to_string());
+        let rendered = summary.render(&Err(anyhow::anyhow!("smoke test failed")));
+
+        assert!(rendered.contains("failed at step: smoke test"), "{rendered}");
+        assert!(rendered.contains("| connect | "), "{rendered}");
+        let funds_at = rendered.find("### Funds").expect("funds rendered");
+        let steps_at = rendered.find("### Steps").expect("steps rendered");
+        let ranking_at = rendered.find("### Exit ranking").expect("ranking rendered");
+        let connect_at = rendered.find("### Connect").expect("connect rendered");
+        assert!(
+            funds_at < steps_at && steps_at < ranking_at && ranking_at < connect_at,
+            "{rendered}"
+        );
     }
 
     #[test]

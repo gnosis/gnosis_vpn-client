@@ -50,12 +50,15 @@ fn main() {
 async fn main_inner() -> Result<()> {
     let cli = cli::Cli::parse();
     let summary_file = cli.shared.summary_file.clone();
+    let mut summary = summary::JobSummary::default();
+    summary.begin(summary::Step::StartService);
     let wf = match workflow::SystemTestWorkflow::new(cli).await {
         Ok(wf) => wf,
         Err(error) => {
             let outcome = Err(error);
+            summary.finish_step();
             if let Some(path) = &summary_file
-                && let Err(error) = summary::JobSummary::default().append_to(path, &outcome)
+                && let Err(error) = summary.append_to(path, &outcome)
             {
                 warn!(%error, path = %path.display(), "cannot write the job summary");
             }
@@ -63,5 +66,5 @@ async fn main_inner() -> Result<()> {
         }
     };
 
-    wf.run().await
+    wf.run(summary).await
 }
