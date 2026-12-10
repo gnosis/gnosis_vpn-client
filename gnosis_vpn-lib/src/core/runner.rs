@@ -204,7 +204,7 @@ impl Error {
         use worker_params::Error as Params;
 
         match self {
-            Error::WorkerParams(Params::IOFile { .. } | Params::HoprIdentity(_) | Params::Config(_)) => true,
+            Error::WorkerParams(Params::IOFile { .. } | Params::HoprIdentity(_)) => true,
             Error::Hopr(HoprError::Start(err)) => {
                 let is_config_error = matches!(
                     err,
@@ -1002,9 +1002,6 @@ mod tests {
             Error::WorkerParams(worker_params::Error::HoprIdentity(
                 crate::hopr::identity::Error::KeyPair("wrong password".to_string()),
             )),
-            Error::WorkerParams(worker_params::Error::Config(hopr_config::Error::Output(
-                "bad safe address".to_string(),
-            ))),
             Error::Hopr(HoprError::Start(EdgliError::ConfigError("bad host".to_string()))),
             Error::Hopr(HoprError::Start(EdgliError::HoprLibError(HoprLibError::BuilderError(
                 "missing",
@@ -1031,6 +1028,10 @@ mod tests {
             Error::Hopr(HoprError::Construction(
                 "no local port for the relayer side-car".to_string(),
             )),
+            // The address may come from the cached Safe, which the chain re-check replaces.
+            Error::WorkerParams(worker_params::Error::Config(hopr_config::Error::Output(
+                "invalid safe address".to_string(),
+            ))),
         ];
         for err in transients {
             assert!(!err.is_final_start_error(), "{err} should be retried");

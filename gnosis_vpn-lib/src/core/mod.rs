@@ -4503,6 +4503,30 @@ mod tests {
         assert!(issue.is_some_and(|issue| issue.message.contains("wrong password")));
     }
 
+    #[tokio::test]
+    async fn a_bad_cached_safe_address_is_replaced_from_the_chain() {
+        let TestCore {
+            mut core,
+            results,
+            _state_home,
+            ..
+        } = core_starting_with_cached_safe().await;
+        let cache_dir = core.worker_params.network_cache_dir();
+        let bad_address = hopr_config::Error::Output("invalid safe address".to_string());
+
+        core.on_results(
+            Results::Hopr {
+                res: Err(runner::Error::WorkerParams(bad_address.into())),
+            },
+            &results,
+        )
+        .await;
+        core.cancel_on_shutdown.cancel();
+
+        assert!(matches!(core.phase, Phase::CheckingSafe { .. }));
+        assert!(cache_dir.join("hopr.safe.stale").exists());
+    }
+
     #[test]
     fn start_backoff_never_gives_up_and_stays_capped() {
         let delays: Vec<Duration> = HOPR_START_BACKOFF.build().take(100).collect();
