@@ -2,7 +2,6 @@
 //! It handles state transitions up until wg tunnel initiation and forwards transition events though its channel.
 //! This allows keeping the source of truth for data in `core` and avoiding structs duplication.
 use backon::{FibonacciBuilder, Retryable};
-use edgli::FlowControlConfig;
 use edgli::hopr_lib::api::types::internal::protocol::HoprPseudonym;
 use edgli::hopr_lib::exports::transport::{
     HoprSession, HoprSessionConfigurator, SessionCapabilities, SessionCapability,
@@ -369,8 +368,6 @@ async fn open_wg_session(
         return_path: destination.routing,
         max_surbs_per_data_packet: surb.max_surbs_per_data_packet,
         surb_management: surb.management,
-        // Robust tail-tolerance profile for the WireGuard data session.
-        flow_control: Some(FlowControlConfig::robust()),
         ..Default::default()
     };
     let cfg = if options.pix.ping_main.enabled {
@@ -489,7 +486,6 @@ fn relayer_sidecar_cfg(
         return_path: routing,
         max_surbs_per_data_packet: surb.max_surbs_per_data_packet,
         surb_management: surb.management,
-        flow_control: Some(FlowControlConfig::robust()),
         ..Default::default()
     }
 }
