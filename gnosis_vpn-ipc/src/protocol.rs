@@ -13,7 +13,7 @@ use crate::values::{
 };
 
 /// Bumped on every incompatible wire change; the service refuses requests of any other version.
-pub const PROTOCOL_VERSION: u32 = 9;
+pub const PROTOCOL_VERSION: u32 = 10;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Envelope {
@@ -137,7 +137,8 @@ pub struct Status {
     pub connection: Connection,
     /// Teardowns run in the background and may overlap a new connection.
     pub disconnecting: Vec<Disconnecting>,
-    pub probe: Option<ProbeView>,
+    /// The connection's probe first, then the one extra probe a connection allows.
+    pub probes: Vec<ProbeView>,
     /// Data an exit sells per PIX chunk; none until the node runs.
     pub pix_chunk_bytes: Option<u64>,
     /// The PIX price exit traffic is bought at, from the config, so wxHOPR reads as data in every run mode.
@@ -558,6 +559,19 @@ pub struct RouteHealthView {
     /// This exit's path value as a share of the best exit's right now, 0–100; None while it has no route.
     pub percent_of_best: Option<u8>,
     pub quick_probe: Option<QuickProbeState>,
+    /// Whether a Connect to this exit is accepted right now.
+    pub connect_check: ExitCheck,
+}
+
+/// What the exit's latest quick check or probe says about connecting to it; only `Admitted` lets Connect through.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ExitCheck {
+    Admitted,
+    Unchecked,
+    Failed { error: String },
+    IncompatibleApi,
+    NoFreeSlot,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -694,6 +708,11 @@ pub enum ConnectResponse {
     UnableToConnect {
         destination: Box<Destination>,
         route_health: RouteHealthState,
+    },
+    /// The exit's latest quick check or probe did not pass.
+    ExitNotAdmitted {
+        destination: Box<Destination>,
+        check: ExitCheck,
     },
     DestinationNotFound,
     /// One exit reached by several paths; the caller must pick one.

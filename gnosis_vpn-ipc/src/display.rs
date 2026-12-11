@@ -595,6 +595,18 @@ impl Display for QuickProbeState {
     }
 }
 
+impl Display for ExitCheck {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            ExitCheck::Admitted => write!(f, "allowed"),
+            ExitCheck::Unchecked => write!(f, "not checked yet - quickprobe or probe it first"),
+            ExitCheck::Failed { error } => write!(f, "last check failed: {error}"),
+            ExitCheck::IncompatibleApi => write!(f, "exit offers no compatible API version"),
+            ExitCheck::NoFreeSlot => write!(f, "exit has no free slot"),
+        }
+    }
+}
+
 impl Display for QuickProbeResponse {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {

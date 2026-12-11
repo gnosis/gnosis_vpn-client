@@ -55,7 +55,7 @@ pub enum Command {
     #[command()]
     Status {},
 
-    /// Connect to this exit location
+    /// Connect to this exit location; needs a passed quickprobe or probe of it
     #[command()]
     Connect {
         /// Endpoint node address
@@ -66,14 +66,14 @@ pub enum Command {
     #[command()]
     Disconnect {},
 
-    /// Open a long-lived probe session to this exit and keep checking its version, latency and load
+    /// Open a long-lived probe session to this exit and keep checking its version, latency and load; while connected, it runs beside the connection's probe
     #[command()]
     Probe {
         /// Endpoint node address
         id: String,
     },
 
-    /// Close the probe session
+    /// Close the probe session; while connected, the extra probe beside the connection's
     #[command()]
     Unprobe {},
 

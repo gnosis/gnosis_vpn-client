@@ -87,7 +87,7 @@ impl Config {
             target: target.map(Into::into),
             connection: gnosis_vpn_ipc::Connection::Disconnected,
             disconnecting: vec![],
-            probe: None,
+            probes: vec![],
             pix_chunk_bytes: None,
             pix_price_per_byte: crate::wire::wxhopr(self.pix_strategy.price_per_byte),
             recent: vec![],

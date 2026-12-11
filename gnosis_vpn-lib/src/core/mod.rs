@@ -175,8 +175,10 @@ pub struct Core {
     peer_hosts_lookup: u64,
     /// A connect waits for it, or hostname peers would miss the lockdown.
     pending_peer_hosts_lookup: Option<u64>,
-    /// The one long-lived probe session; connections register over it.
+    /// The probe a connect waits on; connections register over its session.
     probe: Option<Probe>,
+    /// One more explicit probe of another exit while a connection holds `probe`; takes its slot once that is free.
+    side_probe: Option<Probe>,
     probe_generation: u64,
     /// Key and exit of a connection we dropped ourselves; the next runner to that exit resumes it.
     resume: Option<connection::up::Resume>,
@@ -361,6 +363,7 @@ impl Core {
             peer_hosts_lookup: 0,
             pending_peer_hosts_lookup: None,
             probe: None,
+            side_probe: None,
             probe_generation: 0,
             resume: None,
             next_request_id: 0,
@@ -474,6 +477,7 @@ impl Core {
         self.cancel_on_shutdown.cancel();
         // Dropping the probe detaches its session close before hopr aborts the listeners.
         self.probe.take();
+        self.side_probe.take();
         if let Some(hopr) = self.hopr.clone() {
             let shutdown_tracker = TaskTracker::new();
             if let Some(handle) = self.strategy_handle.take() {
@@ -630,10 +634,18 @@ impl Core {
                                         destination: command::destination(&dest),
                                     }));
                                 } else if let Some(rh) = self.route_healths.get(&dest.key()) {
+                                    let check = rh.exit_check(self.probe_of(dest.key()).and_then(Probe::exit_check));
+                                    let is_admitted = check == ipc::ExitCheck::Admitted;
                                     if rh.is_unrecoverable() {
                                         let _ = resp.send(Response::Connect(ipc::ConnectResponse::UnableToConnect {
                                             destination: command::destination(&dest),
                                             route_health: rh.state().clone(),
+                                        }));
+                                    } else if !is_admitted {
+                                        tracing::info!(destination = %dest, ?check, "refusing connect - the exit's latest check did not pass");
+                                        let _ = resp.send(Response::Connect(ipc::ConnectResponse::ExitNotAdmitted {
+                                            destination: command::destination(&dest),
+                                            check,
                                         }));
                                     } else if rh.is_routable() {
                                         // Opening the probe is part of connecting; act_on_target sequences it.
@@ -722,15 +734,22 @@ impl Core {
                     }
 
                     WorkerCommand::Unprobe => {
-                        let response = match self.probe.as_ref() {
-                            None => {
+                        let side = self.stop_probe_slot(true);
+                        let response = match (side, self.probe.as_ref()) {
+                            (Some(destination), _) => {
+                                self.root_probe_hold = false;
+                                ipc::UnprobeResponse::Closing {
+                                    destination: command::destination(&destination),
+                                }
+                            }
+                            (None, None) => {
                                 self.root_probe_hold = false;
                                 ipc::UnprobeResponse::NotProbing
                             }
-                            Some(p) if self.probe_in_use(p.destination()) => ipc::UnprobeResponse::InUse {
+                            (None, Some(p)) if self.probe_in_use(p.destination()) => ipc::UnprobeResponse::InUse {
                                 destination: command::destination(p.destination()),
                             },
-                            Some(p) => {
+                            (None, Some(p)) => {
                                 let destination = p.destination().clone();
                                 self.stop_probe();
                                 self.root_probe_hold = false;
@@ -1385,14 +1404,19 @@ impl Core {
             },
 
             Results::Probe { generation, event } => {
-                let Some(probe) = self.probe.as_mut().filter(|p| p.generation() == generation) else {
+                let is_side = self.side_probe.as_ref().is_some_and(|p| p.generation() == generation);
+                let slot = match is_side {
+                    true => &mut self.side_probe,
+                    false => &mut self.probe,
+                };
+                let Some(probe) = slot.as_mut().filter(|p| p.generation() == generation) else {
                     tracing::debug!(generation, ?event, "dropping event of a replaced probe");
                     return true;
                 };
                 if let probe::Event::OpenAborted { error } = &event {
                     let key = probe.key();
                     tracing::error!(destination = %probe.destination(), %error, "probe cannot open a session - stopping it");
-                    self.stop_probe();
+                    self.stop_probe_slot(is_side);
                     // The same config aborts every retry, so latch it - a restart would only loop, and nothing else re-drives the target.
                     if let Some(rh) = self.route_healths.get_mut(&key) {
                         rh.set_cannot_open_session(error.clone());
@@ -1402,7 +1426,7 @@ impl Core {
                 if let probe::Event::OpenGaveUp { error } = &event {
                     let key = probe.key();
                     tracing::error!(destination = %probe.destination(), %error, "probe gave up opening a session - stopping it");
-                    self.stop_probe();
+                    self.stop_probe_slot(is_side);
                     if let Some(rh) = self.route_healths.get_mut(&key) {
                         rh.with_error(error.clone());
                     }
@@ -1489,7 +1513,7 @@ impl Core {
                     Some(rh) => rh.apply_quick_probe(&outcome, SystemTime::now()),
                     None => tracing::debug!(%destination, "quick probe finished for a destination that is gone"),
                 }
-                match self.probe.as_mut().filter(|p| p.key() == destination.key()) {
+                match self.probe_of_mut(destination.key()) {
                     // `None` tells a waiting probe task to open its own session.
                     Some(probe) => probe.adopt(session),
                     // Nobody wants it; ProbeSession's Drop closes it.
@@ -2427,11 +2451,24 @@ impl Core {
             };
         }
         // Root counts this answer towards the idle countdown, so the probe must outlive the target too.
-        if let Some(probe) = self.probe.as_mut().filter(|p| p.key() == dest.key()) {
+        if let Some(probe) = self.probe_of_mut(dest.key()) {
             probe.mark_requested();
             self.root_probe_hold = true;
             return ipc::ProbeResponse::AlreadyProbing {
                 destination: command::destination(&dest),
+            };
+        }
+        // A connection keeps its own probe; the user gets one more beside it.
+        if matches!(self.phase, Phase::Connected(_)) {
+            self.root_probe_hold = true;
+            return match self.start_probe_slot(&dest, true, true, results_sender) {
+                Some(previous) => ipc::ProbeResponse::Replaced {
+                    destination: command::destination(&dest),
+                    previous: command::destination(&previous),
+                },
+                None => ipc::ProbeResponse::Probing {
+                    destination: command::destination(&dest),
+                },
             };
         }
         if let Some(in_use) = self
@@ -2507,6 +2544,7 @@ impl Core {
             let _ = resp.send(Response::QuickProbe(ipc::QuickProbeResponse::NotReady));
             return;
         };
+        let is_probed = self.probe_of(dest.key()).is_some();
         let Some(route_health) = self.route_healths.get_mut(&dest.key()) else {
             tracing::warn!(key = %dest.key(), "no route health found for destination - this should not happen");
             let _ = resp.send(Response::QuickProbe(ipc::QuickProbeResponse::DestinationNotFound));
@@ -2521,7 +2559,7 @@ impl Core {
             return;
         }
         // The long-lived probe already reports on this exit; a second session would only add load.
-        if self.probe.as_ref().is_some_and(|p| p.key() == dest.key()) {
+        if is_probed {
             let _ = resp.send(Response::QuickProbe(ipc::QuickProbeResponse::AlreadyProbing {
                 destination: command::destination(&dest),
             }));
@@ -2598,8 +2636,18 @@ impl Core {
         requested: bool,
         results_sender: &mpsc::Sender<Results>,
     ) -> Option<Destination> {
+        self.start_probe_slot(dest, requested, false, results_sender)
+    }
+
+    fn start_probe_slot(
+        &mut self,
+        dest: &Destination,
+        requested: bool,
+        side: bool,
+        results_sender: &mpsc::Sender<Results>,
+    ) -> Option<Destination> {
         let hopr = self.hopr.clone()?;
-        let replaced = self.stop_probe();
+        let replaced = self.stop_probe_slot(side);
         self.probe_generation += 1;
         let start = probe::Start {
             requested,
@@ -2613,9 +2661,10 @@ impl Core {
             destination = %dest,
             generation = self.probe_generation,
             adopting = start.adopt_quick_session,
+            side,
             "starting probe"
         );
-        self.probe = Some(Probe::start(
+        let probe = Probe::start(
             dest,
             self.probe_generation,
             hopr,
@@ -2623,13 +2672,17 @@ impl Core {
             &self.cancel_on_shutdown,
             results_sender,
             start,
-        ));
+        );
+        match side {
+            true => self.side_probe = Some(probe),
+            false => self.probe = Some(probe),
+        }
         replaced
     }
 
     /// Root holds the idle countdown for an explicit probe; every way that probe can vanish ends up here.
     async fn sync_root_probe_hold(&mut self) {
-        let held = self.probe.as_ref().is_some_and(Probe::is_requested);
+        let held = self.side_probe.is_some() || self.probe.as_ref().is_some_and(Probe::is_requested);
         if !self.root_probe_hold || held {
             return;
         }
@@ -2676,9 +2729,45 @@ impl Core {
 
     /// Dropping the probe cancels its task, which closes the session.
     fn stop_probe(&mut self) -> Option<Destination> {
-        let probe = self.probe.take()?;
-        tracing::info!(destination = %probe.destination(), "stopping probe");
+        self.stop_probe_slot(false)
+    }
+
+    fn stop_probe_slot(&mut self, side: bool) -> Option<Destination> {
+        let probe = match side {
+            true => self.side_probe.take()?,
+            false => self.probe.take()?,
+        };
+        tracing::info!(destination = %probe.destination(), side, "stopping probe");
         Some(probe.destination().clone())
+    }
+
+    /// Either slot's probe of this exit; at most one of them holds it.
+    fn probe_of(&self, key: ExitKey) -> Option<&Probe> {
+        self.probe.iter().chain(&self.side_probe).find(|p| p.key() == key)
+    }
+
+    fn probe_of_mut(&mut self, key: ExitKey) -> Option<&mut Probe> {
+        self.probe
+            .iter_mut()
+            .chain(&mut self.side_probe)
+            .find(|p| p.key() == key)
+    }
+
+    /// Once the connection and its probe are done with each other, the side probe becomes the single one.
+    fn promote_side_probe(&mut self) {
+        if self.side_probe.is_none() {
+            return;
+        }
+        let has_connection = matches!(self.phase, Phase::Connected(_) | Phase::Connecting(_));
+        let probe_needed = self
+            .probe
+            .as_ref()
+            .is_some_and(|p| self.probe_in_use(p.destination()) || self.probe_session_busy(p.destination()));
+        if has_connection || probe_needed {
+            return;
+        }
+        self.stop_probe();
+        self.probe = self.side_probe.take();
     }
 
     /// The probe session belonging to `conn`'s exit, if that is what is being probed.
@@ -2965,10 +3054,10 @@ impl Core {
             .into_iter()
             .map(|v| ipc::DestinationStatus {
                 destination: v.into(),
-                route_health: self
-                    .route_healths
-                    .get(&v.key())
-                    .map(|rh| rh.view(percents_of_best.get(&v.key()).copied())),
+                route_health: self.route_healths.get(&v.key()).map(|rh| {
+                    let connect_check = rh.exit_check(self.probe_of(v.key()).and_then(Probe::exit_check));
+                    rh.view(percents_of_best.get(&v.key()).copied(), connect_check)
+                }),
             })
             .collect();
         ipc::Status {
@@ -2977,7 +3066,7 @@ impl Core {
             target: self.target.as_deref().map(Into::into),
             connection,
             disconnecting,
-            probe: self.probe.as_ref().map(Probe::view),
+            probes: self.probe.iter().chain(&self.side_probe).map(Probe::view).collect(),
             pix_chunk_bytes: self.hopr.as_ref().map(|h| h.pix_chunk_bytes()),
             pix_price_per_byte: wire::wxhopr(self.config.pix_strategy.price_per_byte),
             recent: self
@@ -3098,7 +3187,8 @@ impl Core {
             activity,
             selectable,
             any_ready,
-            probed: self.probe.as_ref().map(Probe::key),
+            // The side probe is the exit the user looks at; the connection's own exit is out of focus anyway.
+            probed: self.side_probe.as_ref().or(self.probe.as_ref()).map(Probe::key),
         }
     }
 
@@ -3142,6 +3232,8 @@ impl Core {
     #[tracing::instrument(skip(self, results_sender), level = "debug", ret)]
     fn act_on_target(&mut self, results_sender: &mpsc::Sender<Results>) {
         tracing::debug!(target = ?self.target, phase = ?self.phase, "acting on target destination");
+        // Before connect_step, so a switch to the side-probed exit connects over that probe's session.
+        self.promote_side_probe();
 
         // Only an absent target means disconnect; an unresolved one still waits for discovery.
         let Some(target) = self.target.clone() else {
@@ -5662,6 +5754,91 @@ mod tests {
         )
         .await;
         reply.await.expect("connect answered")
+    }
+
+    fn quick_check(available_slots: u32) -> Result<probe::QuickProbeOutcome, String> {
+        Ok(probe::QuickProbeOutcome {
+            versions: probe::ExitVersions {
+                api: vec![probe::ApiVersion::new(1)],
+                server: None,
+            },
+            api_version: Some(probe::ApiVersion::new(1)),
+            health: probe::Health {
+                slots: probe::Slots {
+                    total: 10,
+                    available: available_slots,
+                    connected: 10 - available_slots,
+                },
+                load_avg: probe::LoadAvg {
+                    one: 0.1,
+                    five: 0.1,
+                    fifteen: 0.1,
+                    nproc: 4,
+                },
+            },
+            status_rtt: Duration::from_millis(100),
+        })
+    }
+
+    async fn core_with_routable_exit() -> TestCore {
+        let mut test = fresh_core().await;
+        let dest = destination("exit");
+        let mut rh = tracker(&dest);
+        rh.set_routable(true);
+        test.core.route_healths.insert(dest.key(), rh);
+        test.core.config.destinations = Destinations::from_iter([dest]);
+        // Past the first connect, so the test host's own VPN tunnels are not scanned.
+        test.core.killswitch_armed = true;
+        test
+    }
+
+    #[tokio::test]
+    async fn connect_is_refused_until_a_check_admits_the_exit() {
+        let TestCore { mut core, results, .. } = core_with_routable_exit().await;
+        let key = destination("exit").key();
+        let refusals = [
+            (None, ipc::ExitCheck::Unchecked),
+            (
+                Some(Err("timed out".to_string())),
+                ipc::ExitCheck::Failed {
+                    error: "timed out".to_string(),
+                },
+            ),
+            (Some(quick_check(0)), ipc::ExitCheck::NoFreeSlot),
+        ];
+        for (outcome, expected) in refusals {
+            if let Some(outcome) = outcome {
+                let rh = core.route_healths.get_mut(&key).expect("tracked");
+                rh.apply_quick_probe(&outcome, SystemTime::now());
+            }
+            let reply = connect_reply(&mut core, &results).await;
+            let Response::Connect(ipc::ConnectResponse::ExitNotAdmitted { check, .. }) = reply else {
+                panic!("expected a refusal, got {reply:?}");
+            };
+            assert_eq!(check, expected);
+            assert_eq!(core.target, None, "a refused connect sets no target");
+        }
+
+        let rh = core.route_healths.get_mut(&key).expect("tracked");
+        rh.apply_quick_probe(&quick_check(3), SystemTime::now());
+        let reply = connect_reply(&mut core, &results).await;
+        assert!(
+            matches!(reply, Response::Connect(ipc::ConnectResponse::Connecting { .. })),
+            "{reply:?}"
+        );
+        assert_eq!(core.target.as_deref(), Some("exit"));
+    }
+
+    #[tokio::test]
+    async fn status_reports_each_exits_connect_check() {
+        let TestCore { mut core, .. } = core_with_routable_exit().await;
+        let key = destination("exit").key();
+        let rh = core.route_healths.get_mut(&key).expect("tracked");
+        rh.apply_quick_probe(&quick_check(3), SystemTime::now());
+
+        let status = core.build_status();
+        let view = status.destinations[0].route_health.as_ref().expect("tracked");
+        assert_eq!(view.connect_check, ipc::ExitCheck::Admitted);
     }
 
     // A switch keeps the killswitch armed, so another VPN must never hold it up.

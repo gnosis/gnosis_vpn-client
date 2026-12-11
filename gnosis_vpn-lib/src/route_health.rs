@@ -3,11 +3,11 @@ use std::collections::HashMap;
 use std::time::SystemTime;
 
 pub use gnosis_vpn_ipc::{
-    ApiVersion, QuickProbeCheck, QuickProbeState, RouteHealthState, RouteHealthView, UnrecoverableReason,
+    ApiVersion, ExitCheck, QuickProbeCheck, QuickProbeState, RouteHealthState, RouteHealthView, UnrecoverableReason,
 };
 
 use crate::connection::destination::{Destination, ExitKey, HopRouting};
-use crate::probe::{QuickProbeOutcome, select_api_version};
+use crate::probe::{QuickProbeOutcome, judge_exit, select_api_version};
 
 /// The last graph walk for an exit; planner internals, kept off the wire.
 #[derive(Clone, Debug, PartialEq)]
@@ -64,13 +64,28 @@ impl RouteHealth {
         }
     }
 
-    pub(crate) fn view(&self, percent_of_best: Option<u8>) -> RouteHealthView {
+    pub(crate) fn view(&self, percent_of_best: Option<u8>, connect_check: ExitCheck) -> RouteHealthView {
         RouteHealthView {
             state: self.state.clone(),
             last_error: self.last_error().map(str::to_owned),
             walked_at: self.last_walk.as_ref().map(RouteWalk::walked_at),
             percent_of_best,
             quick_probe: self.quick_probe().cloned(),
+            connect_check,
+        }
+    }
+
+    /// The latest result wins: a quick check is refused while a probe runs, so the probe's own verdict is newer.
+    pub(crate) fn exit_check(&self, probe_check: Option<ExitCheck>) -> ExitCheck {
+        if let Some(check) = probe_check {
+            return check;
+        }
+        match &self.quick_probe {
+            Some(QuickProbeState::Checked(check)) => judge_exit(check.api_version, &check.load),
+            // A re-check in flight keeps the verdict it refreshes.
+            Some(QuickProbeState::Checking { last: Some(check), .. }) => judge_exit(check.api_version, &check.load),
+            Some(QuickProbeState::Failed { error, .. }) => ExitCheck::Failed { error: error.clone() },
+            Some(QuickProbeState::Checking { last: None, .. }) | None => ExitCheck::Unchecked,
         }
     }
 
@@ -518,6 +533,31 @@ mod tests {
         assert_eq!(last.status_rtt, Duration::from_millis(120));
         assert_eq!(last.checked_at, now);
         assert_eq!(last.load.slots.available, 9);
+    }
+
+    #[test]
+    fn exit_check_follows_the_latest_quick_check() {
+        let now = SystemTime::now();
+        let mut rh = RouteHealth::new(&destination(1), false, false);
+        assert_eq!(rh.exit_check(None), ExitCheck::Unchecked);
+        rh.apply_quick_probe(&Ok(outcome(&["v1"])), now);
+        assert_eq!(rh.exit_check(None), ExitCheck::Admitted);
+        assert!(rh.start_quick_probe(now));
+        assert_eq!(rh.exit_check(None), ExitCheck::Admitted, "a re-check keeps the verdict");
+        rh.apply_quick_probe(&Err("timed out".to_string()), now);
+        assert!(matches!(rh.exit_check(None), ExitCheck::Failed { .. }));
+        rh.apply_quick_probe(&Ok(outcome(&["v99"])), now);
+        assert_eq!(rh.exit_check(None), ExitCheck::IncompatibleApi);
+    }
+
+    #[test]
+    fn exit_check_prefers_the_probe() {
+        let mut rh = RouteHealth::new(&destination(1), false, false);
+        rh.apply_quick_probe(&Ok(outcome(&["v1"])), SystemTime::now());
+        let failed = ExitCheck::Failed {
+            error: "timed out".to_string(),
+        };
+        assert_eq!(rh.exit_check(Some(failed.clone())), failed);
     }
 
     #[test]

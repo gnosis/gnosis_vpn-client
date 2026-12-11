@@ -46,7 +46,7 @@ fn a_request_travels_in_a_versioned_envelope() {
     };
     round_trips(
         &envelope,
-        json!({"protocol": 9, "request": {"type": "connect", "destination": "berlin"}}),
+        json!({"protocol": 10, "request": {"type": "connect", "destination": "berlin"}}),
     );
 }
 
@@ -114,6 +114,22 @@ fn a_connect_refused_for_another_vpn_names_its_interfaces() {
     round_trips(
         &response,
         json!({"type": "connect", "data": {"type": "other_vpn_active", "interfaces": ["tailscale0"]}}),
+    );
+}
+
+#[test]
+fn a_connect_refused_for_an_unadmitted_exit_names_the_check() {
+    let response = Response::Connect(ConnectResponse::ExitNotAdmitted {
+        destination: Box::new(destination()),
+        check: ExitCheck::Failed {
+            error: "versions check failed".to_string(),
+        },
+    });
+    let value = serde_json::to_value(&response).expect("serializes");
+    assert_eq!(value["data"]["type"], "exit_not_admitted");
+    assert_eq!(
+        value["data"]["check"],
+        json!({"type": "failed", "error": "versions check failed"})
     );
 }
 
@@ -251,7 +267,7 @@ fn exit_traffic_funds_carry_only_stake_and_bytes() {
 #[test]
 fn status_carries_the_pix_price() {
     let json = json!({"run_mode": {"type": "not_running"}, "destinations": [], "target": null,
-        "connection": {"type": "disconnected"}, "disconnecting": [], "probe": null, "pix_chunk_bytes": null,
+        "connection": {"type": "disconnected"}, "disconnecting": [], "probes": [], "pix_chunk_bytes": null,
         "pix_price_per_byte": "9", "recent": [], "mode": {"type": "normal"},
         "bootstrap_available": false, "other_vpns": ["tailscale0"]});
     let parsed: Status = serde_json::from_value(json.clone()).expect("parse");
@@ -374,13 +390,15 @@ fn route_health_reports_a_share_of_the_best_exit() {
             walked_at: Some(at(5_000)),
             percent_of_best: Some(72),
             quick_probe: None,
+            connect_check: ExitCheck::Unchecked,
         },
         json!({
             "state": {"type": "routable"},
             "last_error": null,
             "walked_at": 5_000,
             "percent_of_best": 72,
-            "quick_probe": null
+            "quick_probe": null,
+            "connect_check": {"type": "unchecked"}
         }),
     );
 }
