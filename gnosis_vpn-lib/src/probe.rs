@@ -9,6 +9,7 @@ use tokio::time;
 use tokio_util::sync::CancellationToken;
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::connection::destination::{Destination, ExitKey};
@@ -27,9 +28,10 @@ const REOPEN_AFTER_FAILURES: u32 = 3;
 /// Roughly 40 s over `REOPEN_BACKOFF`; a user probe of an exit that never opens is not worth holding the worker for.
 const OPEN_RETRIES: usize = 4;
 /// Paces session opens against an exit that never got ready, so a dead exit cannot hot-loop opens.
+const REOPEN_BACKOFF_MAX: Duration = Duration::from_secs(60);
 const REOPEN_BACKOFF: ExponentialBuilder = ExponentialBuilder::new()
     .with_min_delay(Duration::from_secs(5))
-    .with_max_delay(Duration::from_secs(60))
+    .with_max_delay(REOPEN_BACKOFF_MAX)
     .with_factor(1.5)
     .without_max_times();
 /// Gap between retries of an initial check, whose own interval is far too long to wait out.
@@ -149,6 +151,8 @@ pub(crate) struct Probe {
     adoption: Option<oneshot::Sender<Option<ProbeSession>>>,
     /// The task's open session, shared so `degrade` can take it over.
     open_session: Arc<Mutex<Option<ProbeSession>>>,
+    /// Read by the task before each give-up, so a user probe taken over by a connection stops giving up.
+    retries_unbounded: Arc<AtomicBool>,
 }
 
 impl Probe {
@@ -174,13 +178,14 @@ impl Probe {
             false => (None, None),
         };
         let open_session = Arc::new(Mutex::new(None));
+        let retries_unbounded = Arc::new(AtomicBool::new(start.open_retries == OpenRetries::Unbounded));
         let task = Task {
             hopr,
             destination,
             options,
             generation,
             sender,
-            open_retries: start.open_retries,
+            retries_unbounded: retries_unbounded.clone(),
             open_session: open_session.clone(),
         };
         tokio::spawn(async move {
@@ -201,7 +206,13 @@ impl Probe {
             cancel,
             adoption,
             open_session,
+            retries_unbounded,
         }
+    }
+
+    /// A connection that takes over this probe must never lose it to a give-up.
+    pub(crate) fn keep_reopening(&self) {
+        self.retries_unbounded.store(true, Ordering::Relaxed);
     }
 
     /// Stops the checks and hands over the open session, if any, for a last exchange like the unregister.
@@ -356,7 +367,7 @@ struct Task {
     options: Options,
     generation: u64,
     sender: mpsc::Sender<Results>,
-    open_retries: OpenRetries,
+    retries_unbounded: Arc<AtomicBool>,
     open_session: Arc<Mutex<Option<ProbeSession>>>,
 }
 
@@ -367,7 +378,7 @@ async fn run_probe(task: Task, adopt: Option<oneshot::Receiver<Option<ProbeSessi
         options,
         generation,
         sender,
-        open_retries,
+        retries_unbounded,
         open_session,
     } = task;
     let send = |event: Event| {
@@ -398,12 +409,14 @@ async fn run_probe(task: Task, adopt: Option<oneshot::Receiver<Option<ProbeSessi
                 tracing::info!(%destination, "probe adopted the quick check's session");
                 session
             }
-            None => match open_session_with_retries(hopr.clone(), &destination, &options, &surb, open_retries, &send)
-                .await
-            {
-                Some(session) => session,
-                None => return,
-            },
+            None => {
+                match open_session_with_retries(hopr.clone(), &destination, &options, &surb, &retries_unbounded, &send)
+                    .await
+                {
+                    Some(session) => session,
+                    None => return,
+                }
+            }
         };
         let meta = session.meta.clone();
         *open_session.lock() = Some(session);
@@ -440,23 +453,21 @@ async fn run_probe(task: Task, adopt: Option<oneshot::Receiver<Option<ProbeSessi
     }
 }
 
-/// Opens a bridge session with growing backoff; a `Bounded` probe returns `None` once `OPEN_RETRIES` ran out, reported as `OpenGaveUp`.
+/// Opens a bridge session with growing backoff; a bounded probe returns `None` once `OPEN_RETRIES` ran out, reported as `OpenGaveUp`.
 async fn open_session_with_retries<F, Fut>(
     hopr: Arc<Hopr>,
     destination: &Destination,
     options: &Options,
     surb: &SurbParams,
-    open_retries: OpenRetries,
+    retries_unbounded: &AtomicBool,
     send: &F,
 ) -> Option<ProbeSession>
 where
     F: Fn(Event) -> Fut,
     Fut: Future<Output = ()>,
 {
-    let mut delays = match open_retries {
-        OpenRetries::Bounded => REOPEN_BACKOFF.with_max_times(OPEN_RETRIES).build(),
-        OpenRetries::Unbounded => REOPEN_BACKOFF.build(),
-    };
+    let mut delays = REOPEN_BACKOFF.build();
+    let mut failures = 0;
     loop {
         let err = match ProbeSession::open(
             hopr.clone(),
@@ -471,11 +482,14 @@ where
             Ok(session) => return Some(session),
             Err(err) => err.to_string(),
         };
-        let Some(delay) = delays.next() else {
+        failures += 1;
+        let gives_up = failures > OPEN_RETRIES && !retries_unbounded.load(Ordering::Relaxed);
+        if gives_up {
             tracing::error!(%destination, %err, retries = OPEN_RETRIES, "opening probe session kept failing - giving up");
             send(Event::OpenGaveUp { error: err }).await;
             return None;
-        };
+        }
+        let delay = delays.next().unwrap_or(REOPEN_BACKOFF_MAX);
         tracing::warn!(%destination, %err, ?delay, "opening probe session failed - retrying");
         send(Event::OpenFailed { error: err }).await;
         time::sleep(delay).await;
@@ -763,6 +777,7 @@ impl Probe {
             cancel: CancellationToken::new(),
             adoption: None,
             open_session: Arc::new(Mutex::new(None)),
+            retries_unbounded: Arc::new(AtomicBool::new(false)),
         }
     }
 }
@@ -770,6 +785,14 @@ impl Probe {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_taken_over_probe_keeps_reopening() {
+        let probe = Probe::without_task(destination(), 1);
+        assert!(!probe.retries_unbounded.load(Ordering::Relaxed));
+        probe.keep_reopening();
+        assert!(probe.retries_unbounded.load(Ordering::Relaxed));
+    }
     use crate::connection::destination::{Address, DestinationSource, HopRouting};
 
     fn destination() -> Destination {

@@ -87,8 +87,10 @@ struct DaemonState {
     shutdown_ongoing: Shutdown,
     // keep track of the current target for restore/restart/reload logic
     target_dest_id: Option<String>,
-    /// Mirrors core's `IdleHold`, the only thing that suspends the idle countdown.
-    idle_held: bool,
+    /// Mirrors core's `IdleHold`: a user probe runs.
+    probe_held: bool,
+    /// The last Suspend/Resume sent, so `sync_idle_hold` sends only changes.
+    countdown_suspended: bool,
     // used to forward messages incoming on unix socket to worker process
     incoming_worker_channel: (mpsc::Sender<String>, mpsc::Receiver<String>),
     // optional worker paramters set after construction
@@ -159,6 +161,8 @@ enum KeepAliveInstruction {
     Resume,
     /// Activity while not suspended: reset countdown to stored duration.
     Restart,
+    /// A repeated start-client: store the new duration, a running countdown restarts with it.
+    SetDuration(Duration),
 }
 
 async fn signal_channel() -> Result<(CancellationToken, mpsc::Receiver<SignalMessage>), exitcode::ExitCode> {
@@ -449,6 +453,13 @@ async fn keep_alive_timer(
                             suspended = false;
                             keepalive.as_mut().reset(time::Instant::now() + dur);
                         }
+                        KeepAliveInstruction::SetDuration(duration) => {
+                            tracing::info!(?duration, suspended, "update keep alive duration");
+                            dur = duration;
+                            if active {
+                                keepalive.as_mut().reset(time::Instant::now() + dur);
+                            }
+                        }
                         KeepAliveInstruction::Restart => {
                             // no-op while suspended: the VPN tunnel is active,
                             // we must not restart the idle countdown
@@ -567,7 +578,8 @@ async fn daemon(args: cli::Cli) -> Result<(), exitcode::ExitCode> {
         shutdown_ongoing: Shutdown::None,
         target_dest_id: None,
         worker_mode: None,
-        idle_held: false,
+        probe_held: false,
+        countdown_suspended: false,
         worker_child: None,
         worker_exit_channel: mpsc::channel(1),
         keep_alive_instruction_sender,
@@ -1088,7 +1100,7 @@ impl DaemonState {
                 (Shutdown::None, Some(_)) => {
                     let _ = self
                         .keep_alive_instruction_sender
-                        .send(KeepAliveInstruction::Ignite(keepalive))
+                        .send(KeepAliveInstruction::SetDuration(keepalive))
                         .await;
                     Ok(Response::StartClient(ipc::StartClientResponse::AlreadyRunning))
                 }
@@ -1108,29 +1120,20 @@ impl DaemonState {
                         self.forget_owner();
                         return Ok(Response::StartClient(ipc::StartClientResponse::SpawnFailed { reason }));
                     }
-                    let _ = self
-                        .keep_alive_instruction_sender
-                        .send(KeepAliveInstruction::Ignite(keepalive))
-                        .await;
+                    self.ignite_idle_countdown(keepalive).await;
                     Ok(Response::StartClient(ipc::StartClientResponse::Started))
                 }
                 (Shutdown::Worker, _) => {
                     // escalate to restart
                     tracing::debug!("received start client command during worker shutdown - escalating to restart");
                     self.shutdown_ongoing = Shutdown::RestartWorker;
-                    let _ = self
-                        .keep_alive_instruction_sender
-                        .send(KeepAliveInstruction::Ignite(keepalive))
-                        .await;
+                    self.ignite_idle_countdown(keepalive).await;
                     Ok(Response::StartClient(ipc::StartClientResponse::Started))
                 }
                 (Shutdown::RestartWorker, _) => {
                     // ignore already restarting
                     tracing::debug!("received start client command during worker restart - ignoring");
-                    let _ = self
-                        .keep_alive_instruction_sender
-                        .send(KeepAliveInstruction::Ignite(keepalive))
-                        .await;
+                    self.ignite_idle_countdown(keepalive).await;
                     Ok(Response::StartClient(ipc::StartClientResponse::Started))
                 }
                 (Shutdown::Service, _) => {
@@ -1228,6 +1231,7 @@ impl DaemonState {
                 }
                 None => tracing::debug!(id = %destination.id, "ignoring connect response from the previous mode"),
             }
+            self.sync_idle_hold().await;
         }
         if let Some(resp_sender) = self.pending_responses.remove(&id) {
             if resp_sender.send(Reply::Ok { response: resp }).is_err() {
@@ -1386,7 +1390,8 @@ impl DaemonState {
                 Ok(())
             }
             RequestToRoot::IdleHold { held } => {
-                self.sync_idle_hold(held).await;
+                self.probe_held = held;
+                self.sync_idle_hold().await;
                 Ok(())
             }
             RequestToRoot::UpdatePeerIps { peer_ips } => {
@@ -1407,7 +1412,7 @@ impl DaemonState {
         while let Ok(line) = self.incoming_worker_channel.1.try_recv() {
             self.incoming_worker_line(line).await?;
         }
-        self.idle_held = false;
+        self.probe_held = false;
         // A dead worker's device must never be handed to its replacement as a reusable one.
         self.teardown_any_routing().await;
         match self.shutdown_ongoing {
@@ -1503,13 +1508,10 @@ impl DaemonState {
         answer_pending(&mut self.pending_responses, ServiceError::WorkerOffline);
     }
 
-    /// A fresh worker holds nothing until its core says so; a carried target does right at startup.
+    /// A fresh worker runs no user probe yet; a carried target keeps the countdown suspended.
     async fn restart_idle_countdown(&mut self) {
-        self.idle_held = false;
-        let _ = self
-            .keep_alive_instruction_sender
-            .send(KeepAliveInstruction::Resume)
-            .await;
+        self.probe_held = false;
+        self.sync_idle_hold().await;
     }
 
     async fn keep_alive_expired(&mut self, duration: Duration) -> Result<(), exitcode::ExitCode> {
@@ -1710,13 +1712,15 @@ impl DaemonState {
     }
 
     async fn cleanup_worker_resources(&mut self) {
-        self.idle_held = false;
+        self.probe_held = false;
         // Without a node no address is an announced peer.
         self.traffic.update_hopr_peers(&[]);
         self.ping_tasks.shutdown().await;
         self.teardown_any_routing().await;
         let worker_gone = self.worker_gone_error();
         answer_pending(&mut self.pending_responses, worker_gone);
+        // No worker to idle out; the next start syncs the hold again.
+        self.countdown_suspended = true;
         let _ = self
             .keep_alive_instruction_sender
             .send(KeepAliveInstruction::Suspend)
@@ -1749,12 +1753,23 @@ impl DaemonState {
         }
     }
 
-    /// Suspends or resumes the countdown only when core's hold changes.
-    async fn sync_idle_hold(&mut self, held: bool) {
-        if held == self.idle_held {
+    /// Ignite runs the countdown, so a carried target must suspend it again right away.
+    async fn ignite_idle_countdown(&mut self, keepalive: Duration) {
+        let _ = self
+            .keep_alive_instruction_sender
+            .send(KeepAliveInstruction::Ignite(keepalive))
+            .await;
+        self.countdown_suspended = false;
+        self.sync_idle_hold().await;
+    }
+
+    /// A target or a user probe holds the idle countdown; Suspend/Resume go out only on change.
+    async fn sync_idle_hold(&mut self) {
+        let held = self.target_dest_id.is_some() || self.probe_held;
+        if held == self.countdown_suspended {
             return;
         }
-        self.idle_held = held;
+        self.countdown_suspended = held;
         let instruction = match held {
             true => KeepAliveInstruction::Suspend,
             false => KeepAliveInstruction::Resume,
@@ -1771,6 +1786,7 @@ impl DaemonState {
         // The killswitch must not open while the exit's routes and DNS are still in place.
         self.teardown_any_routing().await;
         self.disable_killswitch().await;
+        self.sync_idle_hold().await;
     }
 }
 

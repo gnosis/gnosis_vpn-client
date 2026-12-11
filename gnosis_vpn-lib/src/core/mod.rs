@@ -179,6 +179,8 @@ pub struct Core {
     connection_probe: Option<Probe>,
     /// The one live probe of another exit, from `probe <id>`.
     user_probe: Option<Probe>,
+    /// The last discovery snapshot and the exits held from it, re-merged once one of them is released.
+    last_discovery: Option<(HashMap<Address, edgli::ExitNodeInfo>, HashSet<ExitKey>)>,
     probe_generation: u64,
     /// Key and exit of a connection we dropped ourselves; the next runner to that exit resumes it.
     resume: Option<connection::up::Resume>,
@@ -380,6 +382,7 @@ impl Core {
             pending_peer_hosts_lookup: None,
             connection_probe: None,
             user_probe: None,
+            last_discovery: None,
             probe_generation: 0,
             resume: None,
             next_request_id: 0,
@@ -451,8 +454,6 @@ impl Core {
         let (results_sender, mut results_receiver) = mpsc::channel(32);
         self.spawn_initial_runner(&results_sender, Duration::ZERO);
         self.sync_other_vpn_watch(&results_sender);
-        // A target carried over a worker restart holds the countdown before any event arrives.
-        self.sync_root_idle_hold().await;
         let mut probing_tick = time::interval(PROBING_TICK);
         probing_tick.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
         loop {
@@ -467,6 +468,7 @@ impl Core {
                     if !self.on_event(event, &results_sender).await {
                         break;
                     }
+                    self.sync_discovery_holds(&results_sender);
                     self.sync_root_idle_hold().await;
                     self.sync_network_probing();
                     self.sync_pix_deposit_hold();
@@ -479,6 +481,7 @@ impl Core {
                     if !self.on_results(results, &results_sender).await {
                         break;
                     }
+                    self.sync_discovery_holds(&results_sender);
                     self.sync_root_idle_hold().await;
                     self.sync_network_probing();
                     self.sync_pix_deposit_hold();
@@ -813,7 +816,7 @@ impl Core {
                 }
             }
             Results::ExitNodesUpdated { nodes } => {
-                self.merge_discovered_destinations(nodes, results_sender).await;
+                self.merge_discovered_destinations(nodes, results_sender);
             }
             Results::ExitNodesRetry { error } => {
                 tracing::warn!(%error, "exit node discovery failed - retrying");
@@ -1424,6 +1427,21 @@ impl Core {
                     }
                     return true;
                 }
+                // Only a give-up queued before a user probe was taken over lands here.
+                let connection_gave_up = matches!(event, probe::Event::OpenGaveUp { .. })
+                    && self
+                        .connection_probe
+                        .as_ref()
+                        .is_some_and(|p| p.generation() == generation);
+                if connection_gave_up {
+                    tracing::warn!(
+                        generation,
+                        "connection's probe gave up before its takeover - reopening it"
+                    );
+                    self.connection_probe = None;
+                    self.act_on_target(results_sender);
+                    return true;
+                }
                 let Some(probe) = self.probe_mut(|p| p.generation() == generation) else {
                     tracing::debug!(generation, ?event, "dropping event of a replaced probe");
                     return true;
@@ -1923,26 +1941,22 @@ impl Core {
     }
 
     /// Merges a discovery snapshot in and keeps `route_healths` in step, mirroring `Core::init`.
-    ///
-    /// Leaves the state machine alone: a live connection holds its own `Destination` regardless.
-    async fn merge_discovered_destinations(
+    fn merge_discovered_destinations(
         &mut self,
         nodes: HashMap<Address, edgli::ExitNodeInfo>,
         results_sender: &mpsc::Sender<Results>,
     ) {
         // Trackers are what is synced, so one kept past its exit is still seen by the next merge.
         let before: HashSet<ExitKey> = self.route_healths.keys().copied().collect();
+        let held = self.held_exits();
         let defaults = self.config.default_targets;
-        self.config.destinations.merge_discovered(&nodes, defaults);
+        self.config.destinations.merge_discovered(&nodes, defaults, &held);
+        self.last_discovery = Some((nodes, held));
         self.refresh_geo();
         let after: HashSet<ExitKey> = self.config.destinations.keys().copied().collect();
 
-        let active = match &self.phase {
-            Phase::Connected(conn) | Phase::Connecting(conn) => Some(conn.destination.key()),
-            _ => None,
-        };
-        for removed in trackers_to_drop(&before, &after, active) {
-            self.route_healths.remove(&removed);
+        for removed in before.difference(&after) {
+            self.route_healths.remove(removed);
         }
 
         let fresh: Vec<ExitKey> = after.difference(&before).copied().collect();
@@ -1957,30 +1971,6 @@ impl Core {
                     ),
                 );
             }
-        }
-
-        let destinations = &self.config.destinations;
-        if let Some(stale) = self
-            .user_probe
-            .take_if(|p| probe_is_stale(destinations.get(&p.key()), p.destination()))
-        {
-            match self.config.destinations.get(&stale.key()).cloned() {
-                Some(dest) => {
-                    tracing::info!(destination = %dest, "user-probed exit moved in discovery - reopening its probe");
-                    self.user_probe = self.start_probe(&dest, OpenRetries::Bounded, results_sender);
-                }
-                None => {
-                    tracing::info!(destination = %stale.destination(), "user-probed exit gone from discovery - closing its probe")
-                }
-            }
-        }
-        // act_on_target reopens it unless a connection still runs over it.
-        let connection_probe_stale = self
-            .connection_probe
-            .as_ref()
-            .is_some_and(|p| probe_is_stale(self.config.destinations.get(&p.key()), p.destination()));
-        if connection_probe_stale {
-            self.act_on_target(results_sender);
         }
 
         // A tracker that just started over needs a graph walk now, not on the lazy tick.
@@ -2592,9 +2582,9 @@ impl Core {
         else {
             return false;
         };
-        self.route_healths
-            .get(&dest.key())
-            .is_some_and(|rh| connect_step(rh, self.connection_probe.as_ref(), dest) != ConnectStep::Refuse)
+        self.route_healths.get(&dest.key()).is_some_and(|rh| {
+            connect_step(rh, self.connection_probe.as_ref(), dest, self.resumes(dest)) != ConnectStep::Refuse
+        })
     }
 
     /// Starts probing `dest`; a quick check in flight for this exit hands over its session.
@@ -2631,9 +2621,9 @@ impl Core {
         ))
     }
 
-    /// Root holds the idle countdown while a connection is wanted or the user probes an exit.
+    /// Root holds the idle countdown for a target on its own; a user probe it only learns from us.
     async fn sync_root_idle_hold(&mut self) {
-        let held = self.target.is_some() || self.user_probe.is_some();
+        let held = self.user_probe.is_some();
         if held == self.root_idle_hold {
             return;
         }
@@ -2687,6 +2677,40 @@ impl Core {
         view
     }
 
+    /// Exits in use: discovery must not remove, re-point or rename them until they are released.
+    fn held_exits(&self) -> HashSet<ExitKey> {
+        let connection = match &self.phase {
+            Phase::Connecting(conn) | Phase::Connected(conn) => Some(conn.destination.key()),
+            _ => None,
+        };
+        let unregistering = self.ongoing_disconnections.iter().map(|d| d.destination.key());
+        self.probes()
+            .map(Probe::key)
+            .chain(self.target_key())
+            .chain(connection)
+            .chain(unregistering)
+            .collect()
+    }
+
+    /// Blokli may not report again for long, so a released exit catches up on the last snapshot right away.
+    fn sync_discovery_holds(&mut self, results_sender: &mpsc::Sender<Results>) {
+        let Some((_, held_at_merge)) = &self.last_discovery else {
+            return;
+        };
+        let released = held_at_merge.difference(&self.held_exits()).next().is_some();
+        if !released {
+            return;
+        }
+        if let Some((nodes, _)) = self.last_discovery.take() {
+            self.merge_discovered_destinations(nodes, results_sender);
+        }
+    }
+
+    /// A resume reuses our own registration, which the exit's slot count already includes.
+    fn resumes(&self, dest: &Destination) -> bool {
+        self.resume.as_ref().is_some_and(|r| r.destination.same_exit(dest))
+    }
+
     /// The probe session belonging to `conn`'s exit, ready or not.
     fn probe_session_for(&self, conn: &connection::up::Up) -> Option<&SessionClientMetadata> {
         self.connection_probe
@@ -2703,6 +2727,9 @@ impl Core {
         }
         if self.connection_probe.is_none() {
             self.connection_probe = self.user_probe.take_if(|p| p.key() == dest.key());
+            if let Some(probe) = &self.connection_probe {
+                probe.keep_reopening();
+            }
         }
         let bridging = matches!(self.phase, Phase::Connecting(_) | Phase::Connected(_));
         let usable = self
@@ -3219,7 +3246,7 @@ impl Core {
                     tracing::warn!(destination = %dest, "refusing connection: destination has no route health tracker");
                     return;
                 };
-                match connect_step(rh, self.connection_probe.as_ref(), &dest) {
+                match connect_step(rh, self.connection_probe.as_ref(), &dest, self.resumes(&dest)) {
                     ConnectStep::Refuse => {
                         tracing::error!(destination = %dest, route_health = ?rh.phase(None), "refusing connection because of route health");
                     }
@@ -3269,9 +3296,6 @@ impl Core {
         let pump_tasks = std::mem::replace(&mut self.wg_pump_tasks, TaskTracker::new());
         self.responders.clear();
         self.phase = Phase::HoprRunning;
-        // Discovery may have dropped this exit mid-connection; its tracker was kept only for the tunnel pings.
-        let configured = &self.config.destinations;
-        self.route_healths.retain(|key, _| configured.contains_key(key));
         // The unregister is the probe's last exchange, so it stops checking and hands its session over.
         let reuse = self
             .connection_probe
@@ -3307,9 +3331,6 @@ impl Core {
         self.cancel_connection = self.cancel_on_shutdown.child_token();
         let pump_tasks = std::mem::replace(&mut self.wg_pump_tasks, TaskTracker::new());
         self.responders.clear();
-        // Discovery may have dropped this exit mid-connection; its tracker was kept only for the tunnel pings.
-        let configured = &self.config.destinations;
-        self.route_healths.retain(|key, _| configured.contains_key(key));
 
         // A pump still holding the TUN fd would compete with the next one for packets on a reused device.
         let pump_stopped = wait_for_pump_stop(pump_tasks).await;
@@ -3728,7 +3749,7 @@ fn peer_ipv4_addrs(
         .collect()
 }
 
-fn connect_step(rh: &RouteHealth, probe: Option<&Probe>, dest: &Destination) -> ConnectStep {
+fn connect_step(rh: &RouteHealth, probe: Option<&Probe>, dest: &Destination, resuming: bool) -> ConnectStep {
     if !rh.is_allowed() {
         return ConnectStep::Refuse;
     }
@@ -3738,9 +3759,13 @@ fn connect_step(rh: &RouteHealth, probe: Option<&Probe>, dest: &Destination) -> 
     let Some(probe) = probe.filter(|p| probe_is_current(p, dest)) else {
         return ConnectStep::WaitProbe;
     };
-    // A session can be up while the exit is full or speaks no API version of ours.
-    let is_ready = rh.phase(Some(probe)) == ipc::RouteHealthState::Ready;
-    match (is_ready, probe.ready_session()) {
+    // A session can be up while the exit is full or speaks no API version of ours; a full exit still counts our own slot.
+    let usable = match rh.phase(Some(probe)) {
+        ipc::RouteHealthState::Ready => true,
+        ipc::RouteHealthState::Full => resuming,
+        _ => false,
+    };
+    match (usable, probe.ready_session()) {
         (true, Some(session)) => ConnectStep::Connect(session.clone()),
         _ => ConnectStep::WaitProbe,
     }
@@ -3756,15 +3781,6 @@ fn probe_is_stale(current: Option<&Destination>, probed: &Destination) -> bool {
     current.is_none_or(|current| {
         current.gnosis_vpn_server != probed.gnosis_vpn_server || current.wireguard_server != probed.wireguard_server
     })
-}
-
-/// The live connection keeps its tracker, since tunnel pings are judged through it, until the merge after it ends.
-fn trackers_to_drop(before: &HashSet<ExitKey>, after: &HashSet<ExitKey>, active: Option<ExitKey>) -> Vec<ExitKey> {
-    before
-        .difference(after)
-        .copied()
-        .filter(|key| Some(*key) != active)
-        .collect()
 }
 
 #[cfg(test)]
@@ -4935,30 +4951,6 @@ mod tests {
     }
 
     #[test]
-    fn a_vanished_exit_keeps_its_tracker_while_it_is_the_live_connection() {
-        let live = destination("live").key();
-        let mut far = destination("gone");
-        far.routing = HopRouting::try_from(3).expect("conversion cannot fail");
-        let gone = far.key();
-        let before = HashSet::from([live, gone]);
-        let after = HashSet::new();
-
-        let dropped = trackers_to_drop(&before, &after, Some(live));
-
-        assert_eq!(vec![gone], dropped);
-    }
-
-    #[test]
-    fn a_kept_tracker_is_dropped_once_its_connection_is_over() {
-        let gone = destination("gone").key();
-        let before = HashSet::from([gone]);
-
-        let dropped = trackers_to_drop(&before, &HashSet::new(), None);
-
-        assert_eq!(vec![gone], dropped);
-    }
-
-    #[test]
     fn a_probe_is_stale_once_its_exit_is_gone_or_has_moved() {
         let probed = destination("exit");
         assert!(probe_is_stale(None, &probed));
@@ -4972,13 +4964,16 @@ mod tests {
     #[test]
     fn connect_step_refuses_a_route_that_is_not_allowed() {
         let dest = not_allowed_destination("exit");
-        assert_eq!(connect_step(&tracker(&dest), None, &dest), ConnectStep::Refuse);
+        assert_eq!(connect_step(&tracker(&dest), None, &dest, false), ConnectStep::Refuse);
     }
 
     #[test]
     fn connect_step_waits_for_a_route_before_probing() {
         let dest = destination("exit");
-        assert_eq!(connect_step(&tracker(&dest), None, &dest), ConnectStep::WaitRoutable);
+        assert_eq!(
+            connect_step(&tracker(&dest), None, &dest, false),
+            ConnectStep::WaitRoutable
+        );
     }
 
     #[test]
@@ -4986,7 +4981,7 @@ mod tests {
         let dest = destination("exit");
         let mut rh = tracker(&dest);
         rh.set_routable(true);
-        assert_eq!(connect_step(&rh, None, &dest), ConnectStep::WaitProbe);
+        assert_eq!(connect_step(&rh, None, &dest, false), ConnectStep::WaitProbe);
     }
 
     #[test]
@@ -4996,7 +4991,7 @@ mod tests {
         rh.set_routable(true);
         let ready = ready_probe(dest.clone());
         assert!(matches!(
-            connect_step(&rh, Some(&ready), &dest),
+            connect_step(&rh, Some(&ready), &dest, false),
             ConnectStep::Connect(_)
         ));
 
@@ -5007,7 +5002,11 @@ mod tests {
             checked_at: SystemTime::UNIX_EPOCH,
             health: check.health,
         });
-        assert_eq!(connect_step(&rh, Some(&full), &dest), ConnectStep::WaitProbe);
+        assert_eq!(connect_step(&rh, Some(&full), &dest, false), ConnectStep::WaitProbe);
+        assert!(
+            matches!(connect_step(&rh, Some(&full), &dest, true), ConnectStep::Connect(_)),
+            "a resume already holds its slot"
+        );
     }
 
     fn starting() -> Phase {
@@ -5958,10 +5957,35 @@ mod tests {
         };
 
         assert!(core.on_results(gave_up(2), &results).await);
-        assert!(core.on_results(gave_up(1), &results).await, "the worker keeps running");
-
         assert!(core.user_probe.is_none());
+
+        // Only a give-up queued before a takeover reaches the connection's probe; it is reopened, not kept dead.
+        assert!(core.on_results(gave_up(1), &results).await, "the worker keeps running");
+        assert!(core.connection_probe.is_none(), "no node in tests, so nothing reopens");
+        assert_eq!(core.target.as_deref(), Some("exit"));
+    }
+
+    #[tokio::test]
+    async fn discovery_leaves_a_held_exit_alone_until_it_is_released() {
+        let TestCore { mut core, results, .. } = core_with_routable_exit().await;
+        let mut dest = destination("exit");
+        dest.source = DestinationSource::Discovered;
+        core.config.destinations = destination::Destinations::from_iter([dest.clone()]);
+        core.target = Some(dest.connect_id.clone());
+        core.connection_probe = Some(ready_probe(dest.clone()));
+
+        core.merge_discovered_destinations(HashMap::new(), &results);
+
+        assert!(core.config.destinations.by_connect_id("exit").is_some());
+        assert!(core.route_healths.contains_key(&dest.key()));
         assert!(core.connection_probe.is_some());
+
+        core.target = None;
+        core.connection_probe = None;
+        core.sync_discovery_holds(&results);
+
+        assert!(core.config.destinations.by_connect_id("exit").is_none());
+        assert!(!core.route_healths.contains_key(&dest.key()));
     }
 
     #[tokio::test]
@@ -5986,15 +6010,12 @@ mod tests {
         core.user_probe = Some(ready_probe(other_exit("other")));
         core.sync_root_idle_hold().await;
         assert!(is_hold(from_core.try_recv(), true));
-
-        // Connecting moves the probe to the connection; the target keeps the hold.
-        core.target = Some("other".into());
-        core.connection_probe = core.user_probe.take();
         core.sync_root_idle_hold().await;
         assert!(from_core.try_recv().is_err(), "no change, no message");
 
-        core.target = None;
-        core.connection_probe = None;
+        // Root holds for the target itself once the connect is accepted.
+        core.target = Some("other".into());
+        core.connection_probe = core.user_probe.take();
         core.sync_root_idle_hold().await;
         assert!(is_hold(from_core.try_recv(), false));
     }

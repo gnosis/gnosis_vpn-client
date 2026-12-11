@@ -125,7 +125,7 @@ pub enum RequestToRoot {
     UpdatePeerIps {
         peer_ips: Vec<Ipv4Addr>,
     },
-    /// Fire-and-forget, sent on change: a connect target or a user probe holds root's idle countdown.
+    /// Fire-and-forget, sent on change: a user probe holds root's idle countdown.
     IdleHold {
         held: bool,
     },
