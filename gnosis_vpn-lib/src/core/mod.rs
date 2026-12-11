@@ -745,6 +745,8 @@ impl Core {
                                 }
                             }
                         };
+                        // Queued before the reply, so root never sees a ProbeStopped after a later probe's answer.
+                        self.sync_root_probe_hold().await;
                         let _ = resp.send(Response::Unprobe(response));
                     }
 
@@ -2405,13 +2407,8 @@ impl Core {
                 route_health: rh.phase(None),
             };
         }
-        // Root counts this answer towards the idle countdown, so the probe must outlive the target too.
-        if let Some(probe) = self.probe_of_mut(dest.key()) {
-            probe.mark_requested();
-            self.root_probe_hold = true;
-            return ipc::ProbeResponse::AlreadyProbing {
-                destination: command::destination(&dest),
-            };
+        if let Some(slot) = self.slot_probing(dest.key()) {
+            return self.reprobe(dest, slot, results_sender);
         }
         // A connection keeps its own probe; the user gets one more beside it.
         let slot = match self.phase {
@@ -2438,6 +2435,40 @@ impl Core {
             None => ipc::ProbeResponse::Probing {
                 destination: command::destination(&dest),
             },
+        }
+    }
+
+    /// A current probe is kept; one against moved endpoints is replaced in its slot unless an exchange still runs over it.
+    fn reprobe(
+        &mut self,
+        dest: Destination,
+        slot: ProbeSlot,
+        results_sender: &mpsc::Sender<Results>,
+    ) -> ipc::ProbeResponse {
+        let Some(probe) = self.slot_mut(slot).as_ref() else {
+            return ipc::ProbeResponse::NotReady;
+        };
+        let is_current = probe_is_current(probe, &dest);
+        let probed = probe.destination().clone();
+        if !is_current && self.probe_session_busy(&probed) {
+            return ipc::ProbeResponse::InUse {
+                destination: command::destination(&probed),
+            };
+        }
+        // Root counts this answer towards the idle countdown, so the probe must outlive the target too.
+        self.root_probe_hold = true;
+        if is_current {
+            if let Some(probe) = self.slot_mut(slot).as_mut() {
+                probe.mark_requested();
+            }
+            return ipc::ProbeResponse::AlreadyProbing {
+                destination: command::destination(&dest),
+            };
+        }
+        self.start_probe(&dest, true, slot, results_sender);
+        ipc::ProbeResponse::Replaced {
+            destination: command::destination(&dest),
+            previous: command::destination(&probed),
         }
     }
 
@@ -2690,6 +2721,25 @@ impl Core {
         self.side_probe
             .as_ref()
             .is_some_and(is_generation)
+            .then_some(ProbeSlot::Side)
+    }
+
+    /// Discovery may rename an exit under a running probe; status joins probes to exits by the current id.
+    fn probe_view(&self, probe: &Probe) -> ipc::ProbeView {
+        let mut view = probe.view();
+        if let Some(dest) = self.config.destinations.get(&probe.key()) {
+            view.destination = dest.connect_id.as_str().into();
+        }
+        view
+    }
+
+    fn slot_probing(&self, key: ExitKey) -> Option<ProbeSlot> {
+        if self.probe.as_ref().is_some_and(|p| p.key() == key) {
+            return Some(ProbeSlot::Connection);
+        }
+        self.side_probe
+            .as_ref()
+            .is_some_and(|p| p.key() == key)
             .then_some(ProbeSlot::Side)
     }
 
@@ -3022,7 +3072,12 @@ impl Core {
             target: self.target.as_deref().map(Into::into),
             connection,
             disconnecting,
-            probes: self.probe.iter().chain(&self.side_probe).map(Probe::view).collect(),
+            probes: self
+                .probe
+                .iter()
+                .chain(&self.side_probe)
+                .map(|p| self.probe_view(p))
+                .collect(),
             pix_chunk_bytes: self.hopr.as_ref().map(|h| h.pix_chunk_bytes()),
             pix_price_per_byte: wire::wxhopr(self.config.pix_strategy.price_per_byte),
             recent: self
@@ -5858,6 +5913,31 @@ mod tests {
             "{reply:?}"
         );
         assert!(core.side_probe.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_reprobe_keeps_a_current_probe_and_waits_on_a_busy_stale_one() {
+        let TestCore { mut core, results, .. } = core_with_routable_exit().await;
+        core.probe = Some(ready_probe(destination("exit")));
+        let reply = core.reprobe(destination("exit"), ProbeSlot::Connection, &results);
+        assert!(matches!(reply, ipc::ProbeResponse::AlreadyProbing { .. }), "{reply:?}");
+
+        let mut moved = destination("exit");
+        moved.gnosis_vpn_server = "10.0.0.9:8000".parse().expect("socket address");
+        core.probe = Some(ready_probe(moved.clone()));
+        core.ongoing_disconnections = vec![disconnection(&moved)];
+        let reply = core.reprobe(destination("exit"), ProbeSlot::Connection, &results);
+        assert!(matches!(reply, ipc::ProbeResponse::InUse { .. }), "{reply:?}");
+    }
+
+    #[tokio::test]
+    async fn status_reports_a_probe_under_its_exits_current_id() {
+        let TestCore { mut core, .. } = core_with_routable_exit().await;
+        core.probe = Some(ready_probe(destination("renamed-since")));
+
+        let status = core.build_status();
+
+        assert_eq!(status.probes[0].destination, ipc::DestinationId::from("exit"));
     }
 
     // A switch keeps the killswitch armed, so another VPN must never hold it up.
