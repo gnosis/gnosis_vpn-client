@@ -174,16 +174,26 @@ fn source_word(source: ipc::DestinationSource) -> &'static str {
     }
 }
 
-/// From the exit's probe, else its last quick check; exits that predate publishing a server version show their API versions.
+/// A running probe's versions are live; a quick check's carry their age, since nothing refreshes them.
 fn exit_version(probe: Option<&ipc::ProbeView>, quick: Option<&ipc::QuickProbeState>) -> String {
-    let from_quick = match quick {
-        Some(ipc::QuickProbeState::Checked(check)) => Some(&check.versions),
-        Some(ipc::QuickProbeState::Checking { last: Some(check), .. }) => Some(&check.versions),
-        _ => None,
-    };
-    let Some(versions) = probe.and_then(|p| p.versions.as_ref()).or(from_quick) else {
-        return "--".to_string();
-    };
+    if let Some(versions) = probe.and_then(|p| p.versions.as_ref()) {
+        return versions_word(versions);
+    }
+    match quick {
+        Some(ipc::QuickProbeState::Checked(check)) | Some(ipc::QuickProbeState::Checking { last: Some(check), .. }) => {
+            format!(
+                "{} ({} ago)",
+                versions_word(&check.versions),
+                ipc::elapsed(&check.checked_at)
+            )
+        }
+        Some(ipc::QuickProbeState::Failed { checked_at, .. }) => format!("failed ({} ago)", ipc::elapsed(checked_at)),
+        Some(ipc::QuickProbeState::Checking { last: None, .. }) | None => "--".to_string(),
+    }
+}
+
+/// Exits that predate publishing a server version show their API versions.
+fn versions_word(versions: &ipc::ExitVersions) -> String {
     if let Some(server) = &versions.server {
         return format!("v{server}");
     }
@@ -362,19 +372,23 @@ mod tests {
             .skip_while(|l| !l.starts_with("Destinations"))
             .skip(1)
             .collect();
-        assert_eq!(
-            lines,
-            [
-                "* berlin            discovered,  country: DE, routable, 100% path, v0.9.2",
-                "- frankfurt-long-id discovered,  country: DE, routable, 100% path, --",
-            ]
+        assert_eq!(lines.len(), 2, "{out}");
+        assert!(
+            lines[0].starts_with("* berlin            discovered,  country: DE, routable, 100% path, v0.9.2 ("),
+            "{out}"
         );
+        assert!(
+            lines[1].starts_with("- frankfurt-long-id discovered,  country: DE, routable, 100% path, failed ("),
+            "{out}"
+        );
+        assert!(lines.iter().all(|l| l.ends_with(" ago)")), "{out}");
         assert!(out.contains("Connected to berlin (since"), "{out}");
     }
 
     #[test]
     fn an_exit_without_a_server_version_shows_its_api_versions() {
-        assert_eq!(exit_version(None, Some(&quick_check(None))), "api v1");
+        let version = exit_version(None, Some(&quick_check(None)));
+        assert!(version.starts_with("api v1 ("), "{version}");
         assert_eq!(exit_version(None, None), "--");
     }
 
