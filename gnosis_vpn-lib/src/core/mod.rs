@@ -86,6 +86,13 @@ pub enum Error {
     GeoIp(#[from] geoip::OpenError),
 }
 
+/// `Connection` is the probe a connect waits on; `Side` is the one extra probe a connection allows.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ProbeSlot {
+    Connection,
+    Side,
+}
+
 pub struct Core {
     // config data
     config: Config,
@@ -721,7 +728,7 @@ impl Core {
                     }
 
                     WorkerCommand::Unprobe => {
-                        let side = self.stop_probe_slot(true);
+                        let side = self.stop_probe(ProbeSlot::Side);
                         let response = match (side, self.probe.as_ref()) {
                             (Some(destination), _) => {
                                 self.root_probe_hold = false;
@@ -738,7 +745,7 @@ impl Core {
                             },
                             (None, Some(p)) => {
                                 let destination = p.destination().clone();
-                                self.stop_probe();
+                                self.stop_probe(ProbeSlot::Connection);
                                 self.root_probe_hold = false;
                                 ipc::UnprobeResponse::Closing {
                                     destination: command::destination(&destination),
@@ -1128,7 +1135,7 @@ impl Core {
                         .probe
                         .as_ref()
                         .is_some_and(|p| p.key() == conn.destination.key() && p.is_requested());
-                    self.start_probe(&conn.destination, requested, results_sender);
+                    self.start_probe(&conn.destination, requested, ProbeSlot::Connection, results_sender);
                     self.reconnect_in_place(conn, true, results_sender).await;
                 }
                 (Err(err), Phase::Connecting(mut conn)) => {
@@ -1391,19 +1398,17 @@ impl Core {
             },
 
             Results::Probe { generation, event } => {
-                let is_side = self.side_probe.as_ref().is_some_and(|p| p.generation() == generation);
-                let slot = match is_side {
-                    true => &mut self.side_probe,
-                    false => &mut self.probe,
-                };
-                let Some(probe) = slot.as_mut().filter(|p| p.generation() == generation) else {
+                let Some(slot) = self.slot_of(generation) else {
                     tracing::debug!(generation, ?event, "dropping event of a replaced probe");
+                    return true;
+                };
+                let Some(probe) = self.slot_mut(slot).as_mut() else {
                     return true;
                 };
                 if let probe::Event::OpenGaveUp { error } = &event {
                     let key = probe.key();
                     tracing::error!(destination = %probe.destination(), %error, "probe gave up opening a session - stopping it");
-                    self.stop_probe_slot(is_side);
+                    self.stop_probe(slot);
                     if let Some(rh) = self.route_healths.get_mut(&key) {
                         rh.with_error(error.clone());
                     }
@@ -1948,7 +1953,7 @@ impl Core {
         });
         if probe_stale {
             tracing::info!("probed exit gone or moved in discovery - closing its session");
-            self.stop_probe();
+            self.stop_probe(ProbeSlot::Connection);
             // A target waiting on that probe needs a fresh one against the current endpoints.
             self.act_on_target(results_sender);
         }
@@ -2420,30 +2425,23 @@ impl Core {
             };
         }
         // A connection keeps its own probe; the user gets one more beside it.
-        if matches!(self.phase, Phase::Connected(_)) {
-            self.root_probe_hold = true;
-            return match self.start_probe_slot(&dest, true, true, results_sender) {
-                Some(previous) => ipc::ProbeResponse::Replaced {
-                    destination: command::destination(&dest),
-                    previous: command::destination(&previous),
-                },
-                None => ipc::ProbeResponse::Probing {
-                    destination: command::destination(&dest),
-                },
-            };
-        }
-        if let Some(in_use) = self
-            .probe
-            .as_ref()
-            .map(Probe::destination)
-            .filter(|probed| self.probe_in_use(probed))
+        let slot = match self.phase {
+            Phase::Connected(_) => ProbeSlot::Side,
+            _ => ProbeSlot::Connection,
+        };
+        if slot == ProbeSlot::Connection
+            && let Some(in_use) = self
+                .probe
+                .as_ref()
+                .map(Probe::destination)
+                .filter(|probed| self.probe_in_use(probed))
         {
             return ipc::ProbeResponse::InUse {
                 destination: command::destination(in_use),
             };
         }
         self.root_probe_hold = true;
-        match self.start_probe(&dest, true, results_sender) {
+        match self.start_probe(&dest, true, slot, results_sender) {
             Some(previous) => ipc::ProbeResponse::Replaced {
                 destination: command::destination(&dest),
                 previous: command::destination(&previous),
@@ -2590,25 +2588,16 @@ impl Core {
         probe_in_use(&self.phase, &self.ongoing_disconnections, self.target_key(), probed)
     }
 
-    /// Starts probing `dest`, replacing any other probe. Returns the destination it replaced.
+    /// Starts probing `dest` in `slot`, replacing the probe there. Returns the destination it replaced.
     fn start_probe(
         &mut self,
         dest: &Destination,
         requested: bool,
-        results_sender: &mpsc::Sender<Results>,
-    ) -> Option<Destination> {
-        self.start_probe_slot(dest, requested, false, results_sender)
-    }
-
-    fn start_probe_slot(
-        &mut self,
-        dest: &Destination,
-        requested: bool,
-        side: bool,
+        slot: ProbeSlot,
         results_sender: &mpsc::Sender<Results>,
     ) -> Option<Destination> {
         let hopr = self.hopr.clone()?;
-        let replaced = self.stop_probe_slot(side);
+        let replaced = self.stop_probe(slot);
         self.probe_generation += 1;
         let start = probe::Start {
             requested,
@@ -2622,10 +2611,10 @@ impl Core {
             destination = %dest,
             generation = self.probe_generation,
             adopting = start.adopt_quick_session,
-            side,
+            ?slot,
             "starting probe"
         );
-        let probe = Probe::start(
+        *self.slot_mut(slot) = Some(Probe::start(
             dest,
             self.probe_generation,
             hopr,
@@ -2633,11 +2622,7 @@ impl Core {
             &self.cancel_on_shutdown,
             results_sender,
             start,
-        );
-        match side {
-            true => self.side_probe = Some(probe),
-            false => self.probe = Some(probe),
-        }
+        ));
         replaced
     }
 
@@ -2684,22 +2669,31 @@ impl Core {
             .as_ref()
             .is_some_and(|p| !p.is_requested() && !self.probe_in_use(p.destination()));
         if orphaned {
-            self.stop_probe();
+            self.stop_probe(ProbeSlot::Connection);
         }
     }
 
     /// Dropping the probe cancels its task, which closes the session.
-    fn stop_probe(&mut self) -> Option<Destination> {
-        self.stop_probe_slot(false)
+    fn stop_probe(&mut self, slot: ProbeSlot) -> Option<Destination> {
+        let probe = self.slot_mut(slot).take()?;
+        tracing::info!(destination = %probe.destination(), ?slot, "stopping probe");
+        Some(probe.destination().clone())
     }
 
-    fn stop_probe_slot(&mut self, side: bool) -> Option<Destination> {
-        let probe = match side {
-            true => self.side_probe.take()?,
-            false => self.probe.take()?,
-        };
-        tracing::info!(destination = %probe.destination(), side, "stopping probe");
-        Some(probe.destination().clone())
+    fn slot_mut(&mut self, slot: ProbeSlot) -> &mut Option<Probe> {
+        match slot {
+            ProbeSlot::Connection => &mut self.probe,
+            ProbeSlot::Side => &mut self.side_probe,
+        }
+    }
+
+    /// The slot whose probe this event generation belongs to; none once that probe was replaced.
+    fn slot_of(&self, generation: u64) -> Option<ProbeSlot> {
+        let is_generation = |p: &Probe| p.generation() == generation;
+        if self.probe.as_ref().is_some_and(is_generation) {
+            return Some(ProbeSlot::Connection);
+        }
+        self.side_probe.as_ref().is_some_and(is_generation).then_some(ProbeSlot::Side)
     }
 
     /// Either slot's probe of this exit; at most one of them holds it.
@@ -2723,7 +2717,7 @@ impl Core {
         if !side_probe_takes_slot(&self.phase, &self.ongoing_disconnections, self.target_key(), held) {
             return;
         }
-        self.stop_probe();
+        self.stop_probe(ProbeSlot::Connection);
         self.probe = self.side_probe.take();
     }
 
@@ -3245,7 +3239,7 @@ impl Core {
                             .probe
                             .as_ref()
                             .is_some_and(|p| p.key() == dest.key() && p.is_requested());
-                        self.start_probe(&dest, requested, results_sender);
+                        self.start_probe(&dest, requested, ProbeSlot::Connection, results_sender);
                     }
                     ConnectStep::WaitProbe => {
                         tracing::debug!(destination = %dest, "waiting for the probe's initial checks before connecting");
