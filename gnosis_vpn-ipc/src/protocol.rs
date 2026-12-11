@@ -558,42 +558,37 @@ pub struct RouteHealthView {
     pub walked_at: Option<SystemTime>,
     /// This exit's path value as a share of the best exit's right now, 0–100; None while it has no route.
     pub percent_of_best: Option<u8>,
+    /// Informational only; connecting needs a probe session.
     pub quick_probe: Option<QuickProbeState>,
-    /// Whether a Connect to this exit is accepted right now.
-    pub connect_check: ExitCheck,
-}
-
-/// What the exit's latest quick check or probe says about connecting to it; only `Admitted` lets Connect through.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum ExitCheck {
-    Admitted,
-    Unchecked,
-    Failed { error: String },
-    IncompatibleApi,
-    NoFreeSlot,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+/// Where an exit stands on the way to a connect: each phase passed every one above it, and only `Ready` connects.
 pub enum RouteHealthState {
-    Unrecoverable {
-        reason: UnrecoverableReason,
-    },
-    /// The graph holds no plannable path to the exit right now.
-    NotRoutable,
-    Routable,
-}
-
-/// `NotAllowed` needs a config change; `IncompatibleApiVersion` an exit upgrade.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum UnrecoverableReason {
     /// 0-hop without `--allow-insecure`, or 2+ hops without `--allow-experimental`.
     NotAllowed,
-    IncompatibleApiVersion {
+    /// The graph holds no plannable path to the exit right now.
+    NoRoute,
+    /// A path, but no probe session on the exit.
+    Routable,
+    /// The probe session is opening or running its first checks.
+    Probing,
+    CheckFailed {
+        error: String,
+    },
+    Incompatible {
         offered: Vec<ApiVersion>,
     },
+    Full,
+    Ready,
+}
+
+impl RouteHealthState {
+    /// Every phase past `NoRoute` sits on a walked path.
+    pub fn has_route(&self) -> bool {
+        !matches!(self, RouteHealthState::NotAllowed | RouteHealthState::NoRoute)
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -698,18 +693,10 @@ pub enum ConnectResponse {
     Connecting {
         destination: Box<Destination>,
     },
-    WaitingToConnect {
-        destination: Box<Destination>,
-        route_health: RouteHealthState,
-    },
+    /// Only a `Ready` route connects.
     UnableToConnect {
         destination: Box<Destination>,
         route_health: RouteHealthState,
-    },
-    /// The exit's latest quick check or probe did not pass.
-    ExitNotAdmitted {
-        destination: Box<Destination>,
-        check: ExitCheck,
     },
     DestinationNotFound,
     /// One exit reached by several paths; the caller must pick one.

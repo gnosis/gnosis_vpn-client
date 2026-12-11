@@ -1227,9 +1227,7 @@ impl DaemonState {
         tracing::debug!(?resp, "received worker response");
         // Only an accepted connect sets the target, and as the connect id, not the typed token.
         if let Response::Connect(
-            ipc::ConnectResponse::Connecting { destination }
-            | ipc::ConnectResponse::WaitingToConnect { destination, .. }
-            | ipc::ConnectResponse::AlreadyConnected { destination },
+            ipc::ConnectResponse::Connecting { destination } | ipc::ConnectResponse::AlreadyConnected { destination },
         ) = &resp
         {
             match target_from_reply(destination.id.to_string(), self.worker_mode, self.mode) {

@@ -1,8 +1,8 @@
 use gnosis_vpn_ipc::{
     self as ipc, Balance, Balances, CallError, ConnectIssue, ConnectResponse, Connection, Destination, DestinationId,
     DestinationSource, DestinationStatus, DisconnectResponse, FundingLevel, NerdStats, PixChunkStats, PixCounters,
-    PixPhase, QuickProbeCheck, QuickProbeResponse, QuickProbeState, Request, Response, RouteHealthState, RunMode,
-    StartClientResponse, Status, StopClientResponse,
+    PixPhase, ProbeResponse, QuickProbeCheck, QuickProbeResponse, QuickProbeState, Request, Response, RouteHealthState,
+    RunMode, StartClientResponse, Status, StopClientResponse,
 };
 use std::{
     path::PathBuf,
@@ -315,6 +315,39 @@ impl ControlClient {
         report
     }
 
+    /// Opens the long-lived probe a connect needs and waits until its route health is `Ready`.
+    pub async fn probe_until_ready(&self, destination: &Destination, timeout: Duration) -> anyhow::Result<()> {
+        let request = Request::Probe {
+            destination: destination.id.clone(),
+        };
+        match self.send(request).await? {
+            Response::Probe(
+                ProbeResponse::Probing { .. } | ProbeResponse::Replaced { .. } | ProbeResponse::AlreadyProbing { .. },
+            ) => {}
+            response => return Err(anyhow::anyhow!("probe refused: {response:?}")),
+        }
+
+        lib::wait_for_condition("probe ready", timeout, Duration::from_secs(1), || async {
+            let Ok(Some(status)) = self.status().await else {
+                return Ok(ConditionCheck::Pending);
+            };
+            let phase = status
+                .destinations
+                .into_iter()
+                .find(|state| state.destination.id == destination.id)
+                .and_then(|state| state.route_health)
+                .map(|health| health.state);
+            match phase {
+                Some(RouteHealthState::Ready) => Ok(ConditionCheck::Ready(())),
+                phase => {
+                    debug!(dest = %destination, ?phase, "waiting for the probe");
+                    Ok(ConditionCheck::Pending)
+                }
+            }
+        })
+        .await
+    }
+
     /// Runs one quick probe against the destination and returns its result.
     pub async fn quick_probe(&self, destination: &Destination, timeout: Duration) -> anyhow::Result<QuickProbeCheck> {
         let requested_at = SystemTime::now();
@@ -540,10 +573,7 @@ impl DestinationReadiness {
         let mut not_ready = Vec::new();
 
         for state in states {
-            let is_routable = state
-                .route_health
-                .as_ref()
-                .is_some_and(|rh| matches!(rh.state, RouteHealthState::Routable));
+            let is_routable = state.route_health.as_ref().is_some_and(|rh| rh.state.has_route());
             let percent_of_best = state.route_health.and_then(|rh| rh.percent_of_best);
             match percent_of_best {
                 Some(percent_of_best) if is_routable => ready.push(RankedDestination {

@@ -21,7 +21,7 @@ use crate::gvpn_client;
 use crate::hopr::types::SessionClientMetadata;
 use crate::hopr::{Hopr, HoprError};
 
-pub use gnosis_vpn_ipc::{ApiVersion, ExitCheck, ExitVersions, Health, LoadAvg, ProbeState, ProbeView, Slots};
+pub use gnosis_vpn_ipc::{ApiVersion, ExitVersions, Health, LoadAvg, ProbeState, ProbeView, RouteHealthState, Slots};
 
 const REOPEN_AFTER_FAILURES: u32 = 3;
 /// Roughly 40 s over `REOPEN_BACKOFF`; past that a waiting target is better off in a fresh worker.
@@ -59,17 +59,6 @@ pub(crate) fn jitter(base: Duration) -> Duration {
 pub(crate) fn select_api_version(offered: &[ApiVersion]) -> Option<ApiVersion> {
     const SUPPORTED: &[ApiVersion] = &[gvpn_client::API];
     SUPPORTED.iter().copied().filter(|v| offered.contains(v)).max()
-}
-
-/// One judgement for quick checks and probes: a compatible API and a free slot admit a connect.
-pub(crate) fn judge_exit(api_version: Option<ApiVersion>, health: &Health) -> ExitCheck {
-    if api_version.is_none() {
-        return ExitCheck::IncompatibleApi;
-    }
-    if health.slots.available == 0 {
-        return ExitCheck::NoFreeSlot;
-    }
-    ExitCheck::Admitted
 }
 
 /// For short-lived unbalanced sessions; retransmission is off as an ACK would spend the one SURB the reply needs.
@@ -235,16 +224,25 @@ impl Probe {
         self.last_error.as_deref()
     }
 
-    /// The verdict of this probe's current session; `None` until it has failed or sampled both version and load.
-    pub(crate) fn exit_check(&self) -> Option<ExitCheck> {
+    /// The route-health phases a probe decides; the route ones above them are Core's.
+    pub(crate) fn phase(&self) -> RouteHealthState {
         let has_session = matches!(self.state, ProbeState::Checking | ProbeState::Ready);
         let has_failed = self.consecutive_failures > 0 || !has_session;
         if let Some(error) = self.last_error.as_ref().filter(|_| has_failed) {
-            return Some(ExitCheck::Failed { error: error.clone() });
+            return RouteHealthState::CheckFailed { error: error.clone() };
         }
-        let versions = self.versions.as_ref()?;
-        let load = self.load.as_ref()?;
-        Some(judge_exit(select_api_version(&versions.api), load))
+        let (ProbeState::Ready, Some(versions), Some(load)) = (&self.state, &self.versions, &self.load) else {
+            return RouteHealthState::Probing;
+        };
+        if select_api_version(&versions.api).is_none() {
+            return RouteHealthState::Incompatible {
+                offered: versions.api.clone(),
+            };
+        }
+        if load.slots.available == 0 {
+            return RouteHealthState::Full;
+        }
+        RouteHealthState::Ready
     }
 
     pub(crate) fn ready_session(&self) -> Option<&SessionClientMetadata> {
@@ -794,11 +792,15 @@ mod tests {
         SystemTime::UNIX_EPOCH
     }
 
-    fn sampled() -> Probe {
+    fn ready() -> Probe {
         let mut p = opened();
         p.apply(Event::Version {
             checked_at: now(),
             versions: versions(),
+        });
+        p.apply(Event::Ping {
+            checked_at: now(),
+            rtt: Duration::from_millis(50),
         });
         p.apply(Event::Load {
             checked_at: now(),
@@ -808,43 +810,57 @@ mod tests {
     }
 
     #[test]
-    fn exit_check_waits_for_version_and_load() {
+    fn phase_is_probing_until_every_check_passed() {
         let mut p = opened();
-        assert_eq!(p.exit_check(), None);
+        assert_eq!(p.phase(), RouteHealthState::Probing);
         p.apply(Event::Version {
             checked_at: now(),
             versions: versions(),
         });
-        assert_eq!(p.exit_check(), None);
-        assert_eq!(sampled().exit_check(), Some(ExitCheck::Admitted));
+        assert_eq!(p.phase(), RouteHealthState::Probing);
+        assert_eq!(ready().phase(), RouteHealthState::Ready);
     }
 
     #[test]
-    fn exit_check_fails_on_a_failure_after_a_pass() {
-        let mut p = sampled();
+    fn phase_fails_on_a_failure_after_ready() {
+        let mut p = ready();
         p.apply(Event::Failed {
             check: Check::Version,
             error: "timed out".to_string(),
         });
-        assert!(matches!(p.exit_check(), Some(ExitCheck::Failed { .. })));
+        assert!(matches!(p.phase(), RouteHealthState::CheckFailed { .. }));
     }
 
     #[test]
-    fn exit_check_fails_while_no_session_opens() {
+    fn phase_fails_while_no_session_opens() {
         let mut p = probe();
-        assert_eq!(p.exit_check(), None);
+        assert_eq!(p.phase(), RouteHealthState::Probing);
         p.apply(Event::OpenFailed {
             error: "no path".to_string(),
         });
-        assert!(matches!(p.exit_check(), Some(ExitCheck::Failed { .. })));
+        assert!(matches!(p.phase(), RouteHealthState::CheckFailed { .. }));
     }
 
     #[test]
-    fn exit_check_refuses_a_full_or_incompatible_exit() {
-        let mut full = health();
-        full.slots.available = 0;
-        assert_eq!(judge_exit(Some(ApiVersion::new(1)), &full), ExitCheck::NoFreeSlot);
-        assert_eq!(judge_exit(None, &health()), ExitCheck::IncompatibleApi);
+    fn a_ready_probe_reports_a_full_or_incompatible_exit() {
+        let mut full = ready();
+        let mut health = health();
+        health.slots.available = 0;
+        full.apply(Event::Load {
+            checked_at: now(),
+            health,
+        });
+        assert_eq!(full.phase(), RouteHealthState::Full);
+
+        let mut incompatible = ready();
+        incompatible.apply(Event::Version {
+            checked_at: now(),
+            versions: ExitVersions {
+                api: vec![ApiVersion::new(99)],
+                server: None,
+            },
+        });
+        assert!(matches!(incompatible.phase(), RouteHealthState::Incompatible { .. }));
     }
 
     #[test]

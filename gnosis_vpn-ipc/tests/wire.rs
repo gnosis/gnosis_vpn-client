@@ -118,18 +118,18 @@ fn a_connect_refused_for_another_vpn_names_its_interfaces() {
 }
 
 #[test]
-fn a_connect_refused_for_an_unadmitted_exit_names_the_check() {
-    let response = Response::Connect(ConnectResponse::ExitNotAdmitted {
+fn a_connect_refused_before_ready_names_the_phase() {
+    let response = Response::Connect(ConnectResponse::UnableToConnect {
         destination: Box::new(destination()),
-        check: ExitCheck::Failed {
+        route_health: RouteHealthState::CheckFailed {
             error: "versions check failed".to_string(),
         },
     });
     let value = serde_json::to_value(&response).expect("serializes");
-    assert_eq!(value["data"]["type"], "exit_not_admitted");
+    assert_eq!(value["data"]["type"], "unable_to_connect");
     assert_eq!(
-        value["data"]["check"],
-        json!({"type": "failed", "error": "versions check failed"})
+        value["data"]["route_health"],
+        json!({"type": "check_failed", "error": "versions check failed"})
     );
 }
 
@@ -372,12 +372,10 @@ fn nerd_stats_carry_tagged_strategy_health_and_optional_counters() {
 #[test]
 fn an_incompatible_exit_names_its_api_labels() {
     round_trips(
-        &RouteHealthState::Unrecoverable {
-            reason: UnrecoverableReason::IncompatibleApiVersion {
-                offered: vec![ApiVersion::new(2)],
-            },
+        &RouteHealthState::Incompatible {
+            offered: vec![ApiVersion::new(2)],
         },
-        json!({"type": "unrecoverable", "reason": {"type": "incompatible_api_version", "offered": ["v2"]}}),
+        json!({"type": "incompatible", "offered": ["v2"]}),
     );
 }
 
@@ -390,15 +388,13 @@ fn route_health_reports_a_share_of_the_best_exit() {
             walked_at: Some(at(5_000)),
             percent_of_best: Some(72),
             quick_probe: None,
-            connect_check: ExitCheck::Unchecked,
         },
         json!({
             "state": {"type": "routable"},
             "last_error": null,
             "walked_at": 5_000,
             "percent_of_best": 72,
-            "quick_probe": null,
-            "connect_check": {"type": "unchecked"}
+            "quick_probe": null
         }),
     );
 }

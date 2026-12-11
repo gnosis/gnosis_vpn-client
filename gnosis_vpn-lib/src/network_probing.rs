@@ -269,7 +269,7 @@ pub(crate) fn walk_interval(level: ProbingLevel) -> Duration {
 /// Unrecoverable and unannounced exits cannot be reached, so probing towards them is wasted.
 pub(crate) fn is_selectable(health: &RouteHealth) -> bool {
     let unannounced = matches!(health.walk(), Some(RouteWalk::NotAnnounced { .. }));
-    !health.is_unrecoverable() && !unannounced
+    health.is_allowed() && !unannounced
 }
 
 pub(crate) fn is_ready(health: &RouteHealth, now: SystemTime) -> bool {

@@ -23,7 +23,7 @@ use crate::command::{self, WorkerCommand};
 use crate::compat::SafeModule;
 use crate::config::{self, Config};
 use crate::connection;
-use crate::connection::destination::{self, Address, Destination, Destinations, ExitKey, HopRouting};
+use crate::connection::destination::{self, Address, Destination, ExitKey, HopRouting};
 use crate::connection::up::StallVerdict;
 use crate::event::{CoreToWorker, RequestToRoot, ResponseFromRoot, RunnerToRoot, WorkerToCore};
 use crate::geoip::{self, GeoIp};
@@ -634,21 +634,9 @@ impl Core {
                                         destination: command::destination(&dest),
                                     }));
                                 } else if let Some(rh) = self.route_healths.get(&dest.key()) {
-                                    let check = rh.exit_check(self.probe_of(dest.key()).and_then(Probe::exit_check));
-                                    let is_admitted = check == ipc::ExitCheck::Admitted;
-                                    if rh.is_unrecoverable() {
-                                        let _ = resp.send(Response::Connect(ipc::ConnectResponse::UnableToConnect {
-                                            destination: command::destination(&dest),
-                                            route_health: rh.state().clone(),
-                                        }));
-                                    } else if !is_admitted {
-                                        tracing::info!(destination = %dest, ?check, "refusing connect - the exit's latest check did not pass");
-                                        let _ = resp.send(Response::Connect(ipc::ConnectResponse::ExitNotAdmitted {
-                                            destination: command::destination(&dest),
-                                            check,
-                                        }));
-                                    } else if rh.is_routable() {
-                                        // Opening the probe is part of connecting; act_on_target sequences it.
+                                    let phase = rh.phase(self.probe_of(dest.key()));
+                                    if phase == ipc::RouteHealthState::Ready {
+                                        // The probe is ready, so act_on_target registers over its session right away.
                                         let _ = resp.send(Response::Connect(ipc::ConnectResponse::Connecting {
                                             destination: command::destination(&dest),
                                         }));
@@ -656,12 +644,11 @@ impl Core {
                                         self.target_since = Some(SystemTime::now());
                                         self.act_on_target(results_sender);
                                     } else {
-                                        let _ = resp.send(Response::Connect(ipc::ConnectResponse::WaitingToConnect {
+                                        tracing::info!(destination = %dest, ?phase, "refusing connect - the exit is not ready");
+                                        let _ = resp.send(Response::Connect(ipc::ConnectResponse::UnableToConnect {
                                             destination: command::destination(&dest),
-                                            route_health: rh.state().clone(),
+                                            route_health: phase,
                                         }));
-                                        self.target = Some(dest.connect_id.clone());
-                                        self.target_since = Some(SystemTime::now());
                                     }
                                 } else {
                                     tracing::warn!(key = %dest.key(), "no route health found for destination - this should not happen");
@@ -1044,7 +1031,7 @@ impl Core {
                 let settling = self
                     .route_healths
                     .values()
-                    .any(|rh| !rh.is_routable() && !rh.is_unrecoverable());
+                    .any(|rh| rh.is_allowed() && !rh.is_routable());
                 let target_pending = self.target.is_some() && !matches!(self.phase, Phase::Connected(_));
                 // Before the first plan edgli probes at its default, High.
                 let level = self
@@ -1427,11 +1414,6 @@ impl Core {
                 let was_ready = probe.ready_session().is_some();
                 let reopening = matches!(event, probe::Event::Reopening { .. });
                 let failed = matches!(event, probe::Event::OpenFailed { .. } | probe::Event::Failed { .. });
-                if let probe::Event::Version { versions, .. } = &event
-                    && let Some(rh) = self.route_healths.get_mut(&key)
-                {
-                    rh.apply_api_versions(&versions.api);
-                }
                 probe.apply(event);
                 let is_ready = probe.ready_session().is_some();
                 let failure = probe.last_error().filter(|_| failed).map(str::to_owned);
@@ -1930,12 +1912,6 @@ impl Core {
         nodes: HashMap<Address, edgli::ExitNodeInfo>,
         results_sender: &mpsc::Sender<Results>,
     ) {
-        let targets_before: HashMap<ExitKey, (net::SocketAddr, net::SocketAddr)> = self
-            .config
-            .destinations
-            .iter()
-            .map(|(key, dest)| (*key, (dest.gnosis_vpn_server, dest.wireguard_server)))
-            .collect();
         // Trackers are what is synced, so one kept past its exit is still seen by the next merge.
         let before: HashSet<ExitKey> = self.route_healths.keys().copied().collect();
         let defaults = self.config.default_targets;
@@ -1951,12 +1927,7 @@ impl Core {
             self.route_healths.remove(&removed);
         }
 
-        let mut fresh: Vec<ExitKey> = after.difference(&before).copied().collect();
-        fresh.extend(latched_on_a_moved_target(
-            &self.config.destinations,
-            &self.route_healths,
-            &targets_before,
-        ));
+        let fresh: Vec<ExitKey> = after.difference(&before).copied().collect();
         for key in &fresh {
             if let Some(dest) = self.config.destinations.get(key) {
                 self.route_healths.insert(
@@ -2434,10 +2405,10 @@ impl Core {
             return ipc::ProbeResponse::DestinationNotFound;
         };
         // Without a walked path every session open fails path selection; the app re-asks until one exists.
-        if !rh.can_probe() {
+        if !rh.is_routable() {
             return ipc::ProbeResponse::UnableToProbe {
                 destination: command::destination(&dest),
-                route_health: rh.state().clone(),
+                route_health: rh.phase(None),
             };
         }
         // Root counts this answer towards the idle countdown, so the probe must outlive the target too.
@@ -2540,8 +2511,8 @@ impl Core {
             let _ = resp.send(Response::QuickProbe(ipc::QuickProbeResponse::DestinationNotFound));
             return;
         };
-        if !route_health.can_probe() {
-            let state = route_health.state().clone();
+        if !route_health.is_routable() {
+            let state = route_health.phase(None);
             let _ = resp.send(Response::QuickProbe(ipc::QuickProbeResponse::UnableToProbe {
                 destination: command::destination(&dest),
                 route_health: state,
@@ -3044,10 +3015,10 @@ impl Core {
             .into_iter()
             .map(|v| ipc::DestinationStatus {
                 destination: v.into(),
-                route_health: self.route_healths.get(&v.key()).map(|rh| {
-                    let connect_check = rh.exit_check(self.probe_of(v.key()).and_then(Probe::exit_check));
-                    rh.view(percents_of_best.get(&v.key()).copied(), connect_check)
-                }),
+                route_health: self
+                    .route_healths
+                    .get(&v.key())
+                    .map(|rh| rh.view(percents_of_best.get(&v.key()).copied(), self.probe_of(v.key()))),
             })
             .collect();
         ipc::Status {
@@ -3256,10 +3227,10 @@ impl Core {
                 };
                 match connect_step(rh, self.probe.as_ref(), &dest) {
                     ConnectStep::Refuse => {
-                        tracing::error!(destination = %dest, route_health = ?rh.state(), "refusing connection because of route health");
+                        tracing::error!(destination = %dest, route_health = ?rh.phase(None), "refusing connection because of route health");
                     }
                     ConnectStep::WaitRoutable => {
-                        tracing::warn!(destination = %dest, route_health = ?rh.state(), "waiting for a route before connecting");
+                        tracing::warn!(destination = %dest, route_health = ?rh.phase(None), "waiting for a route before connecting");
                     }
                     ConnectStep::StartProbe => {
                         // A disconnect may still be unregistering over the current probe; its result re-runs this.
@@ -3770,7 +3741,7 @@ fn peer_ipv4_addrs(
 }
 
 fn connect_step(rh: &RouteHealth, probe: Option<&Probe>, dest: &Destination) -> ConnectStep {
-    if rh.is_unrecoverable() {
+    if !rh.is_allowed() {
         return ConnectStep::Refuse;
     }
     if !rh.is_routable() {
@@ -3817,26 +3788,6 @@ fn probe_in_use(
     // Nothing restarts a probe for an already accepted target, so dropping it strands the connection.
     let awaited = matches!(phase, Phase::HoprRunning) && target == Some(probed.key());
     registering || unregistering || awaited
-}
-
-/// Trackers to restart: `Unrecoverable` latches, so a moved target needs a fresh tracker to be tried again.
-fn latched_on_a_moved_target(
-    destinations: &Destinations,
-    route_healths: &HashMap<ExitKey, RouteHealth>,
-    targets_before: &HashMap<ExitKey, (net::SocketAddr, net::SocketAddr)>,
-) -> Vec<ExitKey> {
-    let mut keys = Vec::new();
-    for (key, dest) in destinations.iter() {
-        let Some(previous) = targets_before.get(key) else {
-            continue;
-        };
-        let target_moved = *previous != (dest.gnosis_vpn_server, dest.wireguard_server);
-        let latched = route_healths.get(key).is_some_and(RouteHealth::is_unrecoverable);
-        if target_moved && latched {
-            keys.push(*key);
-        }
-    }
-    keys
 }
 
 /// The live connection keeps its tracker, since tunnel pings are judged through it, until the merge after it ends.
@@ -3919,19 +3870,15 @@ mod tests {
         )
     }
 
-    fn latched_destination(id: &str) -> Destination {
+    fn not_allowed_destination(id: &str) -> Destination {
         let mut dest = destination(id);
-        // 0-hop without `allow_insecure` is the one latch reachable without a live health check.
+        // 0-hop without `allow_insecure`.
         dest.routing = HopRouting::try_from(0).expect("conversion cannot fail");
         dest
     }
 
     fn tracker(dest: &Destination) -> RouteHealth {
         RouteHealth::new(dest, false, false)
-    }
-
-    fn targets(dest: &Destination) -> HashMap<ExitKey, (net::SocketAddr, net::SocketAddr)> {
-        HashMap::from([(dest.key(), (dest.gnosis_vpn_server, dest.wireguard_server))])
     }
 
     fn attempt(id: &str, phase: UpPhase) -> Up {
@@ -4912,32 +4859,6 @@ mod tests {
         assert_eq!(vec![gone], dropped);
     }
 
-    #[test]
-    fn a_latched_tracker_restarts_once_discovery_moves_its_target() {
-        let mut dest = latched_destination("exit");
-        let before = targets(&dest);
-        let route_healths = HashMap::from([(dest.key(), tracker(&dest))]);
-        dest.gnosis_vpn_server = "10.0.0.1:9000".parse().expect("valid socket address");
-        let destinations = Destinations::from_iter([dest]);
-
-        let keys = latched_on_a_moved_target(&destinations, &route_healths, &before);
-
-        assert_eq!(1, keys.len());
-        assert_eq!("exit", destinations.get(&keys[0]).unwrap().connect_id);
-    }
-
-    #[test]
-    fn a_latched_tracker_on_an_unchanged_target_is_left_alone() {
-        let dest = latched_destination("exit");
-        let before = targets(&dest);
-        let route_healths = HashMap::from([(dest.key(), tracker(&dest))]);
-        let destinations = Destinations::from_iter([dest]);
-
-        let keys = latched_on_a_moved_target(&destinations, &route_healths, &before);
-
-        assert!(keys.is_empty());
-    }
-
     fn disconnection(dest: &Destination) -> connection::down::Down {
         connection::down::Down {
             destination: dest.clone(),
@@ -5025,8 +4946,8 @@ mod tests {
     }
 
     #[test]
-    fn connect_step_refuses_a_latched_route() {
-        let dest = latched_destination("exit");
+    fn connect_step_refuses_a_route_that_is_not_allowed() {
+        let dest = not_allowed_destination("exit");
         assert_eq!(connect_step(&tracker(&dest), None, &dest), ConnectStep::Refuse);
     }
 
@@ -5042,20 +4963,6 @@ mod tests {
         let mut rh = tracker(&dest);
         rh.set_routable(true);
         assert_eq!(connect_step(&rh, None, &dest), ConnectStep::StartProbe);
-    }
-
-    // The graph is what makes a moved target reachable again; the tracker just waits for the next walk.
-    #[test]
-    fn a_moved_target_alone_does_not_restart_a_live_tracker() {
-        let mut dest = destination("exit");
-        let before = targets(&dest);
-        let route_healths = HashMap::from([(dest.key(), tracker(&dest))]);
-        dest.wireguard_server = "10.0.0.1:9001".parse().expect("valid socket address");
-        let destinations = Destinations::from_iter([dest]);
-
-        let keys = latched_on_a_moved_target(&destinations, &route_healths, &before);
-
-        assert!(keys.is_empty());
     }
 
     fn starting() -> Phase {
@@ -5776,59 +5683,43 @@ mod tests {
         let mut rh = tracker(&dest);
         rh.set_routable(true);
         test.core.route_healths.insert(dest.key(), rh);
-        test.core.config.destinations = Destinations::from_iter([dest]);
+        test.core.config.destinations = destination::Destinations::from_iter([dest]);
         // Past the first connect, so the test host's own VPN tunnels are not scanned.
         test.core.killswitch_armed = true;
         test
     }
 
     #[tokio::test]
-    async fn connect_is_refused_until_a_check_admits_the_exit() {
+    async fn a_passed_quick_check_does_not_open_connect() {
         let TestCore { mut core, results, .. } = core_with_routable_exit().await;
         let key = destination("exit").key();
-        let refusals = [
-            (None, ipc::ExitCheck::Unchecked),
-            (
-                Some(Err("timed out".to_string())),
-                ipc::ExitCheck::Failed {
-                    error: "timed out".to_string(),
-                },
-            ),
-            (Some(quick_check(0)), ipc::ExitCheck::NoFreeSlot),
-        ];
-        for (outcome, expected) in refusals {
-            if let Some(outcome) = outcome {
-                let rh = core.route_healths.get_mut(&key).expect("tracked");
-                rh.apply_quick_probe(&outcome, SystemTime::now());
-            }
-            let reply = connect_reply(&mut core, &results).await;
-            let Response::Connect(ipc::ConnectResponse::ExitNotAdmitted { check, .. }) = reply else {
-                panic!("expected a refusal, got {reply:?}");
-            };
-            assert_eq!(check, expected);
-            assert_eq!(core.target, None, "a refused connect sets no target");
-        }
-
         let rh = core.route_healths.get_mut(&key).expect("tracked");
         rh.apply_quick_probe(&quick_check(3), SystemTime::now());
+
         let reply = connect_reply(&mut core, &results).await;
-        assert!(
-            matches!(reply, Response::Connect(ipc::ConnectResponse::Connecting { .. })),
-            "{reply:?}"
-        );
-        assert_eq!(core.target.as_deref(), Some("exit"));
+
+        let Response::Connect(ipc::ConnectResponse::UnableToConnect { route_health, .. }) = reply else {
+            panic!("expected a refusal, got {reply:?}");
+        };
+        assert_eq!(route_health, ipc::RouteHealthState::Routable);
+        assert_eq!(core.target, None, "a refused connect sets no target");
     }
 
     #[tokio::test]
-    async fn status_reports_each_exits_connect_check() {
-        let TestCore { mut core, .. } = core_with_routable_exit().await;
+    async fn connect_without_a_route_names_the_phase() {
+        let TestCore { mut core, results, .. } = core_with_routable_exit().await;
         let key = destination("exit").key();
-        let rh = core.route_healths.get_mut(&key).expect("tracked");
-        rh.apply_quick_probe(&quick_check(3), SystemTime::now());
+        core.route_healths.get_mut(&key).expect("tracked").set_routable(false);
 
+        let reply = connect_reply(&mut core, &results).await;
+
+        let Response::Connect(ipc::ConnectResponse::UnableToConnect { route_health, .. }) = reply else {
+            panic!("expected a refusal, got {reply:?}");
+        };
+        assert_eq!(route_health, ipc::RouteHealthState::NoRoute);
         let status = core.build_status();
         let view = status.destinations[0].route_health.as_ref().expect("tracked");
-        assert_eq!(view.connect_check, ipc::ExitCheck::Admitted);
+        assert_eq!(view.state, ipc::RouteHealthState::NoRoute);
     }
 
     // A switch keeps the killswitch armed, so another VPN must never hold it up.

@@ -55,7 +55,7 @@ pub enum Command {
     #[command()]
     Status {},
 
-    /// Connect to this exit location; needs a passed quickprobe or probe of it
+    /// Connect to this exit location; needs a ready probe of it
     #[command()]
     Connect {
         /// Endpoint node address

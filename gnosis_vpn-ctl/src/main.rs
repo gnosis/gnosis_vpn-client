@@ -87,23 +87,11 @@ fn pretty_print(resp: &Response) {
         Response::Connect(ipc::ConnectResponse::Connecting { destination: dest }) => {
             println!("Connecting to {dest}");
         }
-        Response::Connect(ipc::ConnectResponse::WaitingToConnect {
-            destination: dest,
-            route_health,
-        }) => {
-            println!("Waiting to connect to {dest} once possible: {route_health}")
-        }
         Response::Connect(ipc::ConnectResponse::UnableToConnect {
             destination: dest,
             route_health,
         }) => {
             eprintln!("Unable to connect to {dest}: {route_health}");
-        }
-        Response::Connect(ipc::ConnectResponse::ExitNotAdmitted {
-            destination: dest,
-            check,
-        }) => {
-            eprintln!("Not connecting to {dest}: {check}");
         }
         Response::Connect(ipc::ConnectResponse::DestinationNotFound) => {
             eprintln!("Destination not found");
@@ -282,7 +270,6 @@ fn pretty_print(resp: &Response) {
                     if let Some(quick) = &rh.quick_probe {
                         str_resp.push_str(&format!("{} Quick check: {}\n", dest.id, quick));
                     }
-                    str_resp.push_str(&format!("{} Connect: {}\n", dest.id, rh.connect_check));
                 }
             }
             println!("{str_resp}");
@@ -507,9 +494,7 @@ fn determine_exitcode(resp: &Response) -> ExitCode {
         Response::Connect(ipc::ConnectResponse::DestinationNotFound) => exitcode::UNAVAILABLE,
         Response::Connect(ipc::ConnectResponse::DestinationAmbiguous { .. }) => exitcode::USAGE,
         Response::Connect(ipc::ConnectResponse::OtherVpnActive { .. }) => exitcode::UNAVAILABLE,
-        Response::Connect(ipc::ConnectResponse::WaitingToConnect { .. }) => exitcode::OK,
         Response::Connect(ipc::ConnectResponse::UnableToConnect { .. }) => exitcode::UNAVAILABLE,
-        Response::Connect(ipc::ConnectResponse::ExitNotAdmitted { .. }) => exitcode::UNAVAILABLE,
         Response::Disconnect(ipc::DisconnectResponse::Disconnecting { .. }) => exitcode::OK,
         Response::Disconnect(ipc::DisconnectResponse::NotConnected) => exitcode::PROTOCOL,
         Response::Probe(ipc::ProbeResponse::Probing { .. }) => exitcode::OK,
