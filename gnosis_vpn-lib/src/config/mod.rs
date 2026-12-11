@@ -118,6 +118,11 @@ pub enum Error {
     SurbBalancingMismatch,
     #[error("surb_balancing.ramp interval and duration must both be greater than zero")]
     SurbRampZero,
+    #[error("connection.surb_balancing.{tier}: {source}")]
+    InvalidSurbBalancing {
+        tier: &'static str,
+        source: crate::connection::options::SurbConfigError,
+    },
     #[error("refuel.target must be at least 0.0015 xDai, or every fill re-triggers")]
     RefuelTargetTooLow,
     #[error("refuel.order_validity must be at least 2 minutes")]

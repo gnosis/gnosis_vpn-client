@@ -215,17 +215,6 @@ impl RouteHealth {
         }
     }
 
-    /// Latch a route whose probe can never open a session; nothing retries it, so a waiting target must see why.
-    pub(crate) fn set_cannot_open_session(&mut self, error: String) {
-        if self.is_unrecoverable() {
-            return;
-        }
-        tracing::warn!(destination = %self.key, %error, "probe cannot open a session with this config");
-        self.state = RouteHealthState::Unrecoverable {
-            reason: UnrecoverableReason::CannotOpenSession { error },
-        };
-    }
-
     /// Latch on an exit that speaks no API version we support. `NotAllowed` keeps precedence.
     fn set_incompatible(&mut self, offered: Vec<ApiVersion>) {
         if self.is_unrecoverable() {
@@ -367,21 +356,6 @@ mod tests {
             *RouteHealth::new(&destination(0), true, false).state(),
             RouteHealthState::NotRoutable
         );
-    }
-
-    #[test]
-    fn a_probe_that_cannot_open_a_session_latches_the_route() {
-        let mut rh = RouteHealth::new(&destination(1), false, false);
-        rh.set_cannot_open_session("surb buffer too small".to_string());
-        assert!(rh.is_unrecoverable());
-        assert!(!rh.is_routable());
-    }
-
-    #[test]
-    fn a_not_allowed_route_keeps_its_reason_over_a_failed_open() {
-        let mut rh = RouteHealth::new(&destination(0), false, false);
-        rh.set_cannot_open_session("surb buffer too small".to_string());
-        assert!(not_allowed(rh.state()));
     }
 
     #[test]

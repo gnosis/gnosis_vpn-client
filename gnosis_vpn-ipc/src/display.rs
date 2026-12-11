@@ -554,9 +554,6 @@ impl Display for UnrecoverableReason {
                     "exit server offers no compatible API version (server offers: {offered})"
                 )
             }
-            UnrecoverableReason::CannotOpenSession { error } => {
-                write!(f, "cannot open a session with this connection config: {error}")
-            }
         }
     }
 }

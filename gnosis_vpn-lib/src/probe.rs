@@ -102,10 +102,6 @@ pub(crate) enum Event {
     OpenFailed {
         error: String,
     },
-    /// The probe can never open a session with this config; retrying would loop forever.
-    OpenAborted {
-        error: String,
-    },
     /// Every open attempt failed; a target waiting on this probe has to be told rather than left hanging.
     OpenGaveUp {
         error: String,
@@ -275,7 +271,7 @@ impl Probe {
                 self.load = None;
                 self.consecutive_failures = 0;
             }
-            Event::OpenFailed { error } | Event::OpenAborted { error } | Event::OpenGaveUp { error } => {
+            Event::OpenFailed { error } | Event::OpenGaveUp { error } => {
                 self.state = ProbeState::Opening;
                 self.last_error = Some(error);
             }
@@ -356,8 +352,9 @@ async fn run_probe(
     let surb = match surb_config_for(&options.surb_balancing.bridge) {
         Ok(surb) => surb,
         Err(err) => {
+            // Config load rejects bad SURB settings, so this only guards the invariant.
             tracing::error!(%destination, %err, "probe cannot open a session with this surb config");
-            send(Event::OpenAborted { error: err.to_string() }).await;
+            send(Event::OpenGaveUp { error: err.to_string() }).await;
             return;
         }
     };

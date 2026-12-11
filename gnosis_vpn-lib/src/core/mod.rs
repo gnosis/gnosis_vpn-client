@@ -1413,16 +1413,6 @@ impl Core {
                     tracing::debug!(generation, ?event, "dropping event of a replaced probe");
                     return true;
                 };
-                if let probe::Event::OpenAborted { error } = &event {
-                    let key = probe.key();
-                    tracing::error!(destination = %probe.destination(), %error, "probe cannot open a session - stopping it");
-                    self.stop_probe_slot(is_side);
-                    // The same config aborts every retry, so latch it - a restart would only loop, and nothing else re-drives the target.
-                    if let Some(rh) = self.route_healths.get_mut(&key) {
-                        rh.set_cannot_open_session(error.clone());
-                    }
-                    return true;
-                }
                 if let probe::Event::OpenGaveUp { error } = &event {
                     let key = probe.key();
                     tracing::error!(destination = %probe.destination(), %error, "probe gave up opening a session - stopping it");

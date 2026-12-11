@@ -585,7 +585,7 @@ pub enum RouteHealthState {
     Routable,
 }
 
-/// `NotAllowed` and `CannotOpenSession` need a config change; `IncompatibleApiVersion` an exit upgrade.
+/// `NotAllowed` needs a config change; `IncompatibleApiVersion` an exit upgrade.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum UnrecoverableReason {
@@ -593,9 +593,6 @@ pub enum UnrecoverableReason {
     NotAllowed,
     IncompatibleApiVersion {
         offered: Vec<ApiVersion>,
-    },
-    CannotOpenSession {
-        error: String,
     },
 }
 
