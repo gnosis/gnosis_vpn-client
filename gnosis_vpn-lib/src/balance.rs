@@ -500,6 +500,29 @@ impl Display for PreSafe {
     }
 }
 
+/// What a deployed Safe and its node hold before the node's first start.
+#[derive(Clone, Debug)]
+pub struct PreStart {
+    pub node: PreSafe,
+    pub safe_wxhopr: Balance<WxHOPR>,
+}
+
+impl PreStart {
+    /// The funding screen counts wxHOPR wherever it sits: a purchase pays the Safe, the user pays the node.
+    pub fn funded(&self) -> PreSafe {
+        PreSafe {
+            node_xdai: self.node.node_xdai,
+            node_wxhopr: self.node.node_wxhopr + self.safe_wxhopr,
+        }
+    }
+}
+
+impl Display for PreStart {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "(node: {}, safe_wxhopr: {})", self.node, self.safe_wxhopr)
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Balances {
     pub node_xdai: Balance<XDai>,

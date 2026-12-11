@@ -56,6 +56,12 @@ pub(crate) enum Results {
     DeploySafe {
         res: Result<SafeModule, Error>,
     },
+    PreStartBalances {
+        res: Result<balance::PreStart, Error>,
+    },
+    PreStartSweep {
+        res: Result<(), Error>,
+    },
     MinimumBalanceRecommendation {
         res: Result<balance::BalanceRecommendation, Error>,
     },
@@ -704,6 +710,43 @@ async fn run_query_safe(incentive_operations: Arc<dyn IncentiveOperations>) -> R
     .await
 }
 
+pub(crate) async fn pre_start_balances(
+    incentive_operations: Arc<dyn IncentiveOperations>,
+    safe_address: Address,
+    results_sender: mpsc::Sender<Results>,
+) {
+    let res = run_pre_start_balances(incentive_operations, safe_address).await;
+    let _ = results_sender.send(Results::PreStartBalances { res }).await;
+}
+
+async fn run_pre_start_balances(
+    incentive_operations: Arc<dyn IncentiveOperations>,
+    safe_address: Address,
+) -> Result<balance::PreStart, Error> {
+    let (node_wxhopr, node_xdai) = incentive_operations.balances().await.map_err(Error::Chain)?;
+    let safe_wxhopr = incentive_operations
+        .wxhopr_balance(safe_address)
+        .await
+        .map_err(Error::Chain)?;
+    Ok(balance::PreStart {
+        node: balance::PreSafe { node_xdai, node_wxhopr },
+        safe_wxhopr,
+    })
+}
+
+pub(crate) async fn pre_start_sweep(
+    incentive_operations: Arc<dyn IncentiveOperations>,
+    safe_address: Address,
+    amount: HoprBalance,
+    results_sender: mpsc::Sender<Results>,
+) {
+    let res = incentive_operations
+        .withdraw_wxhopr(safe_address, amount)
+        .await
+        .map_err(Error::Chain);
+    let _ = results_sender.send(Results::PreStartSweep { res }).await;
+}
+
 async fn run_node_balance(incentive_operations: Arc<dyn IncentiveOperations>) -> Result<balance::PreSafe, Error> {
     tracing::debug!("starting node balance runner");
     (|| {
@@ -882,6 +925,14 @@ impl Display for Results {
             Results::Hopr { res } => match res {
                 Ok(_) => write!(f, "Hopr: Initialized Successfully"),
                 Err(err) => write!(f, "Hopr: Error({})", err),
+            },
+            Results::PreStartBalances { res } => match res {
+                Ok(pre_start) => write!(f, "PreStartBalances: {}", pre_start),
+                Err(err) => write!(f, "PreStartBalances: Error({})", err),
+            },
+            Results::PreStartSweep { res } => match res {
+                Ok(()) => write!(f, "PreStartSweep: Success"),
+                Err(err) => write!(f, "PreStartSweep: Error({})", err),
             },
             Results::NodeWxhoprWithdraw { res } => match res {
                 Ok(()) => write!(f, "NodeWxhoprWithdraw: Success"),

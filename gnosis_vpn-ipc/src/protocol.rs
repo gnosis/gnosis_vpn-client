@@ -329,6 +329,7 @@ pub enum RunMode {
     PreparingSafe {
         node_address: Address,
         node_xdai: Balance<XDai>,
+        /// Includes the Safe's wxHOPR while a deployed Safe waits for the key-binding fee.
         node_wxhopr: Balance<WxHopr>,
         issue: Option<StartupIssue>,
         balance_recommendation: Option<Box<BalanceRecommendation>>,
