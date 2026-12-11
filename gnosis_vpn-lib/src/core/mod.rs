@@ -2719,12 +2719,8 @@ impl Core {
         if self.side_probe.is_none() {
             return;
         }
-        let has_connection = matches!(self.phase, Phase::Connected(_) | Phase::Connecting(_));
-        let probe_needed = self
-            .probe
-            .as_ref()
-            .is_some_and(|p| self.probe_in_use(p.destination()) || self.probe_session_busy(p.destination()));
-        if has_connection || probe_needed {
+        let held = self.probe.as_ref().map(Probe::destination);
+        if !side_probe_takes_slot(&self.phase, &self.ongoing_disconnections, self.target_key(), held) {
             return;
         }
         self.stop_probe();
@@ -3790,6 +3786,18 @@ fn probe_in_use(
     // Nothing restarts a probe for an already accepted target, so dropping it strands the connection.
     let awaited = matches!(phase, Phase::HoprRunning) && target == Some(probed.key());
     connection || unregistering || awaited
+}
+
+/// Same busy rule as the StartProbe wait, or a switch past ClosingBridge opens a second probe of its target.
+fn side_probe_takes_slot(
+    phase: &Phase,
+    disconnecting: &[connection::down::Down],
+    target: Option<ExitKey>,
+    held: Option<&Destination>,
+) -> bool {
+    let has_connection = matches!(phase, Phase::Connected(_) | Phase::Connecting(_));
+    let held_needed = held.is_some_and(|h| probe_session_busy(phase, disconnecting, h) || target == Some(h.key()));
+    !has_connection && !held_needed
 }
 
 /// The live connection keeps its tracker, since tunnel pings are judged through it, until the merge after it ends.
@@ -4920,6 +4928,23 @@ mod tests {
             &[disconnection(&other)],
             &probed
         ));
+    }
+
+    #[test]
+    fn a_side_probe_takes_the_slot_once_the_old_probe_is_past_its_bridge() {
+        let old = destination("exit");
+        let mut target = destination("other");
+        target.address = Address::from([2u8; 20]);
+        let mut closing = disconnection(&old);
+        closing.phase.1 = connection::down::Phase::ClosingBridge;
+        let switching = Some(target.key());
+
+        assert!(side_probe_takes_slot(&Phase::HoprRunning, &[closing], switching, Some(&old)));
+        assert!(!side_probe_takes_slot(&Phase::HoprRunning, &[disconnection(&old)], switching, Some(&old)));
+        assert!(!side_probe_takes_slot(&Phase::HoprRunning, &[], Some(old.key()), Some(&old)));
+        let connected = Phase::Connected(attempt("exit", UpPhase::ConnectionEstablished));
+        assert!(!side_probe_takes_slot(&connected, &[], switching, Some(&old)));
+        assert!(side_probe_takes_slot(&Phase::HoprRunning, &[], None, None));
     }
 
     #[test]
