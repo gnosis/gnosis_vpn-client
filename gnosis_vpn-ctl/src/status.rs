@@ -7,7 +7,7 @@ const LEGEND: &str = "Destinations - marker: * connection, + probed, - check fai
 const SOURCE_COLUMN: usize = "overwritten,".len();
 
 pub enum Lookup<'a> {
-    Found(String),
+    Found(&'a ipc::DestinationStatus),
     NotFound,
     /// One address reached by several paths.
     Ambiguous(Vec<&'a ipc::DestinationId>),
@@ -55,7 +55,7 @@ pub fn one_destination<'a>(status: &'a ipc::Status, token: &str) -> Lookup<'a> {
     };
     match matches.as_slice() {
         [] => Lookup::NotFound,
-        [one] => Lookup::Found(destination_details(status, one)),
+        [one] => Lookup::Found(one),
         several => Lookup::Ambiguous(several.iter().map(|d| &d.destination.id).collect()),
     }
 }
@@ -215,7 +215,7 @@ fn route_word(rh: Option<&ipc::RouteHealthView>) -> &'static str {
     }
 }
 
-fn destination_details(status: &ipc::Status, dest_state: &ipc::DestinationStatus) -> String {
+pub fn destination_details(status: &ipc::Status, dest_state: &ipc::DestinationStatus) -> String {
     let dest = &dest_state.destination;
     let mut out = format!("{dest}\n");
     match &dest_state.route_health {
@@ -394,16 +394,19 @@ mod tests {
 
     #[test]
     fn one_destination_shows_its_errors_and_connection_only() {
-        let Lookup::Found(out) = one_destination(&status(), "berlin") else {
+        let status = status();
+        let Lookup::Found(berlin) = one_destination(&status, "berlin") else {
             panic!("berlin is listed");
         };
+        let out = destination_details(&status, berlin);
         assert!(out.contains("Check failed: versions check failed"), "{out}");
         assert!(out.contains("Connected to berlin"), "{out}");
         assert!(!out.contains("frankfurt"), "{out}");
 
-        let Lookup::Found(other) = one_destination(&status(), "frankfurt-long-id") else {
+        let Lookup::Found(frankfurt) = one_destination(&status, "frankfurt-long-id") else {
             panic!("frankfurt is listed");
         };
+        let other = destination_details(&status, frankfurt);
         assert!(!other.contains("Connected"), "{other}");
     }
 

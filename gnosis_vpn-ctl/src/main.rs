@@ -49,8 +49,8 @@ fn main() {
         }
     };
 
-    if let (OutputFormat::Plain, Response::Status(status), Some(token)) = (&format, &resp, detail_of.as_deref()) {
-        process::exit(print_one_destination(status, token));
+    if let (Response::Status(status), Some(token)) = (&resp, detail_of.as_deref()) {
+        process::exit(print_one_destination(status, token, &format));
     }
 
     match format {
@@ -63,10 +63,14 @@ fn main() {
     process::exit(exit);
 }
 
-fn print_one_destination(status: &ipc::Status, token: &str) -> ExitCode {
+fn print_one_destination(status: &ipc::Status, token: &str, format: &OutputFormat) -> ExitCode {
     match status::one_destination(status, token) {
-        status::Lookup::Found(details) => {
-            print!("{details}");
+        status::Lookup::Found(found) => {
+            match format {
+                OutputFormat::Json => json_print(found),
+                OutputFormat::Yaml => yaml_print(found),
+                OutputFormat::Plain => print!("{}", status::destination_details(status, found)),
+            };
             exitcode::OK
         }
         status::Lookup::NotFound => {
