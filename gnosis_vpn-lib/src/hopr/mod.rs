@@ -12,16 +12,16 @@ pub use {
 
 pub(crate) mod blokli_config;
 pub(crate) mod config;
+pub(crate) mod cowswap_config;
 pub(crate) mod identity;
 pub(crate) mod pix_chunks;
 pub(crate) mod pix_config;
 pub(crate) mod pix_pool;
-pub(crate) mod refuel_config;
 pub(crate) mod strategy_config;
+pub use cowswap_config::CowswapConfig;
 pub use edgli::cowswap::DEFAULT_API_URL as DEFAULT_COW_API_URL;
 pub use pix_config::{CURVY_ZK_DIR_ENV, PixConfig};
 pub use pix_pool::PixPool;
-pub use refuel_config::RefuelConfig;
 pub use strategy_config::StrategyConfig;
 
 pub const ENV_VAR_BLOKLI_URL: &str = "GNOSISVPN_HOPR_BLOKLI_URL";

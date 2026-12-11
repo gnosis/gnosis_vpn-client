@@ -12,8 +12,8 @@ use crate::connection::{
     options::Options as ConnectionOptions,
 };
 use crate::hopr::blokli_config::BlokliConfig;
+use crate::hopr::cowswap_config::CowswapConfig;
 use crate::hopr::pix_config::PixConfig;
-use crate::hopr::refuel_config::RefuelConfig;
 use crate::hopr::strategy_config::StrategyConfig;
 use crate::network_probing::ProbingPolicy;
 use crate::wireguard::Config as WireGuardConfig;
@@ -40,7 +40,7 @@ pub struct Config {
     pub probing: ProbingPolicy,
     /// The country database, at the installer's location unless a v7 file points elsewhere.
     pub geoip_db: PathBuf,
-    pub refuel: RefuelConfig,
+    pub cowswap: CowswapConfig,
     /// The Curvy proving files, at the installer's location unless a v7 file points elsewhere.
     pub curvy_zk_dir: PathBuf,
     /// The fixed node set of bootstrap mode; none means the mode is not available.
@@ -118,10 +118,12 @@ pub enum Error {
     SurbBalancingMismatch,
     #[error("surb_balancing.ramp interval and duration must both be greater than zero")]
     SurbRampZero,
-    #[error("refuel.target must be at least 0.0015 xDai, or every fill re-triggers")]
-    RefuelTargetTooLow,
-    #[error("refuel.order_validity must be at least 2 minutes")]
-    RefuelValidityTooShort,
+    #[error("cowswap.xdai_target must be at least cowswap.wxhopr2xdai.trigger_below, or every refuel re-triggers")]
+    CowswapTargetBelowRefuelLine,
+    #[error("cowswap.xdai2wxhopr.trigger_above must be at least 0.1 xDai above cowswap.xdai_target")]
+    CowswapPurchaseLineTooLow,
+    #[error("cowswap.{0}.order_validity must be at least 2 minutes")]
+    CowswapValidityTooShort(&'static str),
     #[error("Error in hopr-lib: {0}")]
     HoprGeneral(#[from] GeneralError),
     #[error(

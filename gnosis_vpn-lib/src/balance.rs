@@ -523,14 +523,9 @@ impl Display for Balances {
     }
 }
 
-/// Node xDAI below which gas is Empty; a refuel attempt that finds it at or above skips.
-pub fn gas_empty_below() -> Balance<XDai> {
-    Balance::<XDai>::from(XDAI_EMPTY_BELOW_WEI)
-}
-
-/// Gas health of the node EOA alone; the refuel trigger needs it before the ideal/capacity inputs exist.
+/// Gas health of the node EOA alone.
 pub fn gas_level(node_xdai: Balance<XDai>) -> FundingLevel {
-    if node_xdai < gas_empty_below() {
+    if node_xdai < Balance::<XDai>::from(XDAI_EMPTY_BELOW_WEI) {
         FundingLevel::Empty
     } else if node_xdai < Balance::<XDai>::from(XDAI_LOW_BELOW_WEI) {
         FundingLevel::Low

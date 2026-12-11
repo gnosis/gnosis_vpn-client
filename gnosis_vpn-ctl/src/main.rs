@@ -181,7 +181,7 @@ fn pretty_print(resp: &Response) {
             println!("Gas refuel started - it trades only while node xDAI is below the refuel target; check `balance`");
         }
         Response::Refuel(ipc::RefuelResponse::Disabled) => {
-            eprintln!("Gas refuel is switched off - set `enabled = true` in the [refuel] config section");
+            eprintln!("Gas refuel is switched off - set `enabled = true` in the [cowswap.wxhopr2xdai] config section");
         }
         Response::Refuel(ipc::RefuelResponse::NotReady) => {
             eprintln!("No Safe confirmed on chain yet - retry once the node has its Safe");

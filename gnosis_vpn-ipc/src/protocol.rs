@@ -895,7 +895,7 @@ pub enum FundPixPoolResponse {
 pub enum RefuelResponse {
     /// The attempt runs on in the service; it trades only while node xDAI is below the refuel target.
     Started,
-    /// `[refuel] enabled = false`.
+    /// `[cowswap.wxhopr2xdai] enabled = false`.
     Disabled,
     /// No Safe confirmed on chain yet.
     NotReady,
