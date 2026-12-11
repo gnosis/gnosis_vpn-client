@@ -148,11 +148,10 @@ fn destination_line(
         .and_then(|rh| rh.percent_of_best)
         .map(|p| format!("{p}%"))
         .unwrap_or("--".to_string());
-    let connect = rh.map(|rh| verdict_word(&rh.connect_check)).unwrap_or("--");
     // The comma rides on the route word so the padding lines up the columns after it.
     let route_column = route_width + 1;
     format!(
-        "{marker} {id:<id_width$} [{source}] country: {country}, route: {route:<route_column$} path: {path:>4}, connect: {connect}",
+        "{marker} {id:<id_width$} [{source}] country: {country}, route: {route:<route_column$} path: {path:>4}",
         id = dest.id.as_str(),
         source = dest.source.code(),
     )
@@ -164,16 +163,6 @@ fn route_word(rh: Option<&ipc::RouteHealthView>) -> &'static str {
         Some(ipc::RouteHealthState::NotRoutable) => "no route",
         Some(ipc::RouteHealthState::Unrecoverable { .. }) => "unrecoverable",
         None => "--",
-    }
-}
-
-fn verdict_word(check: &ipc::ExitCheck) -> &'static str {
-    match check {
-        ipc::ExitCheck::Admitted => "ok",
-        ipc::ExitCheck::Unchecked => "unchecked",
-        ipc::ExitCheck::Failed { .. } => "failed",
-        ipc::ExitCheck::NoFreeSlot => "full",
-        ipc::ExitCheck::IncompatibleApi => "incompatible",
     }
 }
 
@@ -295,8 +284,8 @@ mod tests {
         assert_eq!(
             lines,
             [
-                "* berlin            [d] country: DE, route: routable, path: 100%, connect: failed",
-                "- frankfurt-long-id [d] country: DE, route: routable, path: 100%, connect: failed",
+                "* berlin            [d] country: DE, route: routable, path: 100%",
+                "- frankfurt-long-id [d] country: DE, route: routable, path: 100%",
             ]
         );
         assert!(out.contains("Connected to berlin (since"), "{out}");
