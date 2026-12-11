@@ -185,17 +185,26 @@ impl ControlClient {
         Ok(())
     }
 
-    /// Waits until the worker reports its funding figures.
-    pub async fn wait_for_funding_figures(&self, timeout: Duration) -> anyhow::Result<Balances> {
-        lib::wait_for_condition("funding figures", timeout, Duration::from_secs(5), || async {
-            match self.balance().await {
-                Ok(balances) if balances.ideal_balance.is_some() && balances.funding_status.is_some() => {
-                    Ok(ConditionCheck::Ready(balances))
-                }
-                Ok(_) => Ok(ConditionCheck::Pending),
+    /// Waits until the funds cover a run; on timeout returns the last figures so the caller reports the shortfall.
+    pub async fn wait_for_run_funded(&self, timeout: Duration) -> anyhow::Result<Balances> {
+        lib::wait_for_condition("run funding", timeout, Duration::from_secs(10), || async {
+            let balances = match self.balance().await {
+                Ok(balances) => balances,
                 Err(error) => {
                     debug!(%error, "balances not available yet");
-                    Ok(ConditionCheck::Pending)
+                    return Ok(ConditionCheck::Pending);
+                }
+            };
+            let has_figures = balances.ideal_balance.is_some() && balances.funding_status.is_some();
+            if !has_figures {
+                return Ok(ConditionCheck::Pending);
+            }
+            // The worker shifts node wxHOPR into the Safe every 45 s, so a short Safe can still fill up.
+            match ensure_run_funded(&balances) {
+                Ok(()) => Ok(ConditionCheck::Ready(balances)),
+                Err(error) => {
+                    info!(%error, "waiting for funds to cover a run");
+                    Ok(ConditionCheck::PendingWithValue(balances))
                 }
             }
         })

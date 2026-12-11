@@ -20,8 +20,8 @@ use gnosis_vpn_ipc::{Destination, PixChunkStats, PixPhase};
 const SERVICE_TIMEOUT: Duration = Duration::from_secs(30);
 const SAFE_TIMEOUT: Duration = Duration::from_mins(1);
 const NODE_RUNNING_TIMEOUT: Duration = Duration::from_mins(30);
-// Balances stay unavailable for up to a minute after Running while the channel list loads.
-const NODE_FUNDING_TIMEOUT: Duration = Duration::from_mins(2);
+// Up to a minute of channel-list loading after Running, then a few node-to-Safe wxHOPR shifts.
+const RUN_FUNDING_TIMEOUT: Duration = Duration::from_mins(4);
 const DISCOVERY_TIMEOUT: Duration = Duration::from_mins(5);
 const PATH_SETTLE_TIME: Duration = Duration::from_mins(1);
 const READY_DESTINATIONS_TIMEOUT: Duration = Duration::from_mins(10);
@@ -149,7 +149,7 @@ impl SystemTestWorkflow {
         self.client.wait_for_node_running(NODE_RUNNING_TIMEOUT).await?;
 
         summary.begin(Step::CheckFunds);
-        let balances = self.client.wait_for_funding_figures(NODE_FUNDING_TIMEOUT).await?;
+        let balances = self.client.wait_for_run_funded(RUN_FUNDING_TIMEOUT).await?;
         summary.record_start(&balances);
         control_client::ensure_run_funded(&balances)?;
 
