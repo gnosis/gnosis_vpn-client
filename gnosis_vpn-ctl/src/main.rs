@@ -6,6 +6,7 @@ use std::process;
 use std::time::Duration;
 
 mod cli;
+mod status;
 
 use cli::OutputFormat;
 
@@ -27,6 +28,10 @@ fn main() {
         process::exit(exitcode::OK);
     }
 
+    let detail_of = match &args.command {
+        cli::Command::Status { id } => id.clone(),
+        _ => None,
+    };
     let request: Request = args.command.into();
     let resp = match ipc::call(&args.socket_path, request.clone()) {
         Ok(resp) => resp,
@@ -44,6 +49,10 @@ fn main() {
         }
     };
 
+    if let (OutputFormat::Plain, Response::Status(status), Some(token)) = (&format, &resp, detail_of.as_deref()) {
+        process::exit(print_one_destination(status, token));
+    }
+
     match format {
         OutputFormat::Json => json_print(&resp),
         OutputFormat::Yaml => yaml_print(&resp),
@@ -52,6 +61,26 @@ fn main() {
 
     let exit = determine_exitcode(&resp);
     process::exit(exit);
+}
+
+fn print_one_destination(status: &ipc::Status, token: &str) -> ExitCode {
+    match status::one_destination(status, token) {
+        status::Lookup::Found(details) => {
+            print!("{details}");
+            exitcode::OK
+        }
+        status::Lookup::NotFound => {
+            eprintln!("Destination not found");
+            exitcode::UNAVAILABLE
+        }
+        status::Lookup::Ambiguous(ids) => {
+            eprintln!(
+                "That exit is reachable by several paths - show one of: {}",
+                ipc::join(&ids)
+            );
+            exitcode::USAGE
+        }
+    }
 }
 
 fn json_print<T: serde::Serialize>(value: &T) {
@@ -206,73 +235,7 @@ fn pretty_print(resp: &Response) {
             println!("No telemetry information available.");
         }
         Response::Status(status) => {
-            let ipc::Status {
-                run_mode,
-                destinations,
-                target,
-                connection,
-                disconnecting,
-                probes,
-                pix_chunk_bytes,
-                pix_price_per_byte,
-                recent,
-                mode,
-                bootstrap_available: _,
-                other_vpns,
-            } = status.as_ref();
-            let mut str_resp = format!("{run_mode}\n");
-            if *mode == ipc::Mode::Bootstrap {
-                str_resp.push_str("Mode: bootstrap\n");
-            }
-            if let Some(bytes) = pix_chunk_bytes {
-                str_resp.push_str(&format!("PIX chunk per exit: {}\n", ByteSize(*bytes)));
-            }
-            if !pix_price_per_byte.is_zero() {
-                str_resp.push_str(&format!("PIX price per byte: {pix_price_per_byte}\n"));
-            }
-            if !other_vpns.is_empty() {
-                str_resp.push_str(&format!("Another VPN is active on {}\n", other_vpns.join(", ")));
-            }
-            if let Some(id) = target {
-                let is_active = connection.destination() == Some(id);
-                if !is_active {
-                    str_resp.push_str(&format!("---\nWaiting to connect to {id}\n"));
-                }
-            }
-            if *connection != ipc::Connection::Disconnected {
-                str_resp.push_str(&format!("---\n{connection}\n"));
-            }
-            if let ipc::Connection::Connecting { pix: Some(pix), .. }
-            | ipc::Connection::Connected { pix: Some(pix), .. } = connection
-            {
-                str_resp.push_str(&format_pix_chunk_stats(pix));
-            }
-            for info in disconnecting {
-                str_resp.push_str(&format!("---\n{info}\n"));
-            }
-            for probe in probes {
-                str_resp.push_str(&format!("---\n{probe}\n"));
-            }
-            if !recent.is_empty() {
-                str_resp.push_str(&format!("---\nRecent exits: {}\n", ipc::join(recent)));
-            }
-            if !destinations.is_empty() {
-                str_resp.push_str("---\nDestinations - [c] configured, [d] discovered, (c) value from config\n");
-            }
-            for dest_state in destinations {
-                let dest = &dest_state.destination;
-                str_resp.push_str(&format!("---\n{dest}\n"));
-                if let Some(rh) = &dest_state.route_health {
-                    str_resp.push_str(&format!("{} Route health: {}\n", dest.id, rh));
-                    if let Some(percent) = rh.percent_of_best {
-                        str_resp.push_str(&format!("{} Path: {percent}% of the best exit\n", dest.id));
-                    }
-                    if let Some(quick) = &rh.quick_probe {
-                        str_resp.push_str(&format!("{} Quick check: {}\n", dest.id, quick));
-                    }
-                }
-            }
-            println!("{str_resp}");
+            println!("{}", status::overview(status));
         }
         Response::Balance(ipc::BalanceResponse::Available(balances)) => {
             let ipc::Balances {
@@ -556,20 +519,6 @@ fn determine_exitcode(resp: &Response) -> ExitCode {
         | Response::TrafficRead(..)
         | Response::TrafficStop(..) => exitcode::OK,
     }
-}
-
-fn format_pix_chunk_stats(pix: &ipc::PixChunkStats) -> String {
-    let phase = match pix.phase {
-        ipc::PixPhase::Free => "free allowance",
-        ipc::PixPhase::PaymentPending => "payment pending",
-        ipc::PixPhase::PaymentFailed => "payment failed",
-        ipc::PixPhase::Funded => "funded",
-    };
-    let left = pix
-        .bytes_left
-        .map(|b| ByteSize(b).to_string())
-        .unwrap_or("--".to_string());
-    format!("PIX: {phase}, {left} left of {} bought\n", ByteSize(pix.bytes_bought))
 }
 
 fn format_pix_counters(pix: &ipc::PixCounters) -> String {
