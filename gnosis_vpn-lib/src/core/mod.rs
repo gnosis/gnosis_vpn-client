@@ -727,26 +727,20 @@ impl Core {
                         }
                     }
 
+                    // The connection's probe may still be an explicit one, so the hold sync after this event decides on ProbeStopped.
                     WorkerCommand::Unprobe => {
                         let side = self.stop_probe(ProbeSlot::Side);
                         let response = match (side, self.probe.as_ref()) {
-                            (Some(destination), _) => {
-                                self.root_probe_hold = false;
-                                ipc::UnprobeResponse::Closing {
-                                    destination: command::destination(&destination),
-                                }
-                            }
-                            (None, None) => {
-                                self.root_probe_hold = false;
-                                ipc::UnprobeResponse::NotProbing
-                            }
+                            (Some(destination), _) => ipc::UnprobeResponse::Closing {
+                                destination: command::destination(&destination),
+                            },
+                            (None, None) => ipc::UnprobeResponse::NotProbing,
                             (None, Some(p)) if self.probe_in_use(p.destination()) => ipc::UnprobeResponse::InUse {
                                 destination: command::destination(p.destination()),
                             },
                             (None, Some(p)) => {
                                 let destination = p.destination().clone();
                                 self.stop_probe(ProbeSlot::Connection);
-                                self.root_probe_hold = false;
                                 ipc::UnprobeResponse::Closing {
                                     destination: command::destination(&destination),
                                 }
@@ -2628,7 +2622,10 @@ impl Core {
 
     /// Root holds the idle countdown for an explicit probe; every way that probe can vanish ends up here.
     async fn sync_root_probe_hold(&mut self) {
-        let held = self.side_probe.is_some() || self.probe.as_ref().is_some_and(Probe::is_requested);
+        let held = probe_holds_root(
+            self.side_probe.is_some(),
+            self.probe.as_ref().is_some_and(Probe::is_requested),
+        );
         if !self.root_probe_hold || held {
             return;
         }
@@ -3785,6 +3782,11 @@ fn probe_in_use(
     connection || unregistering || awaited
 }
 
+/// A side probe is always explicit; the connection's probe holds only if the user asked for it.
+fn probe_holds_root(has_side_probe: bool, connection_probe_requested: bool) -> bool {
+    has_side_probe || connection_probe_requested
+}
+
 /// Same busy rule as the StartProbe wait, or a switch past ClosingBridge opens a second probe of its target.
 fn side_probe_takes_slot(
     phase: &Phase,
@@ -4925,6 +4927,13 @@ mod tests {
             &[disconnection(&other)],
             &probed
         ));
+    }
+
+    #[test]
+    fn closing_the_side_probe_keeps_holding_for_an_explicit_connection_probe() {
+        assert!(probe_holds_root(false, true));
+        assert!(!probe_holds_root(false, false));
+        assert!(probe_holds_root(true, false));
     }
 
     #[test]

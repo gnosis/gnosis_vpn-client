@@ -1768,7 +1768,7 @@ impl DaemonState {
         }
     }
 
-    /// Mirrors the worker's probe from its answers, the same way `target_dest_id` mirrors the target.
+    /// Probe answers start the hold; only the worker's ProbeStopped ends it, as an unprobe may close just the side probe.
     async fn track_probe(&mut self, resp: &Response) {
         match resp {
             Response::Probe(
@@ -1776,9 +1776,6 @@ impl DaemonState {
                 | ipc::ProbeResponse::Replaced { .. }
                 | ipc::ProbeResponse::AlreadyProbing { .. },
             ) => self.probing = true,
-            Response::Unprobe(ipc::UnprobeResponse::Closing { .. } | ipc::UnprobeResponse::NotProbing) => {
-                self.probing = false
-            }
             // The probe command suspended the countdown before the worker refused it; undo that.
             Response::Probe(_) if !self.probing => self.probe_ended().await,
             _ => (),
@@ -1804,13 +1801,6 @@ impl DaemonState {
                 let _ = self
                     .keep_alive_instruction_sender
                     .send(KeepAliveInstruction::Suspend)
-                    .await;
-            }
-            // Only resume when no connection target still holds the countdown.
-            WorkerCommand::Unprobe if self.target_dest_id.is_none() => {
-                let _ = self
-                    .keep_alive_instruction_sender
-                    .send(KeepAliveInstruction::Resume)
                     .await;
             }
             WorkerCommand::Disconnect => {
