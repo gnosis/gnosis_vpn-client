@@ -129,8 +129,14 @@ fn destination_line(
     let dest = &dest_state.destination;
     let rh = dest_state.route_health.as_ref();
     let is_connection = status.connection.destination() == Some(&dest.id);
-    let has_failed = rh.is_some_and(|rh| matches!(rh.state, ipc::RouteHealthState::CheckFailed { .. }));
-    let is_probed = status.probes.iter().any(|p| p.destination == dest.id);
+    let probe = status.probes.iter().find(|p| p.destination == dest.id);
+    let is_probed = probe.is_some();
+    let quick = rh.and_then(|rh| rh.quick_probe.as_ref());
+    // A running probe is newer than any quick check, since quick checks are refused while it runs.
+    let has_failed = match probe {
+        Some(_) => rh.is_some_and(|rh| matches!(rh.state, ipc::RouteHealthState::CheckFailed { .. })),
+        None => matches!(quick, Some(ipc::QuickProbeState::Failed { .. })),
+    };
     let marker = if is_connection {
         '*'
     } else if has_failed {
@@ -151,10 +157,11 @@ fn destination_line(
         .and_then(|rh| rh.percent_of_best)
         .map(|p| format!("{p}%"))
         .unwrap_or("--".to_string());
+    let version = exit_version(probe, quick);
     // The comma rides on the route word so the padding lines up the path after it.
     let route_column = route_width + 1;
     format!(
-        "{marker} {id:<id_width$} {source:<SOURCE_COLUMN$} country: {country}, {route:<route_column$} {path:>4} path",
+        "{marker} {id:<id_width$} {source:<SOURCE_COLUMN$} country: {country}, {route:<route_column$} {path:>4} path, {version}",
         id = dest.id.as_str(),
     )
 }
@@ -165,6 +172,20 @@ fn source_word(source: ipc::DestinationSource) -> &'static str {
         ipc::DestinationSource::Discovered => "discovered",
         ipc::DestinationSource::ConfiguredAndDiscovered => "overwritten",
     }
+}
+
+/// The exit server version from its probe, else from the last quick check; `--` when neither reported one.
+fn exit_version(probe: Option<&ipc::ProbeView>, quick: Option<&ipc::QuickProbeState>) -> String {
+    let from_quick = match quick {
+        Some(ipc::QuickProbeState::Checked(check)) => Some(&check.versions),
+        Some(ipc::QuickProbeState::Checking { last: Some(check), .. }) => Some(&check.versions),
+        _ => None,
+    };
+    let versions = probe.and_then(|p| p.versions.as_ref()).or(from_quick);
+    versions
+        .and_then(|v| v.server.as_ref())
+        .map(|server| format!("v{server}"))
+        .unwrap_or("--".to_string())
 }
 
 fn route_word(rh: Option<&ipc::RouteHealthView>) -> &'static str {
@@ -286,9 +307,53 @@ mod tests {
         }
     }
 
+    fn quick_check(server: &str) -> ipc::QuickProbeState {
+        ipc::QuickProbeState::Checked(ipc::QuickProbeCheck {
+            checked_at: SystemTime::now(),
+            versions: ipc::ExitVersions {
+                api: vec![ipc::ApiVersion::new(1)],
+                server: Some(server.parse().expect("semver")),
+            },
+            api_version: Some(ipc::ApiVersion::new(1)),
+            load: ipc::Health {
+                slots: ipc::Slots {
+                    total: 10,
+                    available: 9,
+                    connected: 1,
+                },
+                load_avg: ipc::LoadAvg {
+                    one: 0.1,
+                    five: 0.1,
+                    fifteen: 0.1,
+                    nproc: 4,
+                },
+            },
+            status_rtt: std::time::Duration::from_millis(100),
+        })
+    }
+
     #[test]
     fn the_overview_prints_one_aligned_line_per_destination() {
-        let out = overview(&status());
+        let mut status = status();
+        for dest_state in &mut status.destinations {
+            let rh = dest_state.route_health.as_mut().expect("tracked");
+            rh.state = ipc::RouteHealthState::Routable;
+        }
+        status.destinations[0]
+            .route_health
+            .as_mut()
+            .expect("tracked")
+            .quick_probe = Some(quick_check("0.9.2"));
+        status.destinations[1]
+            .route_health
+            .as_mut()
+            .expect("tracked")
+            .quick_probe = Some(ipc::QuickProbeState::Failed {
+            checked_at: SystemTime::now(),
+            error: "timed out".to_string(),
+        });
+
+        let out = overview(&status);
         let lines: Vec<&str> = out
             .lines()
             .skip_while(|l| !l.starts_with("Destinations"))
@@ -297,8 +362,8 @@ mod tests {
         assert_eq!(
             lines,
             [
-                "* berlin            discovered,  country: DE, check failed, 100% path",
-                "- frankfurt-long-id discovered,  country: DE, check failed, 100% path",
+                "* berlin            discovered,  country: DE, routable, 100% path, v0.9.2",
+                "- frankfurt-long-id discovered,  country: DE, routable, 100% path, --",
             ]
         );
         assert!(out.contains("Connected to berlin (since"), "{out}");
