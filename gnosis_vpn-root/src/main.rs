@@ -1404,6 +1404,14 @@ impl DaemonState {
                     .spawn(async move { (request_id, spawn_ping(options).await) });
                 Ok(())
             }
+            RequestToRoot::ProbeStarted => {
+                self.probing = true;
+                let _ = self
+                    .keep_alive_instruction_sender
+                    .send(KeepAliveInstruction::Suspend)
+                    .await;
+                Ok(())
+            }
             RequestToRoot::ProbeStopped => {
                 self.probe_ended().await;
                 Ok(())
@@ -1768,17 +1776,20 @@ impl DaemonState {
         }
     }
 
-    /// Probe answers start the hold; only the worker's ProbeStopped ends it, as an unprobe may close just the side probe.
+    /// Only core's ordered ProbeStarted/ProbeStopped move the hold; a reply can overtake them.
     async fn track_probe(&mut self, resp: &Response) {
-        match resp {
+        let refused = match resp {
             Response::Probe(
                 ipc::ProbeResponse::Probing { .. }
                 | ipc::ProbeResponse::Replaced { .. }
                 | ipc::ProbeResponse::AlreadyProbing { .. },
-            ) => self.probing = true,
-            // The probe command suspended the countdown before the worker refused it; undo that.
-            Response::Probe(_) if !self.probing => self.probe_ended().await,
-            _ => (),
+            ) => false,
+            Response::Probe(_) => true,
+            _ => false,
+        };
+        // The probe command suspended the countdown before the worker refused it; undo that.
+        if refused && !self.probing {
+            self.probe_ended().await;
         }
     }
 

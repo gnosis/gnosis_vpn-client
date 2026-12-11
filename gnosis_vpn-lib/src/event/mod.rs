@@ -125,7 +125,9 @@ pub enum RequestToRoot {
     UpdatePeerIps {
         peer_ips: Vec<Ipv4Addr>,
     },
-    /// Fire-and-forget: core dropped its probe on its own, so root stops holding the idle countdown for it.
+    /// Fire-and-forget: an explicit probe runs, so root holds the idle countdown.
+    ProbeStarted,
+    /// Fire-and-forget: no explicit probe runs any more, so root stops holding the idle countdown for it.
     ProbeStopped,
 }
 

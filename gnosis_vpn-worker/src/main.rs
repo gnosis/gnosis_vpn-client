@@ -585,10 +585,6 @@ impl State {
                         let res_recv = resp_recv.await;
                         match res_recv {
                             Ok(resp) => {
-                                // Core's requests queued before this answer must reach root first, or a stale ProbeStopped trails a newer probe.
-                                while let Ok(CoreToWorker::RequestToRoot(req)) = core_to_worker_receiver.try_recv() {
-                                    send_to_root(Box::new(WorkerToRoot::RequestToRoot(req)), &mut self.root_socket_writer).await?;
-                                }
                                 send_to_root(
                                     Box::new(WorkerToRoot::Response {
                                         id,

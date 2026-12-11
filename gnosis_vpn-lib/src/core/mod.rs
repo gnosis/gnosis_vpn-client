@@ -745,8 +745,6 @@ impl Core {
                                 }
                             }
                         };
-                        // Queued before the reply, so root never sees a ProbeStopped after a later probe's answer.
-                        self.sync_root_probe_hold().await;
                         let _ = resp.send(Response::Unprobe(response));
                     }
 
@@ -2426,7 +2424,6 @@ impl Core {
                 destination: command::destination(in_use),
             };
         }
-        self.root_probe_hold = true;
         match self.start_probe(&dest, true, slot, results_sender) {
             Some(previous) => ipc::ProbeResponse::Replaced {
                 destination: command::destination(&dest),
@@ -2455,9 +2452,8 @@ impl Core {
                 destination: command::destination(&probed),
             };
         }
-        // Root counts this answer towards the idle countdown, so the probe must outlive the target too.
-        self.root_probe_hold = true;
         if is_current {
+            // An explicit probe holds root's idle countdown, so it must outlive the target too.
             if let Some(probe) = self.slot_mut(slot).as_mut() {
                 probe.mark_requested();
             }
@@ -2650,16 +2646,19 @@ impl Core {
         replaced
     }
 
-    /// Root holds the idle countdown for an explicit probe; every way that probe can vanish ends up here.
+    /// Root holds the idle countdown for an explicit probe; only these ordered messages move that hold, never probe replies.
     async fn sync_root_probe_hold(&mut self) {
         // A side probe is always explicit; the connection's probe holds only if the user asked for it.
         let held = self.side_probe.is_some() || self.probe.as_ref().is_some_and(Probe::is_requested);
-        if !self.root_probe_hold || held {
+        if held == self.root_probe_hold {
             return;
         }
-        self.root_probe_hold = false;
-        let request = CoreToWorker::RequestToRoot(RequestToRoot::ProbeStopped);
-        let _ = self.outgoing_sender.send(request).await;
+        self.root_probe_hold = held;
+        let request = match held {
+            true => RequestToRoot::ProbeStarted,
+            false => RequestToRoot::ProbeStopped,
+        };
+        let _ = self.outgoing_sender.send(CoreToWorker::RequestToRoot(request)).await;
     }
 
     /// Hopr skips the close once the next attempt has replaced this side-car.
@@ -5938,6 +5937,32 @@ mod tests {
         let status = core.build_status();
 
         assert_eq!(status.probes[0].destination, ipc::DestinationId::from("exit"));
+    }
+
+    #[tokio::test]
+    async fn the_probe_hold_reaches_root_only_on_a_change() {
+        let TestCore {
+            mut core,
+            mut from_core,
+            ..
+        } = core_with_routable_exit().await;
+        let is_hold = |msg: Result<CoreToWorker, _>, started: bool| {
+            matches!(
+                (msg, started),
+                (Ok(CoreToWorker::RequestToRoot(RequestToRoot::ProbeStarted)), true)
+                    | (Ok(CoreToWorker::RequestToRoot(RequestToRoot::ProbeStopped)), false)
+            )
+        };
+
+        core.probe = Some(ready_probe(destination("exit")));
+        core.sync_root_probe_hold().await;
+        assert!(is_hold(from_core.try_recv(), true));
+        core.sync_root_probe_hold().await;
+        assert!(from_core.try_recv().is_err(), "no change, no message");
+
+        core.probe = None;
+        core.sync_root_probe_hold().await;
+        assert!(is_hold(from_core.try_recv(), false));
     }
 
     // A switch keeps the killswitch armed, so another VPN must never hold it up.
