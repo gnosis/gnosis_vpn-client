@@ -51,8 +51,8 @@ enum Responder {
 }
 
 const NODE_WXHOPR_WITHDRAW_INTERVAL: Duration = Duration::from_secs(45);
-/// One Gnosis block: how often node xDAI is read until the running node reports it.
-const PRE_NODE_BALANCE_INTERVAL: Duration = Duration::from_secs(5);
+/// One Gnosis block: how often node xDAI is read while the node waits for funds and its Safe.
+const PRE_SAFE_BALANCE_INTERVAL: Duration = Duration::from_secs(5);
 /// Slowest graph walk cadence while a destination is not routable yet or a target is pending.
 const ROUTABILITY_EAGER_INTERVAL: Duration = Duration::from_secs(10);
 /// The probing policy is time-driven, and without an app nothing else wakes Core.
@@ -1570,7 +1570,7 @@ impl Core {
                     deploy_safe_issue,
                 };
                 // trigger retry - will be canceled if safe deployment starts
-                self.spawn_node_balance_runner(results_sender, PRE_NODE_BALANCE_INTERVAL);
+                self.spawn_node_balance_runner(results_sender, PRE_SAFE_BALANCE_INTERVAL);
                 self.trigger_deploy_safe(results_sender);
             }
             (
@@ -1587,7 +1587,7 @@ impl Core {
                     query_safe,
                     deploy_safe_issue,
                 };
-                self.spawn_node_balance_runner(results_sender, PRE_NODE_BALANCE_INTERVAL);
+                self.spawn_node_balance_runner(results_sender, PRE_SAFE_BALANCE_INTERVAL);
             }
             // hopr-lib refuses to start an unfunded node, so the running node's balances tick never comes.
             (res, Phase::Starting { .. } | Phase::HoprSyncing) => {
@@ -1601,7 +1601,7 @@ impl Core {
                 // Replaced so a stale pre-Safe result cannot start a second chain.
                 self.cancel_presafe_queries.cancel();
                 self.cancel_presafe_queries = self.cancel_on_shutdown.child_token();
-                self.spawn_node_balance_runner(results_sender, PRE_NODE_BALANCE_INTERVAL);
+                self.spawn_node_balance_runner(results_sender, Duration::from_secs(60));
             }
             (res, phase) => {
                 tracing::warn!(?res, ?phase, "ignoring presafe node balance result in unexpected phase");
