@@ -2,8 +2,7 @@
 use bytesize::ByteSize;
 use gnosis_vpn_ipc as ipc;
 
-const LEGEND: &str = "Destinations - [c] configured, [d] discovered; route: R routable, N no route, U unrecoverable; \
-path: % of the best exit; connect: ok, unchecked, failed, full, api; * connection, p probed";
+const LEGEND: &str = "Destinations - marker: * connection, + probed, - check failed; source: c configured, d discovered; path: % of the best exit";
 
 pub enum Lookup<'a> {
     Found(String),
@@ -28,8 +27,14 @@ pub fn overview(status: &ipc::Status) -> String {
         .map(|d| d.destination.id.as_str().len())
         .max()
         .unwrap_or(0);
+    let route_width = status
+        .destinations
+        .iter()
+        .map(|d| route_word(d.route_health.as_ref()).len())
+        .max()
+        .unwrap_or(0);
     for dest_state in &status.destinations {
-        out.push_str(&destination_line(status, dest_state, id_width));
+        out.push_str(&destination_line(status, dest_state, id_width, route_width));
         out.push('\n');
     }
     out
@@ -113,49 +118,62 @@ fn connection_line(connection: &ipc::Connection) -> Option<String> {
     Some(format!("{verb} {destination} (since {})", ipc::elapsed(since)))
 }
 
-fn destination_line(status: &ipc::Status, dest_state: &ipc::DestinationStatus, id_width: usize) -> String {
+fn destination_line(
+    status: &ipc::Status,
+    dest_state: &ipc::DestinationStatus,
+    id_width: usize,
+    route_width: usize,
+) -> String {
     let dest = &dest_state.destination;
+    let rh = dest_state.route_health.as_ref();
     let is_connection = status.connection.destination() == Some(&dest.id);
+    let has_failed = rh.is_some_and(|rh| matches!(rh.connect_check, ipc::ExitCheck::Failed { .. }));
     let is_probed = status.probes.iter().any(|p| p.destination == dest.id);
-    let marker = match (is_connection, is_probed) {
-        (true, _) => '*',
-        (false, true) => 'p',
-        (false, false) => ' ',
+    let marker = if is_connection {
+        '*'
+    } else if has_failed {
+        '-'
+    } else if is_probed {
+        '+'
+    } else {
+        ' '
     };
     let country = dest
         .geo
         .as_ref()
         .map(|g| g.country.to_string())
         .unwrap_or("--".to_string());
-    let rh = dest_state.route_health.as_ref();
-    let route = rh.map(|rh| route_code(&rh.state)).unwrap_or("-");
+    let route = format!("{},", route_word(rh));
     let path = rh
         .and_then(|rh| rh.percent_of_best)
         .map(|p| format!("{p}%"))
         .unwrap_or("--".to_string());
-    let connect = rh.map(|rh| verdict_code(&rh.connect_check)).unwrap_or("-");
+    let connect = rh.map(|rh| verdict_word(&rh.connect_check)).unwrap_or("--");
+    // The comma rides on the route word so the padding lines up the columns after it.
+    let route_column = route_width + 1;
     format!(
-        "{marker} {id:<id_width$} [{source}] country: {country}, route: {route}, path: {path:>4}, connect: {connect}",
+        "{marker} {id:<id_width$} [{source}] country: {country}, route: {route:<route_column$} path: {path:>4}, connect: {connect}",
         id = dest.id.as_str(),
         source = dest.source.code(),
     )
 }
 
-fn route_code(state: &ipc::RouteHealthState) -> &'static str {
-    match state {
-        ipc::RouteHealthState::Routable => "R",
-        ipc::RouteHealthState::NotRoutable => "N",
-        ipc::RouteHealthState::Unrecoverable { .. } => "U",
+fn route_word(rh: Option<&ipc::RouteHealthView>) -> &'static str {
+    match rh.map(|rh| &rh.state) {
+        Some(ipc::RouteHealthState::Routable) => "routable",
+        Some(ipc::RouteHealthState::NotRoutable) => "no route",
+        Some(ipc::RouteHealthState::Unrecoverable { .. }) => "unrecoverable",
+        None => "--",
     }
 }
 
-fn verdict_code(check: &ipc::ExitCheck) -> &'static str {
+fn verdict_word(check: &ipc::ExitCheck) -> &'static str {
     match check {
         ipc::ExitCheck::Admitted => "ok",
         ipc::ExitCheck::Unchecked => "unchecked",
         ipc::ExitCheck::Failed { .. } => "failed",
         ipc::ExitCheck::NoFreeSlot => "full",
-        ipc::ExitCheck::IncompatibleApi => "api",
+        ipc::ExitCheck::IncompatibleApi => "incompatible",
     }
 }
 
@@ -277,8 +295,8 @@ mod tests {
         assert_eq!(
             lines,
             [
-                "* berlin            [d] country: DE, route: R, path: 100%, connect: failed",
-                "  frankfurt-long-id [d] country: DE, route: R, path: 100%, connect: failed",
+                "* berlin            [d] country: DE, route: routable, path: 100%, connect: failed",
+                "- frankfurt-long-id [d] country: DE, route: routable, path: 100%, connect: failed",
             ]
         );
         assert!(out.contains("Connected to berlin (since"), "{out}");
