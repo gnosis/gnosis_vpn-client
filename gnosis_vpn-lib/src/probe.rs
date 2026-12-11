@@ -226,13 +226,12 @@ impl Probe {
 
     /// The route-health phases a probe decides; the route ones above them are Core's.
     pub(crate) fn phase(&self) -> RouteHealthState {
-        let has_session = matches!(self.state, ProbeState::Checking | ProbeState::Ready);
-        let has_failed = self.consecutive_failures > 0 || !has_session;
-        if let Some(error) = self.last_error.as_ref().filter(|_| has_failed) {
-            return RouteHealthState::CheckFailed { error: error.clone() };
-        }
+        // A ready probe tolerates a few failed checks before it reopens, so only a probe without one reports failure.
         let (ProbeState::Ready, Some(versions), Some(load)) = (&self.state, &self.versions, &self.load) else {
-            return RouteHealthState::Probing;
+            return match &self.last_error {
+                Some(error) => RouteHealthState::CheckFailed { error: error.clone() },
+                None => RouteHealthState::Probing,
+            };
         };
         if select_api_version(&versions.api).is_none() {
             return RouteHealthState::Incompatible {
@@ -822,11 +821,15 @@ mod tests {
     }
 
     #[test]
-    fn phase_fails_on_a_failure_after_ready() {
+    fn phase_stays_ready_through_a_failed_check_until_the_probe_reopens() {
         let mut p = ready();
         p.apply(Event::Failed {
             check: Check::Version,
             error: "timed out".to_string(),
+        });
+        assert_eq!(p.phase(), RouteHealthState::Ready);
+        p.apply(Event::Reopening {
+            error: "too many failed checks".to_string(),
         });
         assert!(matches!(p.phase(), RouteHealthState::CheckFailed { .. }));
     }
