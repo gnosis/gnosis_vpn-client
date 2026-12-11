@@ -2,7 +2,9 @@
 use bytesize::ByteSize;
 use gnosis_vpn_ipc as ipc;
 
-const LEGEND: &str = "Destinations - marker: * connection, + probed, - check failed; source: c configured, d discovered; path: % of the best exit";
+const LEGEND: &str = "Destinations - marker: * connection, + probed, - check failed; path: % of the best exit";
+/// The longest source word plus its comma, so the columns after it line up.
+const SOURCE_COLUMN: usize = "overwritten,".len();
 
 pub enum Lookup<'a> {
     Found(String),
@@ -143,18 +145,26 @@ fn destination_line(
         .as_ref()
         .map(|g| g.country.to_string())
         .unwrap_or("--".to_string());
+    let source = format!("{},", source_word(dest.source));
     let route = format!("{},", route_word(rh));
     let path = rh
         .and_then(|rh| rh.percent_of_best)
         .map(|p| format!("{p}%"))
         .unwrap_or("--".to_string());
-    // The comma rides on the route word so the padding lines up the columns after it.
+    // The comma rides on the route word so the padding lines up the path after it.
     let route_column = route_width + 1;
     format!(
-        "{marker} {id:<id_width$} [{source}] country: {country}, route: {route:<route_column$} path: {path:>4}",
+        "{marker} {id:<id_width$} {source:<SOURCE_COLUMN$} country: {country}, {route:<route_column$} {path:>4} path",
         id = dest.id.as_str(),
-        source = dest.source.code(),
     )
+}
+
+fn source_word(source: ipc::DestinationSource) -> &'static str {
+    match source {
+        ipc::DestinationSource::Configured => "configured",
+        ipc::DestinationSource::Discovered => "discovered",
+        ipc::DestinationSource::ConfiguredAndDiscovered => "overwritten",
+    }
 }
 
 fn route_word(rh: Option<&ipc::RouteHealthView>) -> &'static str {
@@ -287,8 +297,8 @@ mod tests {
         assert_eq!(
             lines,
             [
-                "* berlin            [d] country: DE, route: check failed, path: 100%",
-                "- frankfurt-long-id [d] country: DE, route: check failed, path: 100%",
+                "* berlin            discovered,  country: DE, check failed, 100% path",
+                "- frankfurt-long-id discovered,  country: DE, check failed, 100% path",
             ]
         );
         assert!(out.contains("Connected to berlin (since"), "{out}");
