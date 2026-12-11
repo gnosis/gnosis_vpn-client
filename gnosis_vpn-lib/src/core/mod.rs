@@ -3783,11 +3783,13 @@ fn probe_in_use(
     target: Option<ExitKey>,
     probed: &Destination,
 ) -> bool {
-    let registering = matches!(phase, Phase::Connecting(conn) if conn.destination.same_exit(probed));
+    // A connection keeps its exit's probe: its live checks, and the session the later unregister runs over.
+    let connection =
+        matches!(phase, Phase::Connecting(conn) | Phase::Connected(conn) if conn.destination.same_exit(probed));
     let unregistering = disconnecting.iter().any(|d| d.destination.same_exit(probed));
     // Nothing restarts a probe for an already accepted target, so dropping it strands the connection.
     let awaited = matches!(phase, Phase::HoprRunning) && target == Some(probed.key());
-    registering || unregistering || awaited
+    connection || unregistering || awaited
 }
 
 /// The live connection keeps its tracker, since tunnel pings are judged through it, until the merge after it ends.
@@ -4893,10 +4895,13 @@ mod tests {
     }
 
     #[test]
-    fn a_connected_target_no_longer_holds_its_probe() {
+    fn a_connected_exit_keeps_its_probe() {
         let probed = destination("exit");
-        let connected = Phase::Connected(attempt("exit", UpPhase::RegisterWg));
-        assert!(!probe_in_use(&connected, &[], Some(probed.key()), &probed));
+        let connected = Phase::Connected(attempt("exit", UpPhase::ConnectionEstablished));
+        assert!(probe_in_use(&connected, &[], Some(probed.key()), &probed));
+        let mut other = destination("other");
+        other.address = Address::from([2u8; 20]);
+        assert!(!probe_in_use(&connected, &[], Some(probed.key()), &other));
     }
 
     #[test]
