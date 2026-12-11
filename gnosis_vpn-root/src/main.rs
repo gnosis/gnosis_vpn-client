@@ -958,7 +958,7 @@ impl DaemonState {
                         },
                     };
                     // The command suspended the countdown before we knew there was no worker; undo that.
-                    if matches!(w_cmd, WorkerCommand::Connect { .. } | WorkerCommand::Probe { .. }) {
+                    if matches!(w_cmd, WorkerCommand::Connect { .. }) {
                         self.probe_ended().await;
                     }
                     let _ = resp.send(reply).map_err(|error| {
@@ -1210,7 +1210,7 @@ impl DaemonState {
                 if let Some(resp_sender) = self.pending_responses.remove(&id) {
                     let _ = resp_sender.send(Reply::Err { error });
                 }
-                // A refused Connect or Probe was suspended on the way in and holds nothing.
+                // A refused Connect was suspended on the way in and holds nothing.
                 if self.target_dest_id.is_none() && !self.probing {
                     let _ = self
                         .keep_alive_instruction_sender
@@ -1247,7 +1247,6 @@ impl DaemonState {
                 .send(KeepAliveInstruction::Resume)
                 .await;
         }
-        self.track_probe(&resp).await;
         if let Some(resp_sender) = self.pending_responses.remove(&id) {
             if resp_sender.send(Reply::Ok { response: resp }).is_err() {
                 tracing::error!(id, "unexpected channel closure");
@@ -1776,23 +1775,6 @@ impl DaemonState {
         }
     }
 
-    /// Only core's ordered ProbeStarted/ProbeStopped move the hold; a reply can overtake them.
-    async fn track_probe(&mut self, resp: &Response) {
-        let refused = match resp {
-            Response::Probe(
-                ipc::ProbeResponse::Probing { .. }
-                | ipc::ProbeResponse::Replaced { .. }
-                | ipc::ProbeResponse::AlreadyProbing { .. },
-            ) => false,
-            Response::Probe(_) => true,
-            _ => false,
-        };
-        // The probe command suspended the countdown before the worker refused it; undo that.
-        if refused && !self.probing {
-            self.probe_ended().await;
-        }
-    }
-
     /// No probe holds the countdown any more; only a connection target still can.
     async fn probe_ended(&mut self) {
         self.probing = false;
@@ -1807,8 +1789,8 @@ impl DaemonState {
 
     async fn handle_hybrid_cmd(&mut self, cmd: &WorkerCommand) {
         match cmd {
-            // A probe is deliberate long-running activity, so it holds the idle countdown like a connection.
-            WorkerCommand::Connect { .. } | WorkerCommand::Probe { .. } => {
+            // Core's ProbeStarted holds the countdown for a probe; a connect has no such message.
+            WorkerCommand::Connect { .. } => {
                 let _ = self
                     .keep_alive_instruction_sender
                     .send(KeepAliveInstruction::Suspend)
