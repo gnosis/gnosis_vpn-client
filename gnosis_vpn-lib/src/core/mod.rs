@@ -626,10 +626,6 @@ impl Core {
                     WorkerCommand::Connect { destination: token } => {
                         match self.config.destinations.resolve(token.as_str()).cloned() {
                             Ok(dest) => {
-                                self.reconnecting_since = None;
-                                self.connect_retries = None;
-                                self.connect_issue = None;
-                                self.abandon_resume(results_sender).await;
                                 let is_already_active = match &self.phase {
                                     Phase::Connected(conn) | Phase::Connecting(conn) => {
                                         conn.destination.same_exit(&dest)
@@ -637,12 +633,14 @@ impl Core {
                                     _ => false,
                                 };
                                 if is_already_active {
+                                    self.reset_connect_attempt(results_sender).await;
                                     let _ = resp.send(Response::Connect(ipc::ConnectResponse::AlreadyConnected {
                                         destination: command::destination(&dest),
                                     }));
                                 } else if let Some(rh) = self.route_healths.get(&dest.key()) {
-                                    let phase = rh.phase(self.probe_of(dest.key()));
+                                    let phase = rh.phase(self.current_probe_of(&dest));
                                     if phase == ipc::RouteHealthState::Ready {
+                                        self.reset_connect_attempt(results_sender).await;
                                         // The probe is ready, so act_on_target registers over its session right away.
                                         let _ = resp.send(Response::Connect(ipc::ConnectResponse::Connecting {
                                             destination: command::destination(&dest),
@@ -729,20 +727,21 @@ impl Core {
 
                     // The connection's probe may still be an explicit one, so the hold sync after this event decides on ProbeStopped.
                     WorkerCommand::Unprobe => {
-                        let side = self.stop_probe(ProbeSlot::Side);
-                        let response = match (side, self.probe.as_ref()) {
-                            (Some(destination), _) => ipc::UnprobeResponse::Closing {
-                                destination: command::destination(&destination),
+                        // The side probe is the extra one, so it goes first; an accepted switch may still await it.
+                        let slot = match self.side_probe {
+                            Some(_) => ProbeSlot::Side,
+                            None => ProbeSlot::Connection,
+                        };
+                        let probed = self.slot_mut(slot).as_ref().map(|p| p.destination().clone());
+                        let response = match probed {
+                            None => ipc::UnprobeResponse::NotProbing,
+                            Some(dest) if self.probe_in_use(&dest) => ipc::UnprobeResponse::InUse {
+                                destination: command::destination(&dest),
                             },
-                            (None, None) => ipc::UnprobeResponse::NotProbing,
-                            (None, Some(p)) if self.probe_in_use(p.destination()) => ipc::UnprobeResponse::InUse {
-                                destination: command::destination(p.destination()),
-                            },
-                            (None, Some(p)) => {
-                                let destination = p.destination().clone();
-                                self.stop_probe(ProbeSlot::Connection);
+                            Some(dest) => {
+                                self.stop_probe(slot);
                                 ipc::UnprobeResponse::Closing {
-                                    destination: command::destination(&destination),
+                                    destination: command::destination(&dest),
                                 }
                             }
                         };
@@ -1125,11 +1124,7 @@ impl Core {
                         connection::up::root_cause(&err),
                     );
                     // Replaced even if a disconnect still unregisters over it: that session is dead for everyone.
-                    let requested = self
-                        .probe
-                        .as_ref()
-                        .is_some_and(|p| p.key() == conn.destination.key() && p.is_requested());
-                    self.start_probe(&conn.destination, requested, ProbeSlot::Connection, results_sender);
+                    self.start_probe(&conn.destination, false, ProbeSlot::Connection, results_sender);
                     self.reconnect_in_place(conn, true, results_sender).await;
                 }
                 (Err(err), Phase::Connecting(mut conn)) => {
@@ -2582,7 +2577,7 @@ impl Core {
         probe_in_use(&self.phase, &self.ongoing_disconnections, self.target_key(), probed)
     }
 
-    /// Starts probing `dest` in `slot`, replacing the probe there. Returns the destination it replaced.
+    /// Starts probing `dest` in `slot` and returns the replaced destination; an explicit probe of the same exit stays explicit.
     fn start_probe(
         &mut self,
         dest: &Destination,
@@ -2591,10 +2586,14 @@ impl Core {
         results_sender: &mpsc::Sender<Results>,
     ) -> Option<Destination> {
         let hopr = self.hopr.clone()?;
+        let was_requested = self
+            .slot_mut(slot)
+            .as_ref()
+            .is_some_and(|p| p.key() == dest.key() && p.is_requested());
         let replaced = self.stop_probe(slot);
         self.probe_generation += 1;
         let start = probe::Start {
-            requested,
+            requested: requested || was_requested,
             // A quick check in flight for this exit already holds a session; the probe takes it over.
             adopt_quick_session: self
                 .route_healths
@@ -2622,10 +2621,8 @@ impl Core {
 
     /// Root holds the idle countdown for an explicit probe; every way that probe can vanish ends up here.
     async fn sync_root_probe_hold(&mut self) {
-        let held = probe_holds_root(
-            self.side_probe.is_some(),
-            self.probe.as_ref().is_some_and(Probe::is_requested),
-        );
+        // A side probe is always explicit; the connection's probe holds only if the user asked for it.
+        let held = self.side_probe.is_some() || self.probe.as_ref().is_some_and(Probe::is_requested);
         if !self.root_probe_hold || held {
             return;
         }
@@ -2699,6 +2696,14 @@ impl Core {
     /// Either slot's probe of this exit; at most one of them holds it.
     fn probe_of(&self, key: ExitKey) -> Option<&Probe> {
         self.probe.iter().chain(&self.side_probe).find(|p| p.key() == key)
+    }
+
+    /// Either slot's probe of `dest` at its current endpoints; what status and admission judge the exit by.
+    fn current_probe_of(&self, dest: &Destination) -> Option<&Probe> {
+        self.probe
+            .iter()
+            .chain(&self.side_probe)
+            .find(|p| probe_is_current(p, dest))
     }
 
     fn probe_of_mut(&mut self, key: ExitKey) -> Option<&mut Probe> {
@@ -3008,7 +3013,7 @@ impl Core {
                 route_health: self
                     .route_healths
                     .get(&v.key())
-                    .map(|rh| rh.view(percents_of_best.get(&v.key()).copied(), self.probe_of(v.key()))),
+                    .map(|rh| rh.view(percents_of_best.get(&v.key()).copied(), self.current_probe_of(v))),
             })
             .collect();
         ipc::Status {
@@ -3234,12 +3239,7 @@ impl Core {
                             return;
                         }
                         tracing::info!(destination = %dest, "opening probe session before connecting");
-                        // Replacing this exit's own stale probe must not demote an explicit one to connect-owned.
-                        let requested = self
-                            .probe
-                            .as_ref()
-                            .is_some_and(|p| p.key() == dest.key() && p.is_requested());
-                        self.start_probe(&dest, requested, ProbeSlot::Connection, results_sender);
+                        self.start_probe(&dest, false, ProbeSlot::Connection, results_sender);
                     }
                     ConnectStep::WaitProbe => {
                         tracing::debug!(destination = %dest, "waiting for the probe's initial checks before connecting");
@@ -3370,6 +3370,14 @@ impl Core {
             _ => vec![],
         };
         live.into_iter().chain([carried_over]).flatten().collect()
+    }
+
+    /// An accepted connect starts over: no retries, no issue, no kept registration.
+    async fn reset_connect_attempt(&mut self, results_sender: &mpsc::Sender<Results>) {
+        self.reconnecting_since = None;
+        self.connect_retries = None;
+        self.connect_issue = None;
+        self.abandon_resume(results_sender).await;
     }
 
     /// A user action rotates the key: the kept registration is removed at the exit and the device torn down.
@@ -3737,15 +3745,18 @@ fn connect_step(rh: &RouteHealth, probe: Option<&Probe>, dest: &Destination) -> 
     if !rh.is_routable() {
         return ConnectStep::WaitRoutable;
     }
-    // Same exit is not enough: a probe opened before discovery moved it still talks to the old server.
-    let ours = probe.filter(|p| p.key() == dest.key() && !probe_is_stale(Some(dest), p.destination()));
-    match ours {
+    match probe.filter(|p| probe_is_current(p, dest)) {
         Some(p) => match p.ready_session() {
             Some(session) => ConnectStep::Connect(session.clone()),
             None => ConnectStep::WaitProbe,
         },
         None => ConnectStep::StartProbe,
     }
+}
+
+/// Same exit is not enough: a probe opened before discovery moved it still talks to the old server.
+fn probe_is_current(probe: &Probe, dest: &Destination) -> bool {
+    probe.key() == dest.key() && !probe_is_stale(Some(dest), probe.destination())
 }
 
 /// A probe whose exit is gone, or whose endpoints moved under it, talks to a server that is no longer current.
@@ -3780,11 +3791,6 @@ fn probe_in_use(
     // Nothing restarts a probe for an already accepted target, so dropping it strands the connection.
     let awaited = matches!(phase, Phase::HoprRunning) && target == Some(probed.key());
     connection || unregistering || awaited
-}
-
-/// A side probe is always explicit; the connection's probe holds only if the user asked for it.
-fn probe_holds_root(has_side_probe: bool, connection_probe_requested: bool) -> bool {
-    has_side_probe || connection_probe_requested
 }
 
 /// Same busy rule as the StartProbe wait, or a switch past ClosingBridge opens a second probe of its target.
@@ -4930,13 +4936,6 @@ mod tests {
     }
 
     #[test]
-    fn closing_the_side_probe_keeps_holding_for_an_explicit_connection_probe() {
-        assert!(probe_holds_root(false, true));
-        assert!(!probe_holds_root(false, false));
-        assert!(probe_holds_root(true, false));
-    }
-
-    #[test]
     fn a_side_probe_takes_the_slot_once_the_old_probe_is_past_its_bridge() {
         let old = destination("exit");
         let mut target = destination("other");
@@ -5771,6 +5770,94 @@ mod tests {
         let status = core.build_status();
         let view = status.destinations[0].route_health.as_ref().expect("tracked");
         assert_eq!(view.state, ipc::RouteHealthState::NoRoute);
+    }
+
+    fn ready_probe(dest: Destination) -> Probe {
+        let mut probe = Probe::without_task(dest, 1);
+        probe.apply(probe::Event::Opened {
+            session: session_metadata(),
+            since: SystemTime::UNIX_EPOCH,
+        });
+        probe.apply(probe::Event::Version {
+            checked_at: SystemTime::UNIX_EPOCH,
+            versions: probe::ExitVersions {
+                api: vec![probe::ApiVersion::new(1)],
+                server: None,
+            },
+        });
+        probe.apply(probe::Event::Ping {
+            checked_at: SystemTime::UNIX_EPOCH,
+            rtt: Duration::from_millis(50),
+        });
+        let Ok(check) = quick_check(3) else { unreachable!() };
+        probe.apply(probe::Event::Load {
+            checked_at: SystemTime::UNIX_EPOCH,
+            health: check.health,
+        });
+        probe
+    }
+
+    #[tokio::test]
+    async fn a_refused_connect_keeps_the_pending_reconnect() {
+        let TestCore {
+            mut core,
+            results,
+            mut from_core,
+            ..
+        } = core_with_routable_exit().await;
+        let resume = connection::up::Resume::try_from(&connected_with_key("other")).expect("has a key");
+        core.resume = Some(resume);
+        core.reconnecting_since = Some(SystemTime::now());
+
+        let reply = connect_reply(&mut core, &results).await;
+
+        assert!(matches!(
+            reply,
+            Response::Connect(ipc::ConnectResponse::UnableToConnect { .. })
+        ));
+        assert!(core.resume.is_some(), "the kept registration survives");
+        assert!(core.reconnecting_since.is_some());
+        assert!(from_core.try_recv().is_err(), "no tunnel teardown requested");
+    }
+
+    #[tokio::test]
+    async fn a_probe_against_moved_endpoints_does_not_open_connect() {
+        let TestCore { mut core, results, .. } = core_with_routable_exit().await;
+        let mut moved = destination("exit");
+        moved.gnosis_vpn_server = "10.0.0.9:8000".parse().expect("socket address");
+        core.probe = Some(ready_probe(moved));
+
+        let reply = connect_reply(&mut core, &results).await;
+
+        let Response::Connect(ipc::ConnectResponse::UnableToConnect { route_health, .. }) = reply else {
+            panic!("expected a refusal, got {reply:?}");
+        };
+        assert_eq!(route_health, ipc::RouteHealthState::Routable);
+    }
+
+    #[tokio::test]
+    async fn unprobe_keeps_the_side_probe_an_accepted_switch_waits_on() {
+        let TestCore { mut core, results, .. } = core_with_routable_exit().await;
+        core.phase = Phase::HoprRunning;
+        core.target = Some("exit".into());
+        core.side_probe = Some(ready_probe(destination("exit")));
+
+        let (resp, reply) = oneshot::channel();
+        core.on_event(
+            WorkerToCore::WorkerCommand {
+                cmd: WorkerCommand::Unprobe,
+                resp,
+            },
+            &results,
+        )
+        .await;
+
+        let reply = reply.await.expect("unprobe answered");
+        assert!(
+            matches!(reply, Response::Unprobe(ipc::UnprobeResponse::InUse { .. })),
+            "{reply:?}"
+        );
+        assert!(core.side_probe.is_some());
     }
 
     // A switch keeps the killswitch armed, so another VPN must never hold it up.

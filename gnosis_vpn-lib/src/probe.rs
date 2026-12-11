@@ -226,18 +226,21 @@ impl Probe {
 
     /// The route-health phases a probe decides; the route ones above them are Core's.
     pub(crate) fn phase(&self) -> RouteHealthState {
+        // Before the Ready gate: an exit without our API version also fails the versioned ping and load checks.
+        if let Some(versions) = &self.versions
+            && select_api_version(&versions.api).is_none()
+        {
+            return RouteHealthState::Incompatible {
+                offered: versions.api.clone(),
+            };
+        }
         // A ready probe tolerates a few failed checks before it reopens, so only a probe without one reports failure.
-        let (ProbeState::Ready, Some(versions), Some(load)) = (&self.state, &self.versions, &self.load) else {
+        let (ProbeState::Ready, Some(load)) = (&self.state, &self.load) else {
             return match &self.last_error {
                 Some(error) => RouteHealthState::CheckFailed { error: error.clone() },
                 None => RouteHealthState::Probing,
             };
         };
-        if select_api_version(&versions.api).is_none() {
-            return RouteHealthState::Incompatible {
-                offered: versions.api.clone(),
-            };
-        }
         if load.slots.available == 0 {
             return RouteHealthState::Full;
         }
@@ -701,6 +704,29 @@ async fn close_probe_session(hopr: &Hopr, session: &SessionClientMetadata) {
 }
 
 #[cfg(test)]
+impl Probe {
+    /// An explicit probe whose task is a no-op, so `apply` can be driven by hand.
+    pub(crate) fn without_task(destination: Destination, generation: u64) -> Self {
+        Probe {
+            destination,
+            generation,
+            requested: true,
+            state: ProbeState::Opening,
+            session: None,
+            since: None,
+            versions: None,
+            ping_rtt: None,
+            load: None,
+            checked_at: None,
+            consecutive_failures: 0,
+            last_error: None,
+            cancel: CancellationToken::new(),
+            adoption: None,
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::connection::destination::{Address, DestinationSource, HopRouting};
@@ -758,24 +784,8 @@ mod tests {
         }
     }
 
-    /// A probe whose task is a no-op, so `apply` can be driven by hand.
     fn probe() -> Probe {
-        Probe {
-            destination: destination(),
-            generation: 1,
-            requested: true,
-            state: ProbeState::Opening,
-            session: None,
-            since: None,
-            versions: None,
-            ping_rtt: None,
-            load: None,
-            checked_at: None,
-            consecutive_failures: 0,
-            last_error: None,
-            cancel: CancellationToken::new(),
-            adoption: None,
-        }
+        Probe::without_task(destination(), 1)
     }
 
     fn opened() -> Probe {
@@ -842,6 +852,23 @@ mod tests {
             error: "no path".to_string(),
         });
         assert!(matches!(p.phase(), RouteHealthState::CheckFailed { .. }));
+    }
+
+    #[test]
+    fn an_exit_without_our_api_version_is_incompatible_before_the_versioned_checks_pass() {
+        let mut p = opened();
+        p.apply(Event::Version {
+            checked_at: now(),
+            versions: ExitVersions {
+                api: vec![ApiVersion::new(2)],
+                server: None,
+            },
+        });
+        p.apply(Event::Failed {
+            check: Check::Ping,
+            error: "404".to_string(),
+        });
+        assert!(matches!(p.phase(), RouteHealthState::Incompatible { .. }));
     }
 
     #[test]
