@@ -197,6 +197,10 @@ pub struct Core {
     connect_issue: Option<ipc::ConnectIssue>,
     /// Bumped on every connection teardown so an already-queued RetryConnect of an older attempt is dropped.
     connection_generation: u64,
+    /// Delays between node starts after a failure; reset once a node starts.
+    start_retries: Option<ExponentialBackoff>,
+    /// Why the last node start failed; kept across retries so `since` spans them.
+    start_issue: Option<ipc::StartupIssue>,
 }
 
 /// A disconnect whose unregister failed; re-run against its own destination snapshot on the next connect to this exit.
@@ -215,6 +219,14 @@ const CONNECT_RETRY_BACKOFF: ExponentialBuilder = ExponentialBuilder::new()
     .with_factor(2.0)
     .with_jitter()
     .with_max_times(3);
+const HOPR_START_MAX_DELAY: Duration = Duration::from_secs(5 * 60);
+/// Never gives up: funds or the chain service can still arrive; final errors stop it instead.
+const HOPR_START_BACKOFF: ExponentialBuilder = ExponentialBuilder::new()
+    .with_min_delay(Duration::from_secs(10))
+    .with_max_delay(HOPR_START_MAX_DELAY)
+    .with_factor(2.0)
+    .with_jitter()
+    .without_max_times();
 
 #[derive(Debug, Clone)]
 enum Phase {
@@ -241,6 +253,10 @@ enum Phase {
         safe_module: SafeModule,
         edgli_init_state: Option<EdgliInitState>,
         issue: Option<ipc::StartupIssue>,
+    },
+    /// node start failed in a way no retry fixes; stays until the worker restarts
+    StartFailed {
+        issue: ipc::StartupIssue,
     },
     /// start edge client
     HoprSyncing,
@@ -369,6 +385,8 @@ impl Core {
             pix_hold_failures: PixHoldFailures::default(),
             connect_retries: None,
             connect_issue: None,
+            start_retries: None,
+            start_issue: None,
             connection_generation: 0,
         };
         Ok((core, incoming_sender))
@@ -920,6 +938,8 @@ impl Core {
                 match res {
                     Ok(hopr) => {
                         tracing::info!("hopr runner started successfully");
+                        self.start_retries = None;
+                        self.start_issue = None;
                         self.adopt_unchecked_safe_for_refuel(results_sender);
                         self.phase = Phase::HoprSyncing;
                         self.hopr = Some(Arc::new(hopr));
@@ -929,6 +949,13 @@ impl Core {
                         self.spawn_wait_for_running(results_sender, Duration::from_secs(1));
                     }
                     Err(err) => {
+                        let issue = startup_issue::failed(self.start_issue.as_ref(), &err);
+                        self.start_issue = Some(issue.clone());
+                        if err.is_final_start_error() {
+                            tracing::error!(?err, "hopr runner failed to start - giving up until restart");
+                            self.phase = Phase::StartFailed { issue };
+                            return true;
+                        }
                         // Safety net when the cached safe check never got an answer.
                         tracing::error!(?err, "hopr runner failed to start - re-checking safe on chain");
                         self.set_aside_cached_safe().await;
@@ -1596,7 +1623,7 @@ impl Core {
                 self.cancel_presafe_queries.cancel();
                 self.cancel_presafe_queries = self.cancel_on_shutdown.child_token();
                 // start edge client with queried safe module
-                self.start_hopr_runner(safe_module.clone(), results_sender, Duration::ZERO);
+                self.start_hopr_runner(safe_module.clone(), results_sender);
                 self.watch_gas_for_refuel(&safe_module, results_sender);
                 // try persisting safe module to disk - might fail but we consider this non critical
                 self.spawn_store_safe(safe_module, results_sender, Duration::ZERO);
@@ -1650,7 +1677,7 @@ impl Core {
             (Ok(safe_module), Phase::DeployingSafe { .. }) => {
                 tracing::info!(?safe_module, "deployed safe module");
                 // start edge client with new safe module
-                self.start_hopr_runner(safe_module.clone(), results_sender, Duration::ZERO);
+                self.start_hopr_runner(safe_module.clone(), results_sender);
                 self.watch_gas_for_refuel(&safe_module, results_sender);
                 // try persisting safe module to disk - might fail but we consider this non critical
                 self.spawn_store_safe(safe_module, results_sender, Duration::ZERO);
@@ -1980,7 +2007,7 @@ impl Core {
             Ok(safe_module) => {
                 tracing::debug!(?safe_module, "found existing safe module - starting hopr runner");
                 // The cache may belong to another network or identity, so the chain gets asked meanwhile.
-                self.start_hopr_runner(safe_module, results_sender, Duration::ZERO);
+                self.start_hopr_runner(safe_module, results_sender);
                 self.spawn_cached_safe_check_runner(results_sender);
             }
             Err(err) => {
@@ -2096,17 +2123,27 @@ impl Core {
         }));
     }
 
-    fn start_hopr_runner(&mut self, safe_module: SafeModule, results_sender: &mpsc::Sender<Results>, delay: Duration) {
+    fn start_hopr_runner(&mut self, safe_module: SafeModule, results_sender: &mpsc::Sender<Results>) {
+        let delay = self.next_start_delay();
         self.phase = Phase::Starting {
             safe_module: safe_module.clone(),
             edgli_init_state: None,
-            issue: None,
+            issue: self.start_issue.clone(),
         };
         // The disk cache may name another identity's Safe; `watch_gas_for_refuel` follows once the chain confirms it.
         self.refuel_safe = None;
         self.refuel_safe_denied = false;
         self.cancel_refuel_attempt();
         self.spawn_hopr_runner(safe_module, results_sender, delay);
+    }
+
+    /// At once, or after the backoff delay once a start failed.
+    fn next_start_delay(&mut self) -> Duration {
+        if self.start_issue.is_none() {
+            return Duration::ZERO;
+        }
+        let retries = self.start_retries.get_or_insert_with(|| HOPR_START_BACKOFF.build());
+        retries.next().unwrap_or(HOPR_START_MAX_DELAY).min(HOPR_START_MAX_DELAY)
     }
 
     /// Lets the refuel sell from a Safe the chain confirmed, and watches the gas of the node starting on it.
@@ -2188,7 +2225,7 @@ impl Core {
                     ?chain_safe,
                     "cached safe module differs from chain - restarting hopr runner"
                 );
-                self.start_hopr_runner(chain_safe.clone(), results_sender, Duration::ZERO);
+                self.start_hopr_runner(chain_safe.clone(), results_sender);
                 self.watch_gas_for_refuel(&chain_safe, results_sender);
                 self.spawn_store_safe(chain_safe, results_sender, Duration::ZERO);
             }
@@ -2895,6 +2932,7 @@ impl Core {
                     query_safe.issue(),
                     deploy_safe_issue.as_ref(),
                     self.minimum_balance_recommendation_issue.as_ref(),
+                    self.start_issue.as_ref(),
                 ]);
                 command::preparing_safe(self.node_address, &balance, issue, self.minimum_balance_recommendation)
             }
@@ -2904,6 +2942,10 @@ impl Core {
                 issue,
                 ..
             } => command::warmup(edgli_init_state, None, issue),
+            Phase::StartFailed { issue } => RunMode::Warmup {
+                stage: ipc::WarmupStage::Failed,
+                issue: Some(issue),
+            },
             Phase::HoprSyncing => command::warmup(None, self.hopr.as_ref().map(|h| h.status()), None),
             Phase::HoprRunning | Phase::Connecting(_) | Phase::Connected(_) => {
                 let funding_status = match (
@@ -4063,7 +4105,7 @@ mod tests {
             ..
         } = fresh_core().await;
 
-        core.start_hopr_runner(cached_safe(), &results, Duration::ZERO);
+        core.start_hopr_runner(cached_safe(), &results);
         assert_eq!(core.refuel_safe, None);
 
         core.on_results(
@@ -4209,7 +4251,7 @@ mod tests {
         core.refuel = RefuelState::InFlight { forced: false };
         let attempt = core.cancel_refuel.clone();
 
-        core.start_hopr_runner(chain_safe(), &results, Duration::ZERO);
+        core.start_hopr_runner(chain_safe(), &results);
         core.cancel_on_shutdown.cancel();
 
         assert!(attempt.is_cancelled());
@@ -4373,6 +4415,130 @@ mod tests {
         assert!(matches!(core.phase, Phase::CheckingSafe { .. }));
         assert!(!hopr_config::safe_file(&cache_dir).exists());
         assert!(cache_dir.join("hopr.safe.stale").exists());
+    }
+
+    fn insufficient_funds() -> Results {
+        let err = edgli::hopr_lib::errors::HoprLibError::InsufficientFunds("registering the safe".to_string());
+        Results::Hopr {
+            res: Err(runner::Error::Hopr(HoprError::Start(err.into()))),
+        }
+    }
+
+    fn status_issue(core: &Core) -> Option<ipc::StartupIssue> {
+        match core.build_status().run_mode {
+            RunMode::PreparingSafe { issue, .. } | RunMode::Warmup { issue, .. } => issue,
+            other => panic!("unexpected run mode {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_start_shows_its_issue_through_the_retries() {
+        let TestCore {
+            mut core,
+            results,
+            _state_home,
+            ..
+        } = core_starting_with_cached_safe().await;
+
+        core.on_results(insufficient_funds(), &results).await;
+        let first = status_issue(&core).expect("issue while checking the safe");
+        assert!(first.message.contains("insufficient funds"));
+
+        core.start_hopr_runner(chain_safe(), &results);
+        assert_eq!(status_issue(&core), Some(first.clone()));
+
+        core.on_results(insufficient_funds(), &results).await;
+        core.cancel_on_shutdown.cancel();
+
+        let again = status_issue(&core).expect("issue after the second failure");
+        assert_eq!(again.since, first.since);
+    }
+
+    #[tokio::test]
+    async fn a_start_after_a_failure_waits_for_the_backoff() {
+        let TestCore {
+            mut core,
+            results,
+            _state_home,
+            ..
+        } = core_starting_with_cached_safe().await;
+        assert_eq!(core.next_start_delay(), Duration::ZERO);
+
+        core.on_results(insufficient_funds(), &results).await;
+        core.cancel_on_shutdown.cancel();
+
+        let first = core.next_start_delay();
+        let second = core.next_start_delay();
+        assert!(first >= Duration::from_secs(10));
+        assert!(second >= Duration::from_secs(20));
+    }
+
+    #[tokio::test]
+    async fn a_final_start_error_stops_retrying() {
+        let TestCore {
+            mut core,
+            results,
+            _state_home,
+            ..
+        } = core_starting_with_cached_safe().await;
+        let cache_dir = core.worker_params.network_cache_dir();
+        let wrong_password = crate::hopr::identity::Error::KeyPair("wrong password".to_string());
+
+        core.on_results(
+            Results::Hopr {
+                res: Err(runner::Error::WorkerParams(wrong_password.into())),
+            },
+            &results,
+        )
+        .await;
+        core.cancel_on_shutdown.cancel();
+
+        assert!(matches!(core.phase, Phase::StartFailed { .. }));
+        assert!(core.hopr_runner.is_none());
+        assert!(hopr_config::safe_file(&cache_dir).exists());
+        let RunMode::Warmup { stage, issue } = core.build_status().run_mode else {
+            panic!("a failed start reports as warmup");
+        };
+        assert_eq!(stage, ipc::WarmupStage::Failed);
+        assert!(issue.is_some_and(|issue| issue.message.contains("wrong password")));
+    }
+
+    #[tokio::test]
+    async fn a_bad_cached_safe_address_is_replaced_from_the_chain() {
+        let TestCore {
+            mut core,
+            results,
+            _state_home,
+            ..
+        } = core_starting_with_cached_safe().await;
+        let cache_dir = core.worker_params.network_cache_dir();
+        let bad_address = hopr_config::Error::Output("invalid safe address".to_string());
+
+        core.on_results(
+            Results::Hopr {
+                res: Err(runner::Error::WorkerParams(bad_address.into())),
+            },
+            &results,
+        )
+        .await;
+        core.cancel_on_shutdown.cancel();
+
+        assert!(matches!(core.phase, Phase::CheckingSafe { .. }));
+        assert!(cache_dir.join("hopr.safe.stale").exists());
+    }
+
+    #[tokio::test]
+    async fn start_backoff_never_gives_up_and_stays_capped() {
+        let TestCore { mut core, .. } = fresh_core().await;
+        core.start_issue = Some(ipc::StartupIssue {
+            kind: ipc::StartupIssueKind::Other,
+            message: "insufficient funds".to_string(),
+            since: SystemTime::now(),
+        });
+
+        let delays: Vec<Duration> = (0..100).map(|_| core.next_start_delay()).collect();
+
+        assert!(delays.iter().all(|d| *d > Duration::ZERO && *d <= HOPR_START_MAX_DELAY));
     }
 
     #[tokio::test]
