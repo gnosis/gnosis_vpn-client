@@ -638,7 +638,7 @@ impl Core {
                                         destination: command::destination(&dest),
                                     }));
                                 } else if let Some(rh) = self.route_healths.get(&dest.key()) {
-                                    let phase = rh.phase(self.current_probe_of(&dest));
+                                    let phase = rh.phase(self.probes().find(|p| probe_is_current(p, &dest)));
                                     if phase == ipc::RouteHealthState::Ready {
                                         self.reset_connect_attempt(results_sender).await;
                                         // The probe is ready, so act_on_target registers over its session right away.
@@ -1387,7 +1387,7 @@ impl Core {
             },
 
             Results::Probe { generation, event } => {
-                let Some(slot) = self.slot_of(generation) else {
+                let Some(slot) = self.find_slot(|p| p.generation() == generation) else {
                     tracing::debug!(generation, ?event, "dropping event of a replaced probe");
                     return true;
                 };
@@ -1479,7 +1479,8 @@ impl Core {
                     Some(rh) => rh.apply_quick_probe(&outcome, SystemTime::now()),
                     None => tracing::debug!(%destination, "quick probe finished for a destination that is gone"),
                 }
-                match self.probe_of_mut(destination.key()) {
+                let slot = self.find_slot(|p| p.key() == destination.key());
+                match slot.and_then(|slot| self.slot_mut(slot).as_mut()) {
                     // `None` tells a waiting probe task to open its own session.
                     Some(probe) => probe.adopt(session),
                     // Nobody wants it; ProbeSession's Drop closes it.
@@ -2405,7 +2406,7 @@ impl Core {
                 route_health: rh.phase(None),
             };
         }
-        if let Some(slot) = self.slot_probing(dest.key()) {
+        if let Some(slot) = self.find_slot(|p| p.key() == dest.key()) {
             return self.reprobe(dest, slot, results_sender);
         }
         let held = self.probe.as_ref().map(Probe::destination);
@@ -2428,23 +2429,20 @@ impl Core {
         slot: ProbeSlot,
         results_sender: &mpsc::Sender<Results>,
     ) -> ipc::ProbeResponse {
-        let Some(probe) = self.slot_mut(slot).as_ref() else {
+        let Some(probe) = self.slot_mut(slot).as_mut() else {
             return ipc::ProbeResponse::NotReady;
         };
-        let is_current = probe_is_current(probe, &dest);
-        let probed = probe.destination().clone();
-        if !is_current && self.probe_session_busy(&probed) {
-            return ipc::ProbeResponse::InUse {
-                destination: command::destination(&probed),
-            };
-        }
-        if is_current {
+        if probe_is_current(probe, &dest) {
             // An explicit probe holds root's idle countdown, so it must outlive the target too.
-            if let Some(probe) = self.slot_mut(slot).as_mut() {
-                probe.mark_requested();
-            }
+            probe.mark_requested();
             return ipc::ProbeResponse::AlreadyProbing {
                 destination: command::destination(&dest),
+            };
+        }
+        let probed = probe.destination().clone();
+        if self.probe_session_busy(&probed) {
+            return ipc::ProbeResponse::InUse {
+                destination: command::destination(&probed),
             };
         }
         self.start_probe(&dest, true, slot, results_sender);
@@ -2505,7 +2503,7 @@ impl Core {
             let _ = resp.send(Response::QuickProbe(ipc::QuickProbeResponse::NotReady));
             return;
         };
-        let is_probed = self.probe_of(dest.key()).is_some();
+        let is_probed = self.probes().any(|p| p.key() == dest.key());
         let Some(route_health) = self.route_healths.get_mut(&dest.key()) else {
             tracing::warn!(key = %dest.key(), "no route health found for destination - this should not happen");
             let _ = resp.send(Response::QuickProbe(ipc::QuickProbeResponse::DestinationNotFound));
@@ -2697,16 +2695,22 @@ impl Core {
         }
     }
 
-    /// The slot whose probe this event generation belongs to; none once that probe was replaced.
-    fn slot_of(&self, generation: u64) -> Option<ProbeSlot> {
-        let is_generation = |p: &Probe| p.generation() == generation;
-        if self.probe.as_ref().is_some_and(is_generation) {
-            return Some(ProbeSlot::Connection);
+    fn slot(&self, slot: ProbeSlot) -> Option<&Probe> {
+        match slot {
+            ProbeSlot::Connection => self.probe.as_ref(),
+            ProbeSlot::Side => self.side_probe.as_ref(),
         }
-        self.side_probe
-            .as_ref()
-            .is_some_and(is_generation)
-            .then_some(ProbeSlot::Side)
+    }
+
+    /// At most one slot probes an exit, so the first match is the only one.
+    fn find_slot(&self, matches: impl Fn(&Probe) -> bool) -> Option<ProbeSlot> {
+        [ProbeSlot::Connection, ProbeSlot::Side]
+            .into_iter()
+            .find(|slot| self.slot(*slot).is_some_and(&matches))
+    }
+
+    fn probes(&self) -> impl Iterator<Item = &Probe> {
+        self.probe.iter().chain(&self.side_probe)
     }
 
     /// Discovery may rename an exit under a running probe; status joins probes to exits by the current id.
@@ -2716,36 +2720,6 @@ impl Core {
             view.destination = dest.connect_id.as_str().into();
         }
         view
-    }
-
-    fn slot_probing(&self, key: ExitKey) -> Option<ProbeSlot> {
-        if self.probe.as_ref().is_some_and(|p| p.key() == key) {
-            return Some(ProbeSlot::Connection);
-        }
-        self.side_probe
-            .as_ref()
-            .is_some_and(|p| p.key() == key)
-            .then_some(ProbeSlot::Side)
-    }
-
-    /// Either slot's probe of this exit; at most one of them holds it.
-    fn probe_of(&self, key: ExitKey) -> Option<&Probe> {
-        self.probe.iter().chain(&self.side_probe).find(|p| p.key() == key)
-    }
-
-    /// Either slot's probe of `dest` at its current endpoints; what status and admission judge the exit by.
-    fn current_probe_of(&self, dest: &Destination) -> Option<&Probe> {
-        self.probe
-            .iter()
-            .chain(&self.side_probe)
-            .find(|p| probe_is_current(p, dest))
-    }
-
-    fn probe_of_mut(&mut self, key: ExitKey) -> Option<&mut Probe> {
-        self.probe
-            .iter_mut()
-            .chain(&mut self.side_probe)
-            .find(|p| p.key() == key)
     }
 
     /// Once the connection and its probe are done with each other, the side probe becomes the single one.
@@ -3045,10 +3019,12 @@ impl Core {
             .into_iter()
             .map(|v| ipc::DestinationStatus {
                 destination: v.into(),
-                route_health: self
-                    .route_healths
-                    .get(&v.key())
-                    .map(|rh| rh.view(percents_of_best.get(&v.key()).copied(), self.current_probe_of(v))),
+                route_health: self.route_healths.get(&v.key()).map(|rh| {
+                    rh.view(
+                        percents_of_best.get(&v.key()).copied(),
+                        self.probes().find(|p| probe_is_current(p, v)),
+                    )
+                }),
             })
             .collect();
         ipc::Status {
@@ -3057,12 +3033,7 @@ impl Core {
             target: self.target.as_deref().map(Into::into),
             connection,
             disconnecting,
-            probes: self
-                .probe
-                .iter()
-                .chain(&self.side_probe)
-                .map(|p| self.probe_view(p))
-                .collect(),
+            probes: self.probes().map(|p| self.probe_view(p)).collect(),
             pix_chunk_bytes: self.hopr.as_ref().map(|h| h.pix_chunk_bytes()),
             pix_price_per_byte: wire::wxhopr(self.config.pix_strategy.price_per_byte),
             recent: self
