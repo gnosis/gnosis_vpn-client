@@ -2411,6 +2411,16 @@ impl Core {
         }
         let held = self.probe.as_ref().map(Probe::destination);
         let slot = new_probe_slot(&self.phase, &self.ongoing_disconnections, self.target_key(), held);
+        // An accepted switch may wait on the side probe; replacing it would discard its validated session.
+        if let Some(in_use) = self
+            .slot(slot)
+            .map(Probe::destination)
+            .filter(|probed| self.probe_in_use(probed))
+        {
+            return ipc::ProbeResponse::InUse {
+                destination: command::destination(in_use),
+            };
+        }
         match self.start_probe(&dest, true, slot, results_sender) {
             Some(previous) => ipc::ProbeResponse::Replaced {
                 destination: command::destination(&dest),
