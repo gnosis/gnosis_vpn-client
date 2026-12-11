@@ -174,18 +174,21 @@ fn source_word(source: ipc::DestinationSource) -> &'static str {
     }
 }
 
-/// The exit server version from its probe, else from the last quick check; `--` when neither reported one.
+/// From the exit's probe, else its last quick check; exits that predate publishing a server version show their API versions.
 fn exit_version(probe: Option<&ipc::ProbeView>, quick: Option<&ipc::QuickProbeState>) -> String {
     let from_quick = match quick {
         Some(ipc::QuickProbeState::Checked(check)) => Some(&check.versions),
         Some(ipc::QuickProbeState::Checking { last: Some(check), .. }) => Some(&check.versions),
         _ => None,
     };
-    let versions = probe.and_then(|p| p.versions.as_ref()).or(from_quick);
-    versions
-        .and_then(|v| v.server.as_ref())
-        .map(|server| format!("v{server}"))
-        .unwrap_or("--".to_string())
+    let Some(versions) = probe.and_then(|p| p.versions.as_ref()).or(from_quick) else {
+        return "--".to_string();
+    };
+    if let Some(server) = &versions.server {
+        return format!("v{server}");
+    }
+    let api: Vec<String> = versions.api.iter().map(|v| v.to_string()).collect();
+    format!("api {}", api.join(", "))
 }
 
 fn route_word(rh: Option<&ipc::RouteHealthView>) -> &'static str {
@@ -307,12 +310,12 @@ mod tests {
         }
     }
 
-    fn quick_check(server: &str) -> ipc::QuickProbeState {
+    fn quick_check(server: Option<&str>) -> ipc::QuickProbeState {
         ipc::QuickProbeState::Checked(ipc::QuickProbeCheck {
             checked_at: SystemTime::now(),
             versions: ipc::ExitVersions {
                 api: vec![ipc::ApiVersion::new(1)],
-                server: Some(server.parse().expect("semver")),
+                server: server.map(|v| v.parse().expect("semver")),
             },
             api_version: Some(ipc::ApiVersion::new(1)),
             load: ipc::Health {
@@ -343,7 +346,7 @@ mod tests {
             .route_health
             .as_mut()
             .expect("tracked")
-            .quick_probe = Some(quick_check("0.9.2"));
+            .quick_probe = Some(quick_check(Some("0.9.2")));
         status.destinations[1]
             .route_health
             .as_mut()
@@ -367,6 +370,12 @@ mod tests {
             ]
         );
         assert!(out.contains("Connected to berlin (since"), "{out}");
+    }
+
+    #[test]
+    fn an_exit_without_a_server_version_shows_its_api_versions() {
+        assert_eq!(exit_version(None, Some(&quick_check(None))), "api v1");
+        assert_eq!(exit_version(None, None), "--");
     }
 
     #[test]
