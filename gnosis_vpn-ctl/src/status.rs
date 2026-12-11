@@ -1,0 +1,311 @@
+//! The plain `status` views: an overview with one line per exit, and every detail of one exit.
+use bytesize::ByteSize;
+use gnosis_vpn_ipc as ipc;
+
+const LEGEND: &str = "Destinations - [c] configured, [d] discovered; route: R routable, N no route, U unrecoverable; \
+path: % of the best exit; connect: ok, unchecked, failed, full, api; * connection, p probed";
+
+pub enum Lookup<'a> {
+    Found(String),
+    NotFound,
+    /// One address reached by several paths.
+    Ambiguous(Vec<&'a ipc::DestinationId>),
+}
+
+pub fn overview(status: &ipc::Status) -> String {
+    let mut out = node_lines(status);
+    let summary = summary_lines(status);
+    if !summary.is_empty() {
+        out.push_str(&format!("---\n{summary}"));
+    }
+    if status.destinations.is_empty() {
+        return out;
+    }
+    out.push_str(&format!("---\n{LEGEND}\n"));
+    let id_width = status
+        .destinations
+        .iter()
+        .map(|d| d.destination.id.as_str().len())
+        .max()
+        .unwrap_or(0);
+    for dest_state in &status.destinations {
+        out.push_str(&destination_line(status, dest_state, id_width));
+        out.push('\n');
+    }
+    out
+}
+
+/// Matches the id `status` shows, or the exit's address.
+pub fn one_destination<'a>(status: &'a ipc::Status, token: &str) -> Lookup<'a> {
+    let by_id = status.destinations.iter().find(|d| d.destination.id.as_str() == token);
+    let matches: Vec<&ipc::DestinationStatus> = match by_id {
+        Some(found) => vec![found],
+        None => status
+            .destinations
+            .iter()
+            .filter(|d| d.destination.address.to_string().eq_ignore_ascii_case(token))
+            .collect(),
+    };
+    match matches.as_slice() {
+        [] => Lookup::NotFound,
+        [one] => Lookup::Found(destination_details(status, one)),
+        several => Lookup::Ambiguous(several.iter().map(|d| &d.destination.id).collect()),
+    }
+}
+
+fn node_lines(status: &ipc::Status) -> String {
+    let mut out = format!("{}\n", status.run_mode);
+    if status.mode == ipc::Mode::Bootstrap {
+        out.push_str("Mode: bootstrap\n");
+    }
+    if let Some(bytes) = status.pix_chunk_bytes {
+        out.push_str(&format!("PIX chunk per exit: {}\n", ByteSize(bytes)));
+    }
+    if !status.pix_price_per_byte.is_zero() {
+        out.push_str(&format!("PIX price per byte: {}\n", status.pix_price_per_byte));
+    }
+    if !status.other_vpns.is_empty() {
+        out.push_str(&format!("Another VPN is active on {}\n", status.other_vpns.join(", ")));
+    }
+    out
+}
+
+fn summary_lines(status: &ipc::Status) -> String {
+    let mut out = String::new();
+    if let Some(id) = waiting_target(status) {
+        out.push_str(&format!("Waiting to connect to {id}\n"));
+    }
+    if let Some(line) = connection_line(&status.connection) {
+        out.push_str(&format!("{line}\n"));
+    }
+    if !status.disconnecting.is_empty() {
+        let ids: Vec<&ipc::DestinationId> = status.disconnecting.iter().map(|d| &d.destination).collect();
+        out.push_str(&format!("Disconnecting from {}\n", ipc::join(&ids)));
+    }
+    if !status.probes.is_empty() {
+        let probes: Vec<String> = status
+            .probes
+            .iter()
+            .map(|p| format!("{} ({})", p.destination, p.state))
+            .collect();
+        out.push_str(&format!("Probing {}\n", probes.join(", ")));
+    }
+    if !status.recent.is_empty() {
+        out.push_str(&format!("Recent exits: {}\n", ipc::join(&status.recent)));
+    }
+    out
+}
+
+/// A target the connection has not picked up yet.
+fn waiting_target(status: &ipc::Status) -> Option<&ipc::DestinationId> {
+    let target = status.target.as_ref()?;
+    let is_active = status.connection.destination() == Some(target);
+    (!is_active).then_some(target)
+}
+
+fn connection_line(connection: &ipc::Connection) -> Option<String> {
+    let (verb, destination, since) = match connection {
+        ipc::Connection::Disconnected => return None,
+        ipc::Connection::Connecting { destination, since, .. } => ("Connecting to", destination, since),
+        ipc::Connection::Reconnecting { destination, since, .. } => ("Reconnecting to", destination, since),
+        ipc::Connection::Connected { destination, since, .. } => ("Connected to", destination, since),
+    };
+    Some(format!("{verb} {destination} (since {})", ipc::elapsed(since)))
+}
+
+fn destination_line(status: &ipc::Status, dest_state: &ipc::DestinationStatus, id_width: usize) -> String {
+    let dest = &dest_state.destination;
+    let is_connection = status.connection.destination() == Some(&dest.id);
+    let is_probed = status.probes.iter().any(|p| p.destination == dest.id);
+    let marker = match (is_connection, is_probed) {
+        (true, _) => '*',
+        (false, true) => 'p',
+        (false, false) => ' ',
+    };
+    let country = dest
+        .geo
+        .as_ref()
+        .map(|g| g.country.to_string())
+        .unwrap_or("--".to_string());
+    let rh = dest_state.route_health.as_ref();
+    let route = rh.map(|rh| route_code(&rh.state)).unwrap_or("-");
+    let path = rh
+        .and_then(|rh| rh.percent_of_best)
+        .map(|p| format!("{p}%"))
+        .unwrap_or("--".to_string());
+    let connect = rh.map(|rh| verdict_code(&rh.connect_check)).unwrap_or("-");
+    format!(
+        "{marker} {id:<id_width$} [{source}] country: {country}, route: {route}, path: {path:>4}, connect: {connect}",
+        id = dest.id.as_str(),
+        source = dest.source.code(),
+    )
+}
+
+fn route_code(state: &ipc::RouteHealthState) -> &'static str {
+    match state {
+        ipc::RouteHealthState::Routable => "R",
+        ipc::RouteHealthState::NotRoutable => "N",
+        ipc::RouteHealthState::Unrecoverable { .. } => "U",
+    }
+}
+
+fn verdict_code(check: &ipc::ExitCheck) -> &'static str {
+    match check {
+        ipc::ExitCheck::Admitted => "ok",
+        ipc::ExitCheck::Unchecked => "unchecked",
+        ipc::ExitCheck::Failed { .. } => "failed",
+        ipc::ExitCheck::NoFreeSlot => "full",
+        ipc::ExitCheck::IncompatibleApi => "api",
+    }
+}
+
+fn destination_details(status: &ipc::Status, dest_state: &ipc::DestinationStatus) -> String {
+    let dest = &dest_state.destination;
+    let mut out = format!("{dest}\n");
+    match &dest_state.route_health {
+        Some(rh) => {
+            out.push_str(&format!("Route health: {rh}\n"));
+            if let Some(percent) = rh.percent_of_best {
+                out.push_str(&format!("Path: {percent}% of the best exit\n"));
+            }
+            if let Some(quick) = &rh.quick_probe {
+                out.push_str(&format!("Quick check: {quick}\n"));
+            }
+            out.push_str(&format!("Connect: {}\n", rh.connect_check));
+        }
+        None => out.push_str("Route health: not tracked yet\n"),
+    }
+    if waiting_target(status) == Some(&dest.id) {
+        out.push_str("---\nWaiting to connect\n");
+    }
+    if status.connection.destination() == Some(&dest.id) {
+        out.push_str(&format!("---\n{}\n", status.connection));
+        if let ipc::Connection::Connecting { pix: Some(pix), .. } | ipc::Connection::Connected { pix: Some(pix), .. } =
+            &status.connection
+        {
+            out.push_str(&format_pix_chunk_stats(pix));
+        }
+    }
+    for info in status.disconnecting.iter().filter(|d| d.destination == dest.id) {
+        out.push_str(&format!("---\n{info}\n"));
+    }
+    for probe in status.probes.iter().filter(|p| p.destination == dest.id) {
+        out.push_str(&format!("---\n{probe}\n"));
+    }
+    out
+}
+
+fn format_pix_chunk_stats(pix: &ipc::PixChunkStats) -> String {
+    let phase = match pix.phase {
+        ipc::PixPhase::Free => "free allowance",
+        ipc::PixPhase::PaymentPending => "payment pending",
+        ipc::PixPhase::PaymentFailed => "payment failed",
+        ipc::PixPhase::Funded => "funded",
+    };
+    let left = pix
+        .bytes_left
+        .map(|b| ByteSize(b).to_string())
+        .unwrap_or("--".to_string());
+    format!("PIX: {phase}, {left} left of {} bought\n", ByteSize(pix.bytes_bought))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::SystemTime;
+
+    fn destination(id: &str, byte: u8) -> ipc::DestinationStatus {
+        ipc::DestinationStatus {
+            destination: ipc::Destination {
+                id: id.into(),
+                meta: ipc::Meta::default(),
+                geo: Some(ipc::Geo {
+                    country: "DE".parse().expect("country code"),
+                    source: ipc::GeoSource::AnnouncedIp,
+                }),
+                address: ipc::Address::new([byte; 20]),
+                hops: ipc::Hops::try_from(1).expect("one hop"),
+                gnosis_vpn_server: "10.0.0.1:8000".parse().expect("socket address"),
+                wireguard_server: "10.0.0.1:51820".parse().expect("socket address"),
+                source: ipc::DestinationSource::Discovered,
+                overrides: ipc::Overrides::default(),
+            },
+            route_health: Some(ipc::RouteHealthView {
+                state: ipc::RouteHealthState::Routable,
+                last_error: None,
+                walked_at: None,
+                percent_of_best: Some(100),
+                quick_probe: None,
+                connect_check: ipc::ExitCheck::Failed {
+                    error: "versions check failed".to_string(),
+                },
+            }),
+        }
+    }
+
+    fn status() -> ipc::Status {
+        ipc::Status {
+            run_mode: ipc::RunMode::Init { issue: None },
+            destinations: vec![destination("berlin", 1), destination("frankfurt-long-id", 2)],
+            target: Some("berlin".into()),
+            connection: ipc::Connection::Connected {
+                destination: "berlin".into(),
+                since: SystemTime::now(),
+                tunnel_ping_rtt: None,
+                stall: None,
+                pix: None,
+            },
+            disconnecting: vec![],
+            probes: vec![],
+            pix_chunk_bytes: None,
+            pix_price_per_byte: ipc::Balance::from_wei(0),
+            recent: vec![],
+            mode: ipc::Mode::Normal,
+            bootstrap_available: false,
+            other_vpns: vec![],
+        }
+    }
+
+    #[test]
+    fn the_overview_prints_one_aligned_line_per_destination() {
+        let out = overview(&status());
+        let lines: Vec<&str> = out
+            .lines()
+            .skip_while(|l| !l.starts_with("Destinations"))
+            .skip(1)
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                "* berlin            [d] country: DE, route: R, path: 100%, connect: failed",
+                "  frankfurt-long-id [d] country: DE, route: R, path: 100%, connect: failed",
+            ]
+        );
+        assert!(out.contains("Connected to berlin (since"), "{out}");
+    }
+
+    #[test]
+    fn one_destination_shows_its_errors_and_connection_only() {
+        let Lookup::Found(out) = one_destination(&status(), "berlin") else {
+            panic!("berlin is listed");
+        };
+        assert!(
+            out.contains("Connect: last check failed: versions check failed"),
+            "{out}"
+        );
+        assert!(out.contains("Connected to berlin"), "{out}");
+        assert!(!out.contains("frankfurt"), "{out}");
+
+        let Lookup::Found(other) = one_destination(&status(), "frankfurt-long-id") else {
+            panic!("frankfurt is listed");
+        };
+        assert!(!other.contains("Connected"), "{other}");
+    }
+
+    #[test]
+    fn one_destination_matches_an_address_and_reports_unknown_ids() {
+        let address = ipc::Address::new([2u8; 20]).to_string().to_lowercase();
+        assert!(matches!(one_destination(&status(), &address), Lookup::Found(_)));
+        assert!(matches!(one_destination(&status(), "nowhere"), Lookup::NotFound));
+    }
+}
