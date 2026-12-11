@@ -87,8 +87,8 @@ struct DaemonState {
     shutdown_ongoing: Shutdown,
     // keep track of the current target for restore/restart/reload logic
     target_dest_id: Option<String>,
-    /// Whether the worker runs a probe; it holds the idle countdown like a target does.
-    probing: bool,
+    /// Mirrors core's `IdleHold`, the only thing that suspends the idle countdown.
+    idle_held: bool,
     // used to forward messages incoming on unix socket to worker process
     incoming_worker_channel: (mpsc::Sender<String>, mpsc::Receiver<String>),
     // optional worker paramters set after construction
@@ -567,7 +567,7 @@ async fn daemon(args: cli::Cli) -> Result<(), exitcode::ExitCode> {
         shutdown_ongoing: Shutdown::None,
         target_dest_id: None,
         worker_mode: None,
-        probing: false,
+        idle_held: false,
         worker_child: None,
         worker_exit_channel: mpsc::channel(1),
         keep_alive_instruction_sender,
@@ -922,7 +922,7 @@ impl DaemonState {
         }
         match CommandRoute::from(request) {
             CommandRoute::Worker(w_cmd) => {
-                self.handle_hybrid_cmd(&w_cmd).await;
+                self.handle_disconnect_cmd(&w_cmd).await;
                 if matches!(self.shutdown_ongoing, Shutdown::None)
                     && let Some(ref mut child) = self.worker_child
                 {
@@ -957,10 +957,6 @@ impl DaemonState {
                             error: self.worker_gone_error(),
                         },
                     };
-                    // The command suspended the countdown before we knew there was no worker; undo that.
-                    if matches!(w_cmd, WorkerCommand::Connect { .. }) {
-                        self.probe_ended().await;
-                    }
                     let _ = resp.send(reply).map_err(|error| {
                         tracing::error!(?error, "socket command response channel closed");
                     });
@@ -1210,13 +1206,6 @@ impl DaemonState {
                 if let Some(resp_sender) = self.pending_responses.remove(&id) {
                     let _ = resp_sender.send(Reply::Err { error });
                 }
-                // A refused Connect was suspended on the way in and holds nothing.
-                if self.target_dest_id.is_none() && !self.probing {
-                    let _ = self
-                        .keep_alive_instruction_sender
-                        .send(KeepAliveInstruction::Resume)
-                        .await;
-                }
                 Ok(())
             }
             WorkerToRoot::RequestToRoot(request) => self.incoming_worker_request(request).await,
@@ -1227,7 +1216,9 @@ impl DaemonState {
         tracing::debug!(?resp, "received worker response");
         // Only an accepted connect sets the target, and as the connect id, not the typed token.
         if let Response::Connect(
-            ipc::ConnectResponse::Connecting { destination } | ipc::ConnectResponse::AlreadyConnected { destination },
+            ipc::ConnectResponse::Connecting { destination }
+            | ipc::ConnectResponse::WaitingToConnect { destination, .. }
+            | ipc::ConnectResponse::AlreadyConnected { destination },
         ) = &resp
         {
             match target_from_reply(destination.id.to_string(), self.worker_mode, self.mode) {
@@ -1237,15 +1228,6 @@ impl DaemonState {
                 }
                 None => tracing::debug!(id = %destination.id, "ignoring connect response from the previous mode"),
             }
-        }
-        let is_connect_reply = matches!(resp, Response::Connect(_));
-        let holds_nothing = self.target_dest_id.is_none() && !self.probing;
-        // A refused connect suspended the countdown on the way in and holds nothing.
-        if is_connect_reply && holds_nothing {
-            let _ = self
-                .keep_alive_instruction_sender
-                .send(KeepAliveInstruction::Resume)
-                .await;
         }
         if let Some(resp_sender) = self.pending_responses.remove(&id) {
             if resp_sender.send(Reply::Ok { response: resp }).is_err() {
@@ -1403,16 +1385,8 @@ impl DaemonState {
                     .spawn(async move { (request_id, spawn_ping(options).await) });
                 Ok(())
             }
-            RequestToRoot::ProbeStarted => {
-                self.probing = true;
-                let _ = self
-                    .keep_alive_instruction_sender
-                    .send(KeepAliveInstruction::Suspend)
-                    .await;
-                Ok(())
-            }
-            RequestToRoot::ProbeStopped => {
-                self.probe_ended().await;
+            RequestToRoot::IdleHold { held } => {
+                self.sync_idle_hold(held).await;
                 Ok(())
             }
             RequestToRoot::UpdatePeerIps { peer_ips } => {
@@ -1433,7 +1407,7 @@ impl DaemonState {
         while let Ok(line) = self.incoming_worker_channel.1.try_recv() {
             self.incoming_worker_line(line).await?;
         }
-        self.probing = false;
+        self.idle_held = false;
         // A dead worker's device must never be handed to its replacement as a reusable one.
         self.teardown_any_routing().await;
         match self.shutdown_ongoing {
@@ -1529,13 +1503,13 @@ impl DaemonState {
         answer_pending(&mut self.pending_responses, ServiceError::WorkerOffline);
     }
 
-    /// Restart is a no-op while suspended, so a suspend whose answer died with the worker must not outlive it.
+    /// A fresh worker holds nothing until its core says so; a carried target does right at startup.
     async fn restart_idle_countdown(&mut self) {
-        let instruction = match self.target_dest_id {
-            Some(_) => KeepAliveInstruction::Restart,
-            None => KeepAliveInstruction::Resume,
-        };
-        let _ = self.keep_alive_instruction_sender.send(instruction).await;
+        self.idle_held = false;
+        let _ = self
+            .keep_alive_instruction_sender
+            .send(KeepAliveInstruction::Resume)
+            .await;
     }
 
     async fn keep_alive_expired(&mut self, duration: Duration) -> Result<(), exitcode::ExitCode> {
@@ -1736,7 +1710,7 @@ impl DaemonState {
     }
 
     async fn cleanup_worker_resources(&mut self) {
-        self.probing = false;
+        self.idle_held = false;
         // Without a node no address is an announced peer.
         self.traffic.update_hopr_peers(&[]);
         self.ping_tasks.shutdown().await;
@@ -1775,43 +1749,28 @@ impl DaemonState {
         }
     }
 
-    /// No probe holds the countdown any more; only a connection target still can.
-    async fn probe_ended(&mut self) {
-        self.probing = false;
-        if self.target_dest_id.is_some() {
+    /// Suspends or resumes the countdown only when core's hold changes.
+    async fn sync_idle_hold(&mut self, held: bool) {
+        if held == self.idle_held {
             return;
         }
-        let _ = self
-            .keep_alive_instruction_sender
-            .send(KeepAliveInstruction::Resume)
-            .await;
+        self.idle_held = held;
+        let instruction = match held {
+            true => KeepAliveInstruction::Suspend,
+            false => KeepAliveInstruction::Resume,
+        };
+        let _ = self.keep_alive_instruction_sender.send(instruction).await;
     }
 
-    async fn handle_hybrid_cmd(&mut self, cmd: &WorkerCommand) {
-        match cmd {
-            // Core's ProbeStarted holds the countdown for a probe; a connect has no such message.
-            WorkerCommand::Connect { .. } => {
-                let _ = self
-                    .keep_alive_instruction_sender
-                    .send(KeepAliveInstruction::Suspend)
-                    .await;
-            }
-            WorkerCommand::Disconnect => {
-                tracing::debug!("clearing target destination from disconnect command");
-                self.target_dest_id = None;
-                // The killswitch must not open while the exit's routes and DNS are still in place.
-                self.teardown_any_routing().await;
-                self.disable_killswitch().await;
-                // A probe outlives the connection and keeps holding the countdown.
-                if !self.probing {
-                    let _ = self
-                        .keep_alive_instruction_sender
-                        .send(KeepAliveInstruction::Resume)
-                        .await;
-                }
-            }
-            _ => (),
+    async fn handle_disconnect_cmd(&mut self, cmd: &WorkerCommand) {
+        if !matches!(cmd, WorkerCommand::Disconnect) {
+            return;
         }
+        tracing::debug!("clearing target destination from disconnect command");
+        self.target_dest_id = None;
+        // The killswitch must not open while the exit's routes and DNS are still in place.
+        self.teardown_any_routing().await;
+        self.disable_killswitch().await;
     }
 }
 

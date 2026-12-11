@@ -1,7 +1,8 @@
-//! One long-lived bridge session per daemon, probed for version, latency and load; connections register over it.
+//! Long-lived bridge sessions probed for version, latency and load; connections register over them.
 use backon::{BackoffBuilder, ExponentialBuilder};
 use edgli::hopr_lib::HoprSessionClientConfig;
 use edgli::hopr_lib::exports::transport::{SessionCapabilities, SessionCapability};
+use parking_lot::Mutex;
 use rand::prelude::*;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time;
@@ -23,7 +24,7 @@ use crate::hopr::{Hopr, HoprError};
 pub use gnosis_vpn_ipc::{ApiVersion, ExitVersions, Health, LoadAvg, ProbeState, ProbeView, RouteHealthState, Slots};
 
 const REOPEN_AFTER_FAILURES: u32 = 3;
-/// Roughly 40 s over `REOPEN_BACKOFF`; past that a waiting target is better off in a fresh worker.
+/// Roughly 40 s over `REOPEN_BACKOFF`; a user probe of an exit that never opens is not worth holding the worker for.
 const OPEN_RETRIES: usize = 4;
 /// Paces session opens against an exit that never got ready, so a dead exit cannot hot-loop opens.
 const REOPEN_BACKOFF: ExponentialBuilder = ExponentialBuilder::new()
@@ -90,7 +91,7 @@ pub(crate) enum Event {
     OpenFailed {
         error: String,
     },
-    /// Every open attempt failed; a target waiting on this probe has to be told rather than left hanging.
+    /// Every open attempt of a `Bounded` probe failed.
     OpenGaveUp {
         error: String,
     },
@@ -115,10 +116,18 @@ pub(crate) enum Event {
     },
 }
 
+/// How long a probe keeps trying to open its session.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum OpenRetries {
+    /// A user probe gives up after `OPEN_RETRIES`.
+    Bounded,
+    /// A connection's probe keeps reopening: only the user's disconnect ends a connection.
+    Unbounded,
+}
+
 /// What Core knows about a probe that its task cannot derive itself.
 pub(crate) struct Start {
-    /// `probe <id>` asked for it; a probe opened on the way into a connection did not.
-    pub(crate) requested: bool,
+    pub(crate) open_retries: OpenRetries,
     /// A quick check of this exit is in flight; adopt its session instead of opening a second one.
     pub(crate) adopt_quick_session: bool,
 }
@@ -126,7 +135,6 @@ pub(crate) struct Start {
 pub(crate) struct Probe {
     destination: Destination,
     generation: u64,
-    requested: bool,
     state: ProbeState,
     session: Option<SessionClientMetadata>,
     since: Option<SystemTime>,
@@ -139,6 +147,8 @@ pub(crate) struct Probe {
     cancel: CancellationToken,
     /// Present while the task waits for an in-flight quick check's session.
     adoption: Option<oneshot::Sender<Option<ProbeSession>>>,
+    /// The task's open session, shared so `degrade` can take it over.
+    open_session: Arc<Mutex<Option<ProbeSession>>>,
 }
 
 impl Probe {
@@ -163,15 +173,22 @@ impl Probe {
             }
             false => (None, None),
         };
+        let open_session = Arc::new(Mutex::new(None));
+        let task = Task {
+            hopr,
+            destination,
+            options,
+            generation,
+            sender,
+            open_retries: start.open_retries,
+            open_session: open_session.clone(),
+        };
         tokio::spawn(async move {
-            task_cancel
-                .run_until_cancelled(run_probe(hopr, destination, options, generation, sender, adopt))
-                .await;
+            task_cancel.run_until_cancelled(run_probe(task, adopt)).await;
         });
         Self {
             destination: dest.clone(),
             generation,
-            requested: start.requested,
             state: ProbeState::Opening,
             session: None,
             since: None,
@@ -183,7 +200,15 @@ impl Probe {
             last_error: None,
             cancel,
             adoption,
+            open_session,
         }
+    }
+
+    /// Stops the checks and hands over the open session, if any, for a last exchange like the unregister.
+    pub(crate) fn degrade(self) -> Option<ProbeSession> {
+        self.cancel.cancel();
+        // A session the task was about to close is gone; the caller then opens its own.
+        self.open_session.lock().take()
     }
 
     /// Hands a finished quick check's session to the waiting task; `None` tells it to open its own.
@@ -207,15 +232,6 @@ impl Probe {
 
     pub(crate) fn generation(&self) -> u64 {
         self.generation
-    }
-
-    pub(crate) fn is_requested(&self) -> bool {
-        self.requested
-    }
-
-    /// An explicit `probe <id>` takes over the probe `connect` opened, so it outlives the target.
-    pub(crate) fn mark_requested(&mut self) {
-        self.requested = true;
     }
 
     /// The session once every check has passed on it; what a connection may register over.
@@ -333,14 +349,27 @@ impl Drop for Probe {
     }
 }
 
-async fn run_probe(
+/// What the probe task owns; `open_session` is shared with its `Probe`.
+struct Task {
     hopr: Arc<Hopr>,
     destination: Destination,
     options: Options,
     generation: u64,
     sender: mpsc::Sender<Results>,
-    adopt: Option<oneshot::Receiver<Option<ProbeSession>>>,
-) {
+    open_retries: OpenRetries,
+    open_session: Arc<Mutex<Option<ProbeSession>>>,
+}
+
+async fn run_probe(task: Task, adopt: Option<oneshot::Receiver<Option<ProbeSession>>>) {
+    let Task {
+        hopr,
+        destination,
+        options,
+        generation,
+        sender,
+        open_retries,
+        open_session,
+    } = task;
     let send = |event: Event| {
         let sender = sender.clone();
         async move {
@@ -369,20 +398,24 @@ async fn run_probe(
                 tracing::info!(%destination, "probe adopted the quick check's session");
                 session
             }
-            None => match open_session(hopr.clone(), &destination, &options, &surb, &send).await {
+            None => match open_session_with_retries(hopr.clone(), &destination, &options, &surb, open_retries, &send)
+                .await
+            {
                 Some(session) => session,
                 None => return,
             },
         };
+        let meta = session.meta.clone();
+        *open_session.lock() = Some(session);
         send(Event::Opened {
-            session: session.meta.clone(),
+            session: meta.clone(),
             since: SystemTime::now(),
         })
         .await;
 
         let checker = Checker {
             client: reqwest::Client::new(),
-            bound_host: session.meta.bound_host,
+            bound_host: meta.bound_host,
             timeout: options.timeouts.http,
             sender: sender.clone(),
             generation,
@@ -390,7 +423,10 @@ async fn run_probe(
         let broken = checker.run_until_broken(&options.health_check_intervals).await;
         tracing::warn!(%destination, error = %broken.error, "probe session broken - reopening");
         send(Event::Reopening { error: broken.error }).await;
-        session.close().await;
+        let broken_session = open_session.lock().take();
+        if let Some(session) = broken_session {
+            session.close().await;
+        }
 
         // A session that was ready broke on a transient fault: reopen at once.
         if broken.was_ready {
@@ -404,19 +440,23 @@ async fn run_probe(
     }
 }
 
-/// Opens a bridge session with growing backoff; `None` once `OPEN_RETRIES` ran out, reported as `OpenGaveUp`.
-async fn open_session<F, Fut>(
+/// Opens a bridge session with growing backoff; a `Bounded` probe returns `None` once `OPEN_RETRIES` ran out, reported as `OpenGaveUp`.
+async fn open_session_with_retries<F, Fut>(
     hopr: Arc<Hopr>,
     destination: &Destination,
     options: &Options,
     surb: &SurbParams,
+    open_retries: OpenRetries,
     send: &F,
 ) -> Option<ProbeSession>
 where
     F: Fn(Event) -> Fut,
     Fut: Future<Output = ()>,
 {
-    let mut delays = REOPEN_BACKOFF.with_max_times(OPEN_RETRIES).build();
+    let mut delays = match open_retries {
+        OpenRetries::Bounded => REOPEN_BACKOFF.with_max_times(OPEN_RETRIES).build(),
+        OpenRetries::Unbounded => REOPEN_BACKOFF.build(),
+    };
     loop {
         let err = match ProbeSession::open(
             hopr.clone(),
@@ -673,7 +713,11 @@ impl ProbeSession {
         })
     }
 
-    async fn close(mut self) {
+    pub(crate) fn meta(&self) -> &SessionClientMetadata {
+        &self.meta
+    }
+
+    pub(crate) async fn close(mut self) {
         close_probe_session(&self.hopr, &self.meta).await;
         self.closed = true;
     }
@@ -702,12 +746,11 @@ async fn close_probe_session(hopr: &Hopr, session: &SessionClientMetadata) {
 
 #[cfg(test)]
 impl Probe {
-    /// An explicit probe whose task is a no-op, so `apply` can be driven by hand.
+    /// A probe whose task is a no-op, so `apply` can be driven by hand.
     pub(crate) fn without_task(destination: Destination, generation: u64) -> Self {
         Probe {
             destination,
             generation,
-            requested: true,
             state: ProbeState::Opening,
             session: None,
             since: None,
@@ -719,6 +762,7 @@ impl Probe {
             last_error: None,
             cancel: CancellationToken::new(),
             adoption: None,
+            open_session: Arc::new(Mutex::new(None)),
         }
     }
 }

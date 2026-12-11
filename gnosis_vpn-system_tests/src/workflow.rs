@@ -27,7 +27,6 @@ const PATH_SETTLE_TIME: Duration = Duration::from_mins(1);
 const READY_DESTINATIONS_TIMEOUT: Duration = Duration::from_mins(10);
 const QUICK_PROBE_TIMEOUT: Duration = Duration::from_mins(1);
 const QUICK_PROBE_BATCH: usize = 3;
-const PROBE_READY_TIMEOUT: Duration = Duration::from_mins(3);
 const CONNECTION_TIMEOUT: Duration = Duration::from_mins(10);
 const DISCONNECTION_TIMEOUT: Duration = Duration::from_secs(15);
 const PIX_FUNDED_TIMEOUT: Duration = Duration::from_mins(10);
@@ -276,8 +275,6 @@ impl SystemTestWorkflow {
 
     async fn establish_connection(&self, destination: &Destination, summary: &mut JobSummary) -> Result<()> {
         info!(dest = %destination, "establishing primary connection");
-        // Only a ready probe session opens Connect.
-        self.client.probe_until_ready(destination, PROBE_READY_TIMEOUT).await?;
         let requested_at = SystemTime::now();
         let state = self.client.connect(destination.id.clone()).await?;
         info!(dest = %destination, ?state, "initiated connection");

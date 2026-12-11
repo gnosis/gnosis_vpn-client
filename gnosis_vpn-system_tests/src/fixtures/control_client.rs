@@ -1,8 +1,8 @@
 use gnosis_vpn_ipc::{
     self as ipc, Balance, Balances, CallError, ConnectIssue, ConnectResponse, Connection, Destination, DestinationId,
     DestinationSource, DestinationStatus, DisconnectResponse, FundingLevel, NerdStats, PixChunkStats, PixCounters,
-    PixPhase, ProbeResponse, QuickProbeCheck, QuickProbeResponse, QuickProbeState, Request, Response, RouteHealthState,
-    RunMode, StartClientResponse, Status, StopClientResponse,
+    PixPhase, QuickProbeCheck, QuickProbeResponse, QuickProbeState, Request, Response, RunMode, StartClientResponse,
+    Status, StopClientResponse,
 };
 use std::{
     path::PathBuf,
@@ -322,39 +322,6 @@ impl ControlClient {
             tokio::time::sleep(CONNECT_POLL_INTERVAL).await;
         }
         report
-    }
-
-    /// Opens the long-lived probe a connect needs and waits until its route health is `Ready`.
-    pub async fn probe_until_ready(&self, destination: &Destination, timeout: Duration) -> anyhow::Result<()> {
-        let request = Request::Probe {
-            destination: destination.id.clone(),
-        };
-        match self.send(request).await? {
-            Response::Probe(
-                ProbeResponse::Probing { .. } | ProbeResponse::Replaced { .. } | ProbeResponse::AlreadyProbing { .. },
-            ) => {}
-            response => return Err(anyhow::anyhow!("probe refused: {response:?}")),
-        }
-
-        lib::wait_for_condition("probe ready", timeout, Duration::from_secs(1), || async {
-            let Ok(Some(status)) = self.status().await else {
-                return Ok(ConditionCheck::Pending);
-            };
-            let phase = status
-                .destinations
-                .into_iter()
-                .find(|state| state.destination.id == destination.id)
-                .and_then(|state| state.route_health)
-                .map(|health| health.state);
-            match phase {
-                Some(RouteHealthState::Ready) => Ok(ConditionCheck::Ready(())),
-                phase => {
-                    debug!(dest = %destination, ?phase, "waiting for the probe");
-                    Ok(ConditionCheck::Pending)
-                }
-            }
-        })
-        .await
     }
 
     /// Runs one quick probe against the destination and returns its result.

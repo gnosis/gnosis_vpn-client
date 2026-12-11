@@ -693,7 +693,12 @@ pub enum ConnectResponse {
     Connecting {
         destination: Box<Destination>,
     },
-    /// Only a `Ready` route connects.
+    /// Accepted; the connection's probe brings the exit to `Ready` first.
+    WaitingToConnect {
+        destination: Box<Destination>,
+        route_health: RouteHealthState,
+    },
+    /// `NotAllowed` or `Incompatible`: only a config change or an exit upgrade helps.
     UnableToConnect {
         destination: Box<Destination>,
         route_health: RouteHealthState,
@@ -727,9 +732,6 @@ pub enum ProbeResponse {
         previous: Box<Destination>,
     },
     AlreadyProbing {
-        destination: Box<Destination>,
-    },
-    InUse {
         destination: Box<Destination>,
     },
     UnableToProbe {

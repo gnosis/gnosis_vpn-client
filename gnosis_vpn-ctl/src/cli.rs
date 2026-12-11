@@ -58,7 +58,7 @@ pub enum Command {
         id: Option<String>,
     },
 
-    /// Connect to this exit location; needs a ready probe of it
+    /// Connect to this exit location; its probe opens first and the connect waits until the exit is ready
     #[command()]
     Connect {
         /// Endpoint node address
@@ -69,14 +69,14 @@ pub enum Command {
     #[command()]
     Disconnect {},
 
-    /// Open a long-lived probe session to this exit and keep checking its version, latency and load; while connected, it runs beside the connection's probe
+    /// Open a long-lived probe session to this exit and keep checking its version, latency and load; replaces an earlier probe, never the connection's
     #[command()]
     Probe {
         /// Endpoint node address
         id: String,
     },
 
-    /// Close the probe session; while connected, the extra probe beside the connection's
+    /// Close the probe session opened by `probe`; the connection's own probe ends only with disconnect
     #[command()]
     Unprobe {},
 

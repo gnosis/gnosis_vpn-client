@@ -120,6 +120,12 @@ fn pretty_print(resp: &Response) {
         Response::Connect(ipc::ConnectResponse::Connecting { destination: dest }) => {
             println!("Connecting to {dest}");
         }
+        Response::Connect(ipc::ConnectResponse::WaitingToConnect {
+            destination: dest,
+            route_health,
+        }) => {
+            println!("Waiting to connect to {dest}: {route_health}");
+        }
         Response::Connect(ipc::ConnectResponse::UnableToConnect {
             destination: dest,
             route_health,
@@ -158,9 +164,6 @@ fn pretty_print(resp: &Response) {
         }
         Response::Probe(ipc::ProbeResponse::AlreadyProbing { destination: dest }) => {
             println!("Already probing {dest}");
-        }
-        Response::Probe(ipc::ProbeResponse::InUse { destination: dest }) => {
-            eprintln!("Probe of {dest} is still in use by a connection - retry once connected");
         }
         Response::Probe(ipc::ProbeResponse::UnableToProbe {
             destination: dest,
@@ -461,13 +464,13 @@ fn determine_exitcode(resp: &Response) -> ExitCode {
         Response::Connect(ipc::ConnectResponse::DestinationNotFound) => exitcode::UNAVAILABLE,
         Response::Connect(ipc::ConnectResponse::DestinationAmbiguous { .. }) => exitcode::USAGE,
         Response::Connect(ipc::ConnectResponse::OtherVpnActive { .. }) => exitcode::UNAVAILABLE,
+        Response::Connect(ipc::ConnectResponse::WaitingToConnect { .. }) => exitcode::OK,
         Response::Connect(ipc::ConnectResponse::UnableToConnect { .. }) => exitcode::UNAVAILABLE,
         Response::Disconnect(ipc::DisconnectResponse::Disconnecting { .. }) => exitcode::OK,
         Response::Disconnect(ipc::DisconnectResponse::NotConnected) => exitcode::PROTOCOL,
         Response::Probe(ipc::ProbeResponse::Probing { .. }) => exitcode::OK,
         Response::Probe(ipc::ProbeResponse::Replaced { .. }) => exitcode::OK,
         Response::Probe(ipc::ProbeResponse::AlreadyProbing { .. }) => exitcode::OK,
-        Response::Probe(ipc::ProbeResponse::InUse { .. }) => exitcode::UNAVAILABLE,
         Response::Probe(ipc::ProbeResponse::UnableToProbe { .. }) => exitcode::UNAVAILABLE,
         Response::Probe(ipc::ProbeResponse::NotReady) => exitcode::UNAVAILABLE,
         Response::Probe(ipc::ProbeResponse::DestinationNotFound) => exitcode::UNAVAILABLE,

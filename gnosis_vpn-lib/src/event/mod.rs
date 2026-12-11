@@ -125,10 +125,10 @@ pub enum RequestToRoot {
     UpdatePeerIps {
         peer_ips: Vec<Ipv4Addr>,
     },
-    /// Fire-and-forget: an explicit probe runs, so root holds the idle countdown.
-    ProbeStarted,
-    /// Fire-and-forget: no explicit probe runs any more, so root stops holding the idle countdown for it.
-    ProbeStopped,
+    /// Fire-and-forget, sent on change: a connect target or a user probe holds root's idle countdown.
+    IdleHold {
+        held: bool,
+    },
 }
 
 /// Root execution response from root process.

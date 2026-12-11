@@ -118,19 +118,30 @@ fn a_connect_refused_for_another_vpn_names_its_interfaces() {
 }
 
 #[test]
-fn a_connect_refused_before_ready_names_the_phase() {
-    let response = Response::Connect(ConnectResponse::UnableToConnect {
+fn a_connect_waiting_for_its_probe_names_the_phase() {
+    let response = Response::Connect(ConnectResponse::WaitingToConnect {
         destination: Box::new(destination()),
         route_health: RouteHealthState::CheckFailed {
             error: "versions check failed".to_string(),
         },
     });
     let value = serde_json::to_value(&response).expect("serializes");
-    assert_eq!(value["data"]["type"], "unable_to_connect");
+    assert_eq!(value["data"]["type"], "waiting_to_connect");
     assert_eq!(
         value["data"]["route_health"],
         json!({"type": "check_failed", "error": "versions check failed"})
     );
+}
+
+#[test]
+fn a_connect_refused_names_the_phase() {
+    let response = Response::Connect(ConnectResponse::UnableToConnect {
+        destination: Box::new(destination()),
+        route_health: RouteHealthState::NotAllowed,
+    });
+    let value = serde_json::to_value(&response).expect("serializes");
+    assert_eq!(value["data"]["type"], "unable_to_connect");
+    assert_eq!(value["data"]["route_health"], json!({"type": "not_allowed"}));
 }
 
 #[test]

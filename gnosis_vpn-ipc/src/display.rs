@@ -538,7 +538,7 @@ impl Display for RouteHealthState {
                 "Not allowed - use --allow-insecure for 0-hop or --allow-experimental for 2+ hops"
             ),
             RouteHealthState::NoRoute => write!(f, "No route - no path in the network graph"),
-            RouteHealthState::Routable => write!(f, "Routable - probe it to connect"),
+            RouteHealthState::Routable => write!(f, "Routable - no probe yet"),
             RouteHealthState::Probing => write!(f, "Probing - waiting for the first checks"),
             RouteHealthState::CheckFailed { error } => write!(f, "Check failed: {error}"),
             RouteHealthState::Incompatible { offered } => {
