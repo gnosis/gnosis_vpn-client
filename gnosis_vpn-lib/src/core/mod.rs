@@ -2693,7 +2693,10 @@ impl Core {
         if self.probe.as_ref().is_some_and(is_generation) {
             return Some(ProbeSlot::Connection);
         }
-        self.side_probe.as_ref().is_some_and(is_generation).then_some(ProbeSlot::Side)
+        self.side_probe
+            .as_ref()
+            .is_some_and(is_generation)
+            .then_some(ProbeSlot::Side)
     }
 
     /// Either slot's probe of this exit; at most one of them holds it.
@@ -4933,9 +4936,24 @@ mod tests {
         closing.phase.1 = connection::down::Phase::ClosingBridge;
         let switching = Some(target.key());
 
-        assert!(side_probe_takes_slot(&Phase::HoprRunning, &[closing], switching, Some(&old)));
-        assert!(!side_probe_takes_slot(&Phase::HoprRunning, &[disconnection(&old)], switching, Some(&old)));
-        assert!(!side_probe_takes_slot(&Phase::HoprRunning, &[], Some(old.key()), Some(&old)));
+        assert!(side_probe_takes_slot(
+            &Phase::HoprRunning,
+            &[closing],
+            switching,
+            Some(&old)
+        ));
+        assert!(!side_probe_takes_slot(
+            &Phase::HoprRunning,
+            &[disconnection(&old)],
+            switching,
+            Some(&old)
+        ));
+        assert!(!side_probe_takes_slot(
+            &Phase::HoprRunning,
+            &[],
+            Some(old.key()),
+            Some(&old)
+        ));
         let connected = Phase::Connected(attempt("exit", UpPhase::ConnectionEstablished));
         assert!(!side_probe_takes_slot(&connected, &[], switching, Some(&old)));
         assert!(side_probe_takes_slot(&Phase::HoprRunning, &[], None, None));
