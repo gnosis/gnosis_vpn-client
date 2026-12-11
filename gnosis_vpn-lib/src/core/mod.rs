@@ -2408,22 +2408,8 @@ impl Core {
         if let Some(slot) = self.slot_probing(dest.key()) {
             return self.reprobe(dest, slot, results_sender);
         }
-        // A connection keeps its own probe; the user gets one more beside it.
-        let slot = match self.phase {
-            Phase::Connected(_) => ProbeSlot::Side,
-            _ => ProbeSlot::Connection,
-        };
-        if slot == ProbeSlot::Connection
-            && let Some(in_use) = self
-                .probe
-                .as_ref()
-                .map(Probe::destination)
-                .filter(|probed| self.probe_in_use(probed))
-        {
-            return ipc::ProbeResponse::InUse {
-                destination: command::destination(in_use),
-            };
-        }
+        let held = self.probe.as_ref().map(Probe::destination);
+        let slot = new_probe_slot(&self.phase, &self.ongoing_disconnections, self.target_key(), held);
         match self.start_probe(&dest, true, slot, results_sender) {
             Some(previous) => ipc::ProbeResponse::Replaced {
                 destination: command::destination(&dest),
@@ -3847,6 +3833,22 @@ fn probe_in_use(
     connection || unregistering || awaited
 }
 
+/// A connection, reconnect or unregister keeps its own probe; the user gets one more beside it.
+fn new_probe_slot(
+    phase: &Phase,
+    disconnecting: &[connection::down::Down],
+    target: Option<ExitKey>,
+    held: Option<&Destination>,
+) -> ProbeSlot {
+    let has_connection = matches!(phase, Phase::Connected(_) | Phase::Connecting(_));
+    let held_in_use = held.is_some_and(|h| probe_in_use(phase, disconnecting, target, h));
+    if has_connection || held_in_use {
+        ProbeSlot::Side
+    } else {
+        ProbeSlot::Connection
+    }
+}
+
 /// Same busy rule as the StartProbe wait, or a switch past ClosingBridge opens a second probe of its target.
 fn side_probe_takes_slot(
     phase: &Phase,
@@ -4987,6 +4989,26 @@ mod tests {
             &[disconnection(&other)],
             &probed
         ));
+    }
+
+    #[test]
+    fn a_new_probe_goes_beside_a_connection_reconnect_or_unregister() {
+        let held = destination("exit");
+        let reconnecting_target = Some(held.key());
+        assert_eq!(
+            new_probe_slot(&Phase::HoprRunning, &[], reconnecting_target, Some(&held)),
+            ProbeSlot::Side
+        );
+        assert_eq!(
+            new_probe_slot(&Phase::HoprRunning, &[disconnection(&held)], None, Some(&held)),
+            ProbeSlot::Side
+        );
+        let connecting = Phase::Connecting(attempt("exit", UpPhase::RegisterWg));
+        assert_eq!(new_probe_slot(&connecting, &[], None, None), ProbeSlot::Side);
+        assert_eq!(
+            new_probe_slot(&Phase::HoprRunning, &[], None, Some(&held)),
+            ProbeSlot::Connection
+        );
     }
 
     #[test]
