@@ -1,6 +1,5 @@
 //! One long-lived bridge session per daemon, probed for version, latency and load; connections register over it.
 use backon::{BackoffBuilder, ExponentialBuilder};
-use edgli::FlowControlConfig;
 use edgli::hopr_lib::HoprSessionClientConfig;
 use edgli::hopr_lib::exports::transport::{SessionCapabilities, SessionCapability};
 use rand::prelude::*;
@@ -656,8 +655,6 @@ impl ProbeSession {
             return_path: destination.routing,
             max_surbs_per_data_packet: surb.max_surbs_per_data_packet,
             surb_management: surb.management,
-            // A no-op unless the capabilities include retransmission.
-            flow_control: Some(FlowControlConfig::robust()),
             ..Default::default()
         };
         let cfg = if pix_enabled {

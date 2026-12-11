@@ -2,7 +2,6 @@
 //! It handles all state transitions and forwards transition events though its channel.
 //! This allows keeping the source of truth for data in `core` and avoiding structs duplication.
 use backon::Retryable;
-use edgli::FlowControlConfig;
 use edgli::hopr_lib::HoprSessionClientConfig;
 use tokio::sync::mpsc;
 
@@ -121,8 +120,6 @@ async fn open_bridge_session(
         return_path: down.destination.routing,
         max_surbs_per_data_packet: 1,
         surb_management: None,
-        // Robust tail-tolerance profile for the down-direction data session.
-        flow_control: Some(FlowControlConfig::robust()),
         ..Default::default()
     };
     let cfg = if options.pix.bridge.enabled {
