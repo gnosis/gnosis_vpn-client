@@ -82,8 +82,8 @@ fn summary_lines(status: &ipc::Status) -> String {
     if let Some(id) = waiting_target(status) {
         out.push_str(&format!("Waiting to connect to {id}\n"));
     }
-    if let Some(line) = connection_line(&status.connection) {
-        out.push_str(&format!("{line}\n"));
+    if status.connection != ipc::Connection::Disconnected {
+        out.push_str(&format!("{}\n", status.connection));
     }
     if !status.disconnecting.is_empty() {
         let ids: Vec<&ipc::DestinationId> = status.disconnecting.iter().map(|d| &d.destination).collect();
@@ -108,16 +108,6 @@ fn waiting_target(status: &ipc::Status) -> Option<&ipc::DestinationId> {
     let target = status.target.as_ref()?;
     let is_active = status.connection.destination() == Some(target);
     (!is_active).then_some(target)
-}
-
-fn connection_line(connection: &ipc::Connection) -> Option<String> {
-    let (verb, destination, since) = match connection {
-        ipc::Connection::Disconnected => return None,
-        ipc::Connection::Connecting { destination, since, .. } => ("Connecting to", destination, since),
-        ipc::Connection::Reconnecting { destination, since, .. } => ("Reconnecting to", destination, since),
-        ipc::Connection::Connected { destination, since, .. } => ("Connected to", destination, since),
-    };
-    Some(format!("{verb} {destination} (since {})", ipc::elapsed(since)))
 }
 
 fn destination_line(
@@ -383,6 +373,21 @@ mod tests {
         );
         assert!(lines.iter().all(|l| l.ends_with(" ago)")), "{out}");
         assert!(out.contains("Connected to berlin (since"), "{out}");
+    }
+
+    #[test]
+    fn the_overview_shows_the_connect_phase() {
+        let mut status = status();
+        status.connection = ipc::Connection::Connecting {
+            destination: "berlin".into(),
+            since: SystemTime::now(),
+            phase: ipc::ConnectPhase::EstablishWgTunnel,
+            step: ipc::ConnectStep::OpeningTunnel,
+            issue: None,
+            pix: None,
+        };
+        let out = overview(&status);
+        assert!(out.contains("phase Establishing WireGuard tunnel"), "{out}");
     }
 
     #[test]
