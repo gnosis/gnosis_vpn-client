@@ -46,7 +46,7 @@ fn a_request_travels_in_a_versioned_envelope() {
     };
     round_trips(
         &envelope,
-        json!({"protocol": 9, "request": {"type": "connect", "destination": "berlin"}}),
+        json!({"protocol": 10, "request": {"type": "connect", "destination": "berlin"}}),
     );
 }
 
@@ -115,6 +115,33 @@ fn a_connect_refused_for_another_vpn_names_its_interfaces() {
         &response,
         json!({"type": "connect", "data": {"type": "other_vpn_active", "interfaces": ["tailscale0"]}}),
     );
+}
+
+#[test]
+fn a_connect_waiting_for_its_probe_names_the_phase() {
+    let response = Response::Connect(ConnectResponse::WaitingToConnect {
+        destination: Box::new(destination()),
+        route_health: RouteHealthState::CheckFailed {
+            error: "versions check failed".to_string(),
+        },
+    });
+    let value = serde_json::to_value(&response).expect("serializes");
+    assert_eq!(value["data"]["type"], "waiting_to_connect");
+    assert_eq!(
+        value["data"]["route_health"],
+        json!({"type": "check_failed", "error": "versions check failed"})
+    );
+}
+
+#[test]
+fn a_connect_refused_names_the_phase() {
+    let response = Response::Connect(ConnectResponse::UnableToConnect {
+        destination: Box::new(destination()),
+        route_health: RouteHealthState::NotAllowed,
+    });
+    let value = serde_json::to_value(&response).expect("serializes");
+    assert_eq!(value["data"]["type"], "unable_to_connect");
+    assert_eq!(value["data"]["route_health"], json!({"type": "not_allowed"}));
 }
 
 #[test]
@@ -251,7 +278,7 @@ fn exit_traffic_funds_carry_only_stake_and_bytes() {
 #[test]
 fn status_carries_the_pix_price() {
     let json = json!({"run_mode": {"type": "not_running"}, "destinations": [], "target": null,
-        "connection": {"type": "disconnected"}, "disconnecting": [], "probe": null, "pix_chunk_bytes": null,
+        "connection": {"type": "disconnected"}, "disconnecting": [], "probes": [], "pix_chunk_bytes": null,
         "pix_price_per_byte": "9", "recent": [], "mode": {"type": "normal"},
         "bootstrap_available": false, "other_vpns": ["tailscale0"]});
     let parsed: Status = serde_json::from_value(json.clone()).expect("parse");
@@ -356,12 +383,10 @@ fn nerd_stats_carry_tagged_strategy_health_and_optional_counters() {
 #[test]
 fn an_incompatible_exit_names_its_api_labels() {
     round_trips(
-        &RouteHealthState::Unrecoverable {
-            reason: UnrecoverableReason::IncompatibleApiVersion {
-                offered: vec![ApiVersion::new(2)],
-            },
+        &RouteHealthState::Incompatible {
+            offered: vec![ApiVersion::new(2)],
         },
-        json!({"type": "unrecoverable", "reason": {"type": "incompatible_api_version", "offered": ["v2"]}}),
+        json!({"type": "incompatible", "offered": ["v2"]}),
     );
 }
 

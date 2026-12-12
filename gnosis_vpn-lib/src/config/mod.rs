@@ -87,7 +87,7 @@ impl Config {
             target: target.map(Into::into),
             connection: gnosis_vpn_ipc::Connection::Disconnected,
             disconnecting: vec![],
-            probe: None,
+            probes: vec![],
             pix_chunk_bytes: None,
             pix_price_per_byte: crate::wire::wxhopr(self.pix_strategy.price_per_byte),
             recent: vec![],
@@ -124,6 +124,11 @@ pub enum Error {
     CowswapPurchaseLineTooLow,
     #[error("cowswap.{0}.order_validity must be at least 2 minutes")]
     CowswapValidityTooShort(&'static str),
+    #[error("connection.surb_balancing.{tier}: {source}")]
+    InvalidSurbBalancing {
+        tier: &'static str,
+        source: crate::connection::options::SurbConfigError,
+    },
     #[error("Error in hopr-lib: {0}")]
     HoprGeneral(#[from] GeneralError),
     #[error(

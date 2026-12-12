@@ -1203,6 +1203,17 @@ impl TryFrom<Config> for config::Config {
         if ramp.interval.is_zero() || ramp.duration.is_zero() {
             return Err(config::Error::SurbRampZero);
         }
+        // Sessions open long after startup, so a bad tier must fail the load, not the first connect or probe.
+        let surb = &connection.surb_balancing;
+        let tiers = [
+            ("ping", &surb.ping),
+            ("main", &surb.main),
+            ("bridge", &surb.bridge),
+            ("relayer", &surb.relayer),
+        ];
+        for (tier, opts) in tiers {
+            options::surb_config_for(opts).map_err(|source| config::Error::InvalidSurbBalancing { tier, source })?;
+        }
         let default_targets = DefaultTargets {
             gnosis_vpn_server: default_gnosis_vpn_server,
             wireguard_server: default_wireguard_server,
@@ -2578,6 +2589,29 @@ address = "0xD9c11f07BfBC1914877d7395459223aFF9Dc2739"
             .expect("a valid SURB configuration");
         assert!(surb.management.is_some());
         assert_eq!(surb.max_surbs_per_data_packet, 1);
+    }
+
+    #[test]
+    fn a_surb_tier_that_cannot_open_a_session_fails_the_load() {
+        let cfg = parse(
+            r#####"
+version = 7
+
+[destinations.Germany]
+address = "0xD9c11f07BfBC1914877d7395459223aFF9Dc2739"
+
+[connection.surb_balancing.bridge]
+buffer = "1 B"
+"#####,
+        );
+        let result: Result<crate::config::Config, _> = cfg.try_into();
+        assert!(
+            matches!(
+                result,
+                Err(crate::config::Error::InvalidSurbBalancing { tier: "bridge", .. })
+            ),
+            "{result:?}"
+        );
     }
 
     #[test]
