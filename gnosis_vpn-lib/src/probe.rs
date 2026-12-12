@@ -1,13 +1,15 @@
-//! One long-lived bridge session per daemon, probed for version, latency and load; connections register over it.
+//! Long-lived bridge sessions probed for version, latency and load; connections register over them.
 use backon::{BackoffBuilder, ExponentialBuilder};
 use edgli::hopr_lib::HoprSessionClientConfig;
 use edgli::hopr_lib::exports::transport::{SessionCapabilities, SessionCapability};
+use parking_lot::Mutex;
 use rand::prelude::*;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time;
 use tokio_util::sync::CancellationToken;
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::connection::destination::{Destination, ExitKey};
@@ -20,15 +22,16 @@ use crate::gvpn_client;
 use crate::hopr::types::SessionClientMetadata;
 use crate::hopr::{Hopr, HoprError};
 
-pub use gnosis_vpn_ipc::{ApiVersion, ExitVersions, Health, LoadAvg, ProbeState, ProbeView, Slots};
+pub use gnosis_vpn_ipc::{ApiVersion, ExitVersions, Health, LoadAvg, ProbeState, ProbeView, RouteHealthState, Slots};
 
 const REOPEN_AFTER_FAILURES: u32 = 3;
-/// Roughly 40 s over `REOPEN_BACKOFF`; past that a waiting target is better off in a fresh worker.
+/// Roughly 40 s over `REOPEN_BACKOFF`; a user probe of an exit that never opens is not worth holding the worker for.
 const OPEN_RETRIES: usize = 4;
 /// Paces session opens against an exit that never got ready, so a dead exit cannot hot-loop opens.
+const REOPEN_BACKOFF_MAX: Duration = Duration::from_secs(60);
 const REOPEN_BACKOFF: ExponentialBuilder = ExponentialBuilder::new()
     .with_min_delay(Duration::from_secs(5))
-    .with_max_delay(Duration::from_secs(60))
+    .with_max_delay(REOPEN_BACKOFF_MAX)
     .with_factor(1.5)
     .without_max_times();
 /// Gap between retries of an initial check, whose own interval is far too long to wait out.
@@ -90,11 +93,7 @@ pub(crate) enum Event {
     OpenFailed {
         error: String,
     },
-    /// The probe can never open a session with this config; retrying would loop forever.
-    OpenAborted {
-        error: String,
-    },
-    /// Every open attempt failed; a target waiting on this probe has to be told rather than left hanging.
+    /// Every open attempt of a `Bounded` probe failed.
     OpenGaveUp {
         error: String,
     },
@@ -119,10 +118,18 @@ pub(crate) enum Event {
     },
 }
 
+/// How long a probe keeps trying to open its session.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum OpenRetries {
+    /// A user probe gives up after `OPEN_RETRIES`.
+    Bounded,
+    /// A connection's probe keeps reopening: only the user's disconnect ends a connection.
+    Unbounded,
+}
+
 /// What Core knows about a probe that its task cannot derive itself.
 pub(crate) struct Start {
-    /// `probe <id>` asked for it; a probe opened on the way into a connection did not.
-    pub(crate) requested: bool,
+    pub(crate) open_retries: OpenRetries,
     /// A quick check of this exit is in flight; adopt its session instead of opening a second one.
     pub(crate) adopt_quick_session: bool,
 }
@@ -130,7 +137,6 @@ pub(crate) struct Start {
 pub(crate) struct Probe {
     destination: Destination,
     generation: u64,
-    requested: bool,
     state: ProbeState,
     session: Option<SessionClientMetadata>,
     since: Option<SystemTime>,
@@ -143,6 +149,10 @@ pub(crate) struct Probe {
     cancel: CancellationToken,
     /// Present while the task waits for an in-flight quick check's session.
     adoption: Option<oneshot::Sender<Option<ProbeSession>>>,
+    /// The task's open session, shared so `degrade` can take it over.
+    open_session: Arc<Mutex<Option<ProbeSession>>>,
+    /// Read by the task before each give-up, so a user probe taken over by a connection stops giving up.
+    retries_unbounded: Arc<AtomicBool>,
 }
 
 impl Probe {
@@ -167,15 +177,23 @@ impl Probe {
             }
             false => (None, None),
         };
+        let open_session = Arc::new(Mutex::new(None));
+        let retries_unbounded = Arc::new(AtomicBool::new(start.open_retries == OpenRetries::Unbounded));
+        let task = Task {
+            hopr,
+            destination,
+            options,
+            generation,
+            sender,
+            retries_unbounded: retries_unbounded.clone(),
+            open_session: open_session.clone(),
+        };
         tokio::spawn(async move {
-            task_cancel
-                .run_until_cancelled(run_probe(hopr, destination, options, generation, sender, adopt))
-                .await;
+            task_cancel.run_until_cancelled(run_probe(task, adopt)).await;
         });
         Self {
             destination: dest.clone(),
             generation,
-            requested: start.requested,
             state: ProbeState::Opening,
             session: None,
             since: None,
@@ -187,7 +205,21 @@ impl Probe {
             last_error: None,
             cancel,
             adoption,
+            open_session,
+            retries_unbounded,
         }
+    }
+
+    /// A connection that takes over this probe must never lose it to a give-up.
+    pub(crate) fn keep_reopening(&self) {
+        self.retries_unbounded.store(true, Ordering::Relaxed);
+    }
+
+    /// Stops the checks and hands over the open session, if any, for a last exchange like the unregister.
+    pub(crate) fn degrade(self) -> Option<ProbeSession> {
+        self.cancel.cancel();
+        // A session the task was about to close is gone; the caller then opens its own.
+        self.open_session.lock().take()
     }
 
     /// Hands a finished quick check's session to the waiting task; `None` tells it to open its own.
@@ -213,18 +245,32 @@ impl Probe {
         self.generation
     }
 
-    pub(crate) fn is_requested(&self) -> bool {
-        self.requested
-    }
-
-    /// An explicit `probe <id>` takes over the probe `connect` opened, so it outlives the target.
-    pub(crate) fn mark_requested(&mut self) {
-        self.requested = true;
-    }
-
     /// The session once every check has passed on it; what a connection may register over.
     pub(crate) fn last_error(&self) -> Option<&str> {
         self.last_error.as_deref()
+    }
+
+    /// The route-health phases a probe decides; the route ones above them are Core's.
+    pub(crate) fn phase(&self) -> RouteHealthState {
+        // Before the Ready gate: an exit without our API version also fails the versioned ping and load checks.
+        if let Some(versions) = &self.versions
+            && select_api_version(&versions.api).is_none()
+        {
+            return RouteHealthState::Incompatible {
+                offered: versions.api.clone(),
+            };
+        }
+        // A ready probe tolerates a few failed checks before it reopens, so only a probe without one reports failure.
+        let (ProbeState::Ready, Some(load)) = (&self.state, &self.load) else {
+            return match &self.last_error {
+                Some(error) => RouteHealthState::CheckFailed { error: error.clone() },
+                None => RouteHealthState::Probing,
+            };
+        };
+        if load.slots.available == 0 {
+            return RouteHealthState::Full;
+        }
+        RouteHealthState::Ready
     }
 
     pub(crate) fn ready_session(&self) -> Option<&SessionClientMetadata> {
@@ -251,7 +297,7 @@ impl Probe {
                 self.load = None;
                 self.consecutive_failures = 0;
             }
-            Event::OpenFailed { error } | Event::OpenAborted { error } | Event::OpenGaveUp { error } => {
+            Event::OpenFailed { error } | Event::OpenGaveUp { error } => {
                 self.state = ProbeState::Opening;
                 self.last_error = Some(error);
             }
@@ -314,14 +360,27 @@ impl Drop for Probe {
     }
 }
 
-async fn run_probe(
+/// What the probe task owns; `open_session` is shared with its `Probe`.
+struct Task {
     hopr: Arc<Hopr>,
     destination: Destination,
     options: Options,
     generation: u64,
     sender: mpsc::Sender<Results>,
-    adopt: Option<oneshot::Receiver<Option<ProbeSession>>>,
-) {
+    retries_unbounded: Arc<AtomicBool>,
+    open_session: Arc<Mutex<Option<ProbeSession>>>,
+}
+
+async fn run_probe(task: Task, adopt: Option<oneshot::Receiver<Option<ProbeSession>>>) {
+    let Task {
+        hopr,
+        destination,
+        options,
+        generation,
+        sender,
+        retries_unbounded,
+        open_session,
+    } = task;
     let send = |event: Event| {
         let sender = sender.clone();
         async move {
@@ -332,8 +391,9 @@ async fn run_probe(
     let surb = match surb_config_for(&options.surb_balancing.bridge) {
         Ok(surb) => surb,
         Err(err) => {
+            // Config load rejects bad SURB settings, so this only guards the invariant.
             tracing::error!(%destination, %err, "probe cannot open a session with this surb config");
-            send(Event::OpenAborted { error: err.to_string() }).await;
+            send(Event::OpenGaveUp { error: err.to_string() }).await;
             return;
         }
     };
@@ -349,20 +409,26 @@ async fn run_probe(
                 tracing::info!(%destination, "probe adopted the quick check's session");
                 session
             }
-            None => match open_session(hopr.clone(), &destination, &options, &surb, &send).await {
-                Some(session) => session,
-                None => return,
-            },
+            None => {
+                match open_session_with_retries(hopr.clone(), &destination, &options, &surb, &retries_unbounded, &send)
+                    .await
+                {
+                    Some(session) => session,
+                    None => return,
+                }
+            }
         };
+        let meta = session.meta.clone();
+        *open_session.lock() = Some(session);
         send(Event::Opened {
-            session: session.meta.clone(),
+            session: meta.clone(),
             since: SystemTime::now(),
         })
         .await;
 
         let checker = Checker {
             client: reqwest::Client::new(),
-            bound_host: session.meta.bound_host,
+            bound_host: meta.bound_host,
             timeout: options.timeouts.http,
             sender: sender.clone(),
             generation,
@@ -370,7 +436,10 @@ async fn run_probe(
         let broken = checker.run_until_broken(&options.health_check_intervals).await;
         tracing::warn!(%destination, error = %broken.error, "probe session broken - reopening");
         send(Event::Reopening { error: broken.error }).await;
-        session.close().await;
+        let broken_session = open_session.lock().take();
+        if let Some(session) = broken_session {
+            session.close().await;
+        }
 
         // A session that was ready broke on a transient fault: reopen at once.
         if broken.was_ready {
@@ -384,19 +453,21 @@ async fn run_probe(
     }
 }
 
-/// Opens a bridge session with growing backoff; `None` once `OPEN_RETRIES` ran out, reported as `OpenGaveUp`.
-async fn open_session<F, Fut>(
+/// Opens a bridge session with growing backoff; a bounded probe returns `None` once `OPEN_RETRIES` ran out, reported as `OpenGaveUp`.
+async fn open_session_with_retries<F, Fut>(
     hopr: Arc<Hopr>,
     destination: &Destination,
     options: &Options,
     surb: &SurbParams,
+    retries_unbounded: &AtomicBool,
     send: &F,
 ) -> Option<ProbeSession>
 where
     F: Fn(Event) -> Fut,
     Fut: Future<Output = ()>,
 {
-    let mut delays = REOPEN_BACKOFF.with_max_times(OPEN_RETRIES).build();
+    let mut delays = REOPEN_BACKOFF.build();
+    let mut failures = 0;
     loop {
         let err = match ProbeSession::open(
             hopr.clone(),
@@ -411,11 +482,14 @@ where
             Ok(session) => return Some(session),
             Err(err) => err.to_string(),
         };
-        let Some(delay) = delays.next() else {
+        failures += 1;
+        let gives_up = failures > OPEN_RETRIES && !retries_unbounded.load(Ordering::Relaxed);
+        if gives_up {
             tracing::error!(%destination, %err, retries = OPEN_RETRIES, "opening probe session kept failing - giving up");
             send(Event::OpenGaveUp { error: err }).await;
             return None;
-        };
+        }
+        let delay = delays.next().unwrap_or(REOPEN_BACKOFF_MAX);
         tracing::warn!(%destination, %err, ?delay, "opening probe session failed - retrying");
         send(Event::OpenFailed { error: err }).await;
         time::sleep(delay).await;
@@ -653,7 +727,11 @@ impl ProbeSession {
         })
     }
 
-    async fn close(mut self) {
+    pub(crate) fn meta(&self) -> &SessionClientMetadata {
+        &self.meta
+    }
+
+    pub(crate) async fn close(mut self) {
         close_probe_session(&self.hopr, &self.meta).await;
         self.closed = true;
     }
@@ -681,8 +759,40 @@ async fn close_probe_session(hopr: &Hopr, session: &SessionClientMetadata) {
 }
 
 #[cfg(test)]
+impl Probe {
+    /// A probe whose task is a no-op, so `apply` can be driven by hand.
+    pub(crate) fn without_task(destination: Destination, generation: u64) -> Self {
+        Probe {
+            destination,
+            generation,
+            state: ProbeState::Opening,
+            session: None,
+            since: None,
+            versions: None,
+            ping_rtt: None,
+            load: None,
+            checked_at: None,
+            consecutive_failures: 0,
+            last_error: None,
+            cancel: CancellationToken::new(),
+            adoption: None,
+            open_session: Arc::new(Mutex::new(None)),
+            retries_unbounded: Arc::new(AtomicBool::new(false)),
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_taken_over_probe_keeps_reopening() {
+        let probe = Probe::without_task(destination(), 1);
+        assert!(!probe.retries_unbounded.load(Ordering::Relaxed));
+        probe.keep_reopening();
+        assert!(probe.retries_unbounded.load(Ordering::Relaxed));
+    }
     use crate::connection::destination::{Address, DestinationSource, HopRouting};
 
     fn destination() -> Destination {
@@ -738,24 +848,8 @@ mod tests {
         }
     }
 
-    /// A probe whose task is a no-op, so `apply` can be driven by hand.
     fn probe() -> Probe {
-        Probe {
-            destination: destination(),
-            generation: 1,
-            requested: true,
-            state: ProbeState::Opening,
-            session: None,
-            since: None,
-            versions: None,
-            ping_rtt: None,
-            load: None,
-            checked_at: None,
-            consecutive_failures: 0,
-            last_error: None,
-            cancel: CancellationToken::new(),
-            adoption: None,
-        }
+        Probe::without_task(destination(), 1)
     }
 
     fn opened() -> Probe {
@@ -769,6 +863,98 @@ mod tests {
 
     fn now() -> SystemTime {
         SystemTime::UNIX_EPOCH
+    }
+
+    fn ready() -> Probe {
+        let mut p = opened();
+        p.apply(Event::Version {
+            checked_at: now(),
+            versions: versions(),
+        });
+        p.apply(Event::Ping {
+            checked_at: now(),
+            rtt: Duration::from_millis(50),
+        });
+        p.apply(Event::Load {
+            checked_at: now(),
+            health: health(),
+        });
+        p
+    }
+
+    #[test]
+    fn phase_is_probing_until_every_check_passed() {
+        let mut p = opened();
+        assert_eq!(p.phase(), RouteHealthState::Probing);
+        p.apply(Event::Version {
+            checked_at: now(),
+            versions: versions(),
+        });
+        assert_eq!(p.phase(), RouteHealthState::Probing);
+        assert_eq!(ready().phase(), RouteHealthState::Ready);
+    }
+
+    #[test]
+    fn phase_stays_ready_through_a_failed_check_until_the_probe_reopens() {
+        let mut p = ready();
+        p.apply(Event::Failed {
+            check: Check::Version,
+            error: "timed out".to_string(),
+        });
+        assert_eq!(p.phase(), RouteHealthState::Ready);
+        p.apply(Event::Reopening {
+            error: "too many failed checks".to_string(),
+        });
+        assert!(matches!(p.phase(), RouteHealthState::CheckFailed { .. }));
+    }
+
+    #[test]
+    fn phase_fails_while_no_session_opens() {
+        let mut p = probe();
+        assert_eq!(p.phase(), RouteHealthState::Probing);
+        p.apply(Event::OpenFailed {
+            error: "no path".to_string(),
+        });
+        assert!(matches!(p.phase(), RouteHealthState::CheckFailed { .. }));
+    }
+
+    #[test]
+    fn an_exit_without_our_api_version_is_incompatible_before_the_versioned_checks_pass() {
+        let mut p = opened();
+        p.apply(Event::Version {
+            checked_at: now(),
+            versions: ExitVersions {
+                api: vec![ApiVersion::new(2)],
+                server: None,
+            },
+        });
+        p.apply(Event::Failed {
+            check: Check::Ping,
+            error: "404".to_string(),
+        });
+        assert!(matches!(p.phase(), RouteHealthState::Incompatible { .. }));
+    }
+
+    #[test]
+    fn a_ready_probe_reports_a_full_or_incompatible_exit() {
+        let mut full = ready();
+        let mut health = health();
+        health.slots.available = 0;
+        full.apply(Event::Load {
+            checked_at: now(),
+            health,
+        });
+        assert_eq!(full.phase(), RouteHealthState::Full);
+
+        let mut incompatible = ready();
+        incompatible.apply(Event::Version {
+            checked_at: now(),
+            versions: ExitVersions {
+                api: vec![ApiVersion::new(99)],
+                server: None,
+            },
+        });
+        assert!(matches!(incompatible.phase(), RouteHealthState::Incompatible { .. }));
     }
 
     #[test]

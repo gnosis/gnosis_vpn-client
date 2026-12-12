@@ -374,7 +374,7 @@ impl Default for PixOptions {
 }
 
 #[derive(Debug, Error)]
-pub(crate) enum SurbConfigError {
+pub enum SurbConfigError {
     #[error("Response buffer byte size too small")]
     ResponseBufferTooSmall,
     #[error("Max SURB upstream bandwidth cannot be zero")]

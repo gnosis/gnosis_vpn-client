@@ -533,30 +533,23 @@ impl Display for RouteHealthView {
 impl Display for RouteHealthState {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
-            RouteHealthState::Unrecoverable { reason } => write!(f, "Unrecoverable: {reason}"),
-            RouteHealthState::NotRoutable => write!(f, "Not routable - no path in the network graph"),
-            RouteHealthState::Routable => write!(f, "Routable"),
-        }
-    }
-}
-
-impl Display for UnrecoverableReason {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        match self {
-            UnrecoverableReason::NotAllowed => write!(
+            RouteHealthState::NotAllowed => write!(
                 f,
-                "routing mode not allowed; use --allow-insecure for 0-hop or --allow-experimental for 2+ hops"
+                "Not allowed - use --allow-insecure for 0-hop or --allow-experimental for 2+ hops"
             ),
-            UnrecoverableReason::IncompatibleApiVersion { offered } => {
+            RouteHealthState::NoRoute => write!(f, "No route - no path in the network graph"),
+            RouteHealthState::Routable => write!(f, "Routable - no probe yet"),
+            RouteHealthState::Probing => write!(f, "Probing - waiting for the first checks"),
+            RouteHealthState::CheckFailed { error } => write!(f, "Check failed: {error}"),
+            RouteHealthState::Incompatible { offered } => {
                 let offered = offered.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(", ");
                 write!(
                     f,
-                    "exit server offers no compatible API version (server offers: {offered})"
+                    "Incompatible - exit offers no supported API version (offers: {offered})"
                 )
             }
-            UnrecoverableReason::CannotOpenSession { error } => {
-                write!(f, "cannot open a session with this connection config: {error}")
-            }
+            RouteHealthState::Full => write!(f, "Full - exit has no free slot"),
+            RouteHealthState::Ready => write!(f, "Ready"),
         }
     }
 }

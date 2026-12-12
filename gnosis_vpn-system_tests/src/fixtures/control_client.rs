@@ -1,8 +1,8 @@
 use gnosis_vpn_ipc::{
     self as ipc, Balance, Balances, CallError, ConnectIssue, ConnectResponse, Connection, Destination, DestinationId,
     DestinationSource, DestinationStatus, DisconnectResponse, FundingLevel, NerdStats, PixChunkStats, PixCounters,
-    PixPhase, QuickProbeCheck, QuickProbeResponse, QuickProbeState, Request, Response, RouteHealthState, RunMode,
-    StartClientResponse, Status, StopClientResponse,
+    PixPhase, QuickProbeCheck, QuickProbeResponse, QuickProbeState, Request, Response, RunMode, StartClientResponse,
+    Status, StopClientResponse,
 };
 use std::{
     path::PathBuf,
@@ -549,10 +549,7 @@ impl DestinationReadiness {
         let mut not_ready = Vec::new();
 
         for state in states {
-            let is_routable = state
-                .route_health
-                .as_ref()
-                .is_some_and(|rh| matches!(rh.state, RouteHealthState::Routable));
+            let is_routable = state.route_health.as_ref().is_some_and(|rh| rh.state.has_route());
             let percent_of_best = state.route_health.and_then(|rh| rh.percent_of_best);
             match percent_of_best {
                 Some(percent_of_best) if is_routable => ready.push(RankedDestination {
