@@ -146,6 +146,17 @@ impl RouteHealth {
         });
     }
 
+    /// An ended live probe's checks become the exit's quick-probe result; an in-flight quick check keeps them as its `last`.
+    pub(crate) fn keep_probe_check(&mut self, check: QuickProbeCheck) {
+        self.quick_probe = Some(match self.quick_probe.take() {
+            Some(QuickProbeState::Checking { since, .. }) => QuickProbeState::Checking {
+                since,
+                last: Some(check),
+            },
+            _ => QuickProbeState::Checked(check),
+        });
+    }
+
     pub(crate) fn last_error(&self) -> Option<&str> {
         self.last_error.as_deref()
     }
@@ -413,6 +424,44 @@ mod tests {
         assert_eq!(last.status_rtt, Duration::from_millis(120));
         assert_eq!(last.checked_at, now);
         assert_eq!(last.load.slots.available, 9);
+    }
+
+    fn probe_check(at: SystemTime) -> QuickProbeCheck {
+        let found = outcome(&["v1"]);
+        QuickProbeCheck {
+            checked_at: at,
+            versions: found.versions,
+            api_version: found.api_version,
+            load: found.health,
+            status_rtt: Duration::from_millis(50),
+        }
+    }
+
+    #[test]
+    fn an_ended_probes_check_replaces_the_quick_result() {
+        let now = SystemTime::now();
+        let mut rh = RouteHealth::new(&destination(1), false, false);
+        rh.apply_quick_probe(&Err("boom".to_string()), now);
+
+        rh.keep_probe_check(probe_check(now));
+
+        assert!(
+            matches!(rh.quick_probe(), Some(QuickProbeState::Checked(check)) if check.status_rtt == Duration::from_millis(50))
+        );
+    }
+
+    #[test]
+    fn an_ended_probes_check_leaves_an_in_flight_quick_check_running() {
+        let now = SystemTime::now();
+        let mut rh = RouteHealth::new(&destination(1), false, false);
+        assert!(rh.start_quick_probe(now));
+
+        rh.keep_probe_check(probe_check(now));
+
+        assert!(rh.is_quick_probing(), "the quick check still owns the exit");
+        assert!(
+            matches!(rh.quick_probe(), Some(QuickProbeState::Checking { last: Some(check), .. }) if check.status_rtt == Duration::from_millis(50))
+        );
     }
 
     // The tag flattens into the check only because it is a newtype variant over a struct.

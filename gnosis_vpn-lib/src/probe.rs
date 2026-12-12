@@ -22,6 +22,7 @@ use crate::gvpn_client;
 use crate::hopr::types::SessionClientMetadata;
 use crate::hopr::{Hopr, HoprError};
 
+use gnosis_vpn_ipc::QuickProbeCheck;
 pub use gnosis_vpn_ipc::{ApiVersion, ExitVersions, Health, LoadAvg, ProbeState, ProbeView, RouteHealthState, Slots};
 
 const REOPEN_AFTER_FAILURES: u32 = 3;
@@ -335,6 +336,22 @@ impl Probe {
             tracing::info!(destination = %self.destination, "probe ready");
             self.state = ProbeState::Ready;
         }
+    }
+
+    /// The checks in quick-probe form, ping RTT standing in for the status RTT; None until each check reported once.
+    pub(crate) fn last_check(&self) -> Option<QuickProbeCheck> {
+        let (Some(checked_at), Some(versions), Some(ping_rtt), Some(load)) =
+            (self.checked_at, &self.versions, self.ping_rtt, &self.load)
+        else {
+            return None;
+        };
+        Some(QuickProbeCheck {
+            checked_at,
+            versions: versions.clone(),
+            api_version: select_api_version(&versions.api),
+            load: load.clone(),
+            status_rtt: ping_rtt,
+        })
     }
 
     pub(crate) fn view(&self) -> ProbeView {
@@ -880,6 +897,21 @@ mod tests {
             health: health(),
         });
         p
+    }
+
+    #[test]
+    fn last_check_needs_every_check_and_carries_the_ping_rtt() {
+        let mut p = opened();
+        p.apply(Event::Version {
+            checked_at: now(),
+            versions: versions(),
+        });
+        assert!(p.last_check().is_none(), "no ping or load yet");
+
+        let check = ready().last_check().expect("every check reported");
+        assert_eq!(check.status_rtt, Duration::from_millis(50));
+        assert_eq!(check.checked_at, now());
+        assert_eq!(check.api_version, Some(ApiVersion::new(1)));
     }
 
     #[test]

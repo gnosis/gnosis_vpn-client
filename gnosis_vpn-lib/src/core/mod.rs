@@ -753,7 +753,11 @@ impl Core {
                     }
 
                     WorkerCommand::Unprobe => {
-                        let response = match (self.user_probe.take(), &self.connection_probe) {
+                        let stopped = self.user_probe.take();
+                        if let Some(probe) = &stopped {
+                            self.keep_probe_check(probe);
+                        }
+                        let response = match (stopped, &self.connection_probe) {
                             (Some(probe), _) => {
                                 tracing::info!(destination = %probe.destination(), "stopping user probe");
                                 ipc::UnprobeResponse::Closing {
@@ -1421,6 +1425,7 @@ impl Core {
                 if user_gave_up && let probe::Event::OpenGaveUp { error } = &event {
                     if let Some(probe) = self.user_probe.take() {
                         tracing::error!(destination = %probe.destination(), %error, "user probe gave up opening a session - stopping it");
+                        self.keep_probe_check(&probe);
                         if let Some(rh) = self.route_healths.get_mut(&probe.key()) {
                             rh.with_error(error.clone());
                         }
@@ -1438,7 +1443,9 @@ impl Core {
                         generation,
                         "connection's probe gave up before its takeover - reopening it"
                     );
-                    self.connection_probe = None;
+                    if let Some(probe) = self.connection_probe.take() {
+                        self.keep_probe_check(&probe);
+                    }
                     self.act_on_target(results_sender);
                     return true;
                 }
@@ -2449,6 +2456,9 @@ impl Core {
             };
         }
         let previous = self.user_probe.take();
+        if let Some(previous) = &previous {
+            self.keep_probe_check(previous);
+        }
         self.user_probe = self.start_probe(&dest, OpenRetries::Bounded, results_sender);
         match previous {
             Some(previous) => ipc::ProbeResponse::Replaced {
@@ -2711,6 +2721,16 @@ impl Core {
         self.resume.as_ref().is_some_and(|r| r.destination.same_exit(dest))
     }
 
+    /// An ending probe's checks outlive it as the exit's quick-probe result, so status keeps showing them.
+    fn keep_probe_check(&mut self, probe: &Probe) {
+        let Some(check) = probe.last_check() else {
+            return;
+        };
+        if let Some(rh) = self.route_healths.get_mut(&probe.key()) {
+            rh.keep_probe_check(check);
+        }
+    }
+
     /// The probe session belonging to `conn`'s exit, ready or not.
     fn probe_session_for(&self, conn: &connection::up::Up) -> Option<&SessionClientMetadata> {
         self.connection_probe
@@ -2722,8 +2742,8 @@ impl Core {
     /// Keeps the target's exit probed: takes over a user probe of it, reopens a gone or (without a connection over it) moved one.
     fn ensure_connection_probe(&mut self, dest: &Destination, results_sender: &mpsc::Sender<Results>) {
         // A connection to another exit degraded its probe on disconnect; this one belonged to a target that never connected.
-        if self.connection_probe.as_ref().is_some_and(|p| p.key() != dest.key()) {
-            self.connection_probe = None;
+        if let Some(probe) = self.connection_probe.take_if(|p| p.key() != dest.key()) {
+            self.keep_probe_check(&probe);
         }
         if self.connection_probe.is_none() {
             self.connection_probe = self.user_probe.take_if(|p| p.key() == dest.key());
@@ -2746,6 +2766,9 @@ impl Core {
             .is_some_and(RouteHealth::is_routable);
         if !routable {
             return;
+        }
+        if let Some(stale) = self.connection_probe.take() {
+            self.keep_probe_check(&stale);
         }
         tracing::info!(destination = %dest, "opening the connection's probe");
         self.connection_probe = self.start_probe(dest, OpenRetries::Unbounded, results_sender);
@@ -3230,7 +3253,9 @@ impl Core {
                 _ => {}
             }
             // A connection degraded its probe on disconnect; one still here belonged to a target that never connected.
-            self.connection_probe = None;
+            if let Some(probe) = self.connection_probe.take() {
+                self.keep_probe_check(&probe);
+            }
             return;
         };
         let Some(dest) = self.config.destinations.by_connect_id(&target).cloned() else {
@@ -3297,10 +3322,11 @@ impl Core {
         self.responders.clear();
         self.phase = Phase::HoprRunning;
         // The unregister is the probe's last exchange, so it stops checking and hands its session over.
-        let reuse = self
-            .connection_probe
-            .take_if(|p| p.key() == conn.destination.key())
-            .and_then(Probe::degrade);
+        let degraded = self.connection_probe.take_if(|p| p.key() == conn.destination.key());
+        if let Some(probe) = &degraded {
+            self.keep_probe_check(probe);
+        }
+        let reuse = degraded.and_then(Probe::degrade);
         if let Ok(disconn) = conn.try_into() {
             self.spawn_disconnection_runner(&disconn, pump_tasks, reuse, results_sender);
         } else {
@@ -5906,6 +5932,156 @@ mod tests {
 
         assert!(core.connection_probe.is_none());
         assert!(core.user_probe.is_some(), "the user probe outlives the connection");
+    }
+
+    fn track_routable(core: &mut Core, dest: &Destination) {
+        let mut rh = tracker(dest);
+        rh.set_routable(true);
+        core.route_healths.insert(dest.key(), rh);
+    }
+
+    /// The RTT `ready_probe` pings with, so a kept check is told apart from a quick check's.
+    fn kept_probe_rtt(core: &Core, dest: &Destination) -> Option<Duration> {
+        match core.route_healths.get(&dest.key())?.quick_probe()? {
+            ipc::QuickProbeState::Checked(check) => Some(check.status_rtt),
+            _ => None,
+        }
+    }
+
+    const PROBE_RTT: Option<Duration> = Some(Duration::from_millis(50));
+
+    #[tokio::test]
+    async fn unprobe_keeps_the_user_probes_check() {
+        let TestCore { mut core, results, .. } = core_with_routable_exit().await;
+        let other = other_exit("other");
+        track_routable(&mut core, &other);
+        core.user_probe = Some(ready_probe(other.clone()));
+
+        unprobe_reply(&mut core, &results).await;
+
+        assert_eq!(kept_probe_rtt(&core, &other), PROBE_RTT);
+    }
+
+    #[tokio::test]
+    async fn a_user_probe_giving_up_keeps_its_earlier_check() {
+        let TestCore { mut core, results, .. } = core_with_routable_exit().await;
+        let other = other_exit("other");
+        track_routable(&mut core, &other);
+        core.user_probe = Some(ready_probe(other.clone()));
+        let gave_up = Results::Probe {
+            generation: 1,
+            event: probe::Event::OpenGaveUp {
+                error: "no path".to_string(),
+            },
+        };
+
+        core.on_results(gave_up, &results).await;
+
+        assert!(core.user_probe.is_none());
+        assert_eq!(kept_probe_rtt(&core, &other), PROBE_RTT);
+    }
+
+    #[tokio::test]
+    async fn a_probe_without_every_check_leaves_the_quick_result_alone() {
+        let TestCore { mut core, results, .. } = core_with_routable_exit().await;
+        let other = other_exit("other");
+        track_routable(&mut core, &other);
+        let rh = core.route_healths.get_mut(&other.key()).expect("tracked");
+        rh.apply_quick_probe(&quick_check(3), SystemTime::now());
+        core.user_probe = Some(Probe::without_task(other.clone(), 1));
+
+        unprobe_reply(&mut core, &results).await;
+
+        assert_eq!(kept_probe_rtt(&core, &other), Some(Duration::from_millis(100)));
+    }
+
+    #[tokio::test]
+    async fn a_connections_probe_giving_up_keeps_its_check() {
+        let TestCore { mut core, results, .. } = core_with_routable_exit().await;
+        core.target = Some("exit".into());
+        core.connection_probe = Some(ready_probe(destination("exit")));
+        let gave_up = Results::Probe {
+            generation: 1,
+            event: probe::Event::OpenGaveUp {
+                error: "no path".to_string(),
+            },
+        };
+
+        core.on_results(gave_up, &results).await;
+
+        assert_eq!(kept_probe_rtt(&core, &destination("exit")), PROBE_RTT);
+    }
+
+    #[tokio::test]
+    async fn a_target_change_keeps_the_dropped_probes_check() {
+        let TestCore { mut core, results, .. } = core_with_routable_exit().await;
+        core.phase = Phase::HoprRunning;
+        let old = other_exit("old");
+        track_routable(&mut core, &old);
+        core.connection_probe = Some(ready_probe(old.clone()));
+
+        core.ensure_connection_probe(&destination("exit"), &results);
+
+        assert_eq!(kept_probe_rtt(&core, &old), PROBE_RTT);
+    }
+
+    #[tokio::test]
+    async fn a_reopened_stale_probe_keeps_its_check() {
+        let TestCore { mut core, results, .. } = core_with_routable_exit().await;
+        core.phase = Phase::HoprRunning;
+        let mut moved = destination("exit");
+        moved.gnosis_vpn_server = "10.0.0.9:8000".parse().expect("socket address");
+        core.connection_probe = Some(ready_probe(moved));
+
+        core.ensure_connection_probe(&destination("exit"), &results);
+
+        assert!(core.connection_probe.is_none(), "no node in tests, so nothing reopens");
+        assert_eq!(kept_probe_rtt(&core, &destination("exit")), PROBE_RTT);
+    }
+
+    #[tokio::test]
+    async fn clearing_the_target_keeps_the_probes_check() {
+        let TestCore { mut core, results, .. } = core_with_routable_exit().await;
+        core.phase = Phase::HoprRunning;
+        core.connection_probe = Some(ready_probe(destination("exit")));
+
+        core.act_on_target(&results);
+
+        assert!(core.connection_probe.is_none());
+        assert_eq!(kept_probe_rtt(&core, &destination("exit")), PROBE_RTT);
+    }
+
+    #[tokio::test]
+    async fn disconnect_keeps_the_degraded_probes_check() {
+        let TestCore { mut core, results, .. } = core_with_routable_exit().await;
+        let conn = connected_with_key("exit");
+        core.phase = Phase::Connected(conn.clone());
+        core.connection_probe = Some(ready_probe(destination("exit")));
+
+        core.disconnect_from_connection(&conn, &results);
+
+        assert_eq!(kept_probe_rtt(&core, &destination("exit")), PROBE_RTT);
+    }
+
+    #[tokio::test]
+    async fn status_shows_a_kept_check_without_a_running_probe() {
+        let TestCore { mut core, results, .. } = core_with_routable_exit().await;
+        core.target = Some("exit".into());
+        core.connection_probe = Some(ready_probe(destination("exit")));
+        core.target = None;
+        core.phase = Phase::HoprRunning;
+
+        core.act_on_target(&results);
+        let status = core.build_status();
+
+        let view = status.destinations[0].route_health.as_ref().expect("tracked");
+        assert_eq!(
+            view.state,
+            ipc::RouteHealthState::Routable,
+            "a kept check never gates a connect"
+        );
+        assert!(matches!(view.quick_probe, Some(ipc::QuickProbeState::Checked(_))));
+        assert!(status.probes.is_empty());
     }
 
     async fn unprobe_reply(core: &mut Core, results: &mpsc::Sender<Results>) -> Response {
