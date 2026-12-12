@@ -155,6 +155,8 @@ pub struct Core {
     buy_issue: Option<ipc::StartupIssue>,
     /// Node wxHOPR is on its way to the Safe; a purchase or the node start would race it.
     pre_start_sweep: bool,
+    /// The wxHOPR for the first announce is there: status shows the start instead of the funding screen.
+    start_fee_in_hand: bool,
     incentive_operations: Option<Arc<dyn IncentiveOperations>>,
     /// Dropping it stops the watch task.
     ticket_params: Option<edgli::TicketParamsWatcher>,
@@ -381,6 +383,7 @@ impl Core {
             buy_unreclaimed: None,
             buy_issue: None,
             pre_start_sweep: false,
+            start_fee_in_hand: false,
             hopr: None,
             hopr_runner: None,
             incentive_operations: None,
@@ -1792,6 +1795,9 @@ impl Core {
         match res {
             Ok(pre_start) => {
                 tracing::info!(%pre_start, "on pre-start balances");
+                if let Some(recommendation) = self.minimum_balance_recommendation {
+                    self.start_fee_in_hand = pre_start.funded().node_wxhopr >= recommendation.fee_to_start;
+                }
                 self.phase = Phase::FundingSafe {
                     safe_module: safe_module.clone(),
                     balances: Querying::Success(pre_start.clone()),
@@ -2173,6 +2179,7 @@ impl Core {
                     "insufficient xDAI to start safe deployment - waiting for funding"
                 );
             } else {
+                self.start_fee_in_hand = presafe.node_wxhopr >= recommendation.fee_to_start;
                 self.phase = Phase::DeployingSafe {
                     node_balance: Querying::Success(presafe.clone()),
                     query_safe: Querying::Success(None),
@@ -3263,7 +3270,24 @@ impl Core {
                 ]);
                 command::preparing_safe(self.node_address, &balance, issue, self.minimum_balance_recommendation)
             }
-            Phase::DeployingSafe { .. } => command::deploying_safe(self.node_address),
+            Phase::DeployingSafe { .. } if self.start_fee_in_hand => command::deploying_safe(self.node_address),
+            // Without wxHOPR the purchase follows, so the funding screen stays through the deployment.
+            Phase::DeployingSafe {
+                node_balance,
+                previous_issue,
+                ..
+            } => {
+                let balance = match node_balance {
+                    Querying::Success(b) => Some(b),
+                    _ => None,
+                };
+                command::preparing_safe(
+                    self.node_address,
+                    &balance,
+                    previous_issue,
+                    self.minimum_balance_recommendation,
+                )
+            }
             Phase::FundingSafe { balances, .. } => {
                 let funded = match &balances {
                     Querying::Success(pre_start) => Some(pre_start.funded()),
@@ -3274,7 +3298,11 @@ impl Core {
                     self.buy_issue.as_ref(),
                     self.minimum_balance_recommendation_issue.as_ref(),
                 ]);
-                command::preparing_safe(self.node_address, &funded, issue, self.minimum_balance_recommendation)
+                if self.start_fee_in_hand {
+                    command::warmup(None, None, issue)
+                } else {
+                    command::preparing_safe(self.node_address, &funded, issue, self.minimum_balance_recommendation)
+                }
             }
             Phase::Starting {
                 edgli_init_state,
@@ -5035,6 +5063,66 @@ mod tests {
 
         assert!(matches!(core.phase, Phase::FundingSafe { .. }));
         assert!(core.hopr_runner.is_none());
+    }
+
+    #[tokio::test]
+    async fn the_funding_screen_stays_from_an_xdai_only_deployment_until_the_wxhopr_arrives() {
+        let TestCore {
+            mut core,
+            results,
+            _state_home,
+            ..
+        } = fresh_core().await;
+        core.minimum_balance_recommendation = Some(recommendation(10));
+        core.phase = checking_safe("3 xDai");
+
+        core.trigger_deploy_safe(&results);
+        assert!(matches!(core.phase, Phase::DeployingSafe { .. }));
+        assert!(matches!(core.build_status().run_mode, RunMode::PreparingSafe { .. }));
+
+        core.on_results(Results::DeploySafe { res: Ok(chain_safe()) }, &results)
+            .await;
+        core.minimum_balance_recommendation = Some(recommendation(10));
+        core.buy = BuyState::InFlight;
+        core.on_results(pre_start("3 xDai", 0, 0), &results).await;
+        assert!(matches!(core.build_status().run_mode, RunMode::PreparingSafe { .. }));
+
+        core.on_results(pre_start("0.01 xDai", 0, 10), &results).await;
+        core.cancel_on_shutdown.cancel();
+        assert!(matches!(core.build_status().run_mode, RunMode::Warmup { .. }));
+    }
+
+    #[tokio::test]
+    async fn a_deployment_with_wxhopr_on_the_node_never_returns_to_the_funding_screen() {
+        let TestCore {
+            mut core,
+            results,
+            _state_home,
+            ..
+        } = fresh_core().await;
+        core.minimum_balance_recommendation = Some(recommendation(10));
+        core.phase = Phase::CheckingSafe {
+            node_balance: Querying::Success(balance::PreSafe {
+                node_xdai: xdai("0.01 xDai"),
+                node_wxhopr: wxhopr(10),
+            }),
+            query_safe: Querying::Success(None),
+            deploy_safe_issue: None,
+        };
+
+        core.trigger_deploy_safe(&results);
+        assert!(matches!(core.build_status().run_mode, RunMode::DeployingSafe { .. }));
+
+        core.on_results(Results::DeploySafe { res: Ok(chain_safe()) }, &results)
+            .await;
+        assert!(matches!(core.phase, Phase::FundingSafe { .. }));
+        assert!(matches!(core.build_status().run_mode, RunMode::Warmup { .. }));
+
+        core.minimum_balance_recommendation = Some(recommendation(10));
+        core.on_results(pre_start("0.01 xDai", 10, 0), &results).await;
+        core.cancel_on_shutdown.cancel();
+        assert!(core.pre_start_sweep);
+        assert!(matches!(core.build_status().run_mode, RunMode::Warmup { .. }));
     }
 
     #[tokio::test]
