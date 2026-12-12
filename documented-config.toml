@@ -393,8 +393,9 @@ path    = { hops = 1 }
 ## CoW's ETH-flow contract. An order that does not fill has its xDAI taken back after order_validity.
 ## If the service stops while an order waits and CoW neither fills nor refunds it, the order is only
 ## in the log line `placed cow eth-flow order`.
-## It also onboards a node funded with xDAI alone: the Safe is deployed without wxHOPR, the purchase
-## fills it, and the node starts once the Safe holds the key-binding fee.
+## It also onboards a node funded with xDAI alone: the purchase comes first and leaves the wxHOPR on
+## the node, then the Safe is deployed with it, and the node starts once the Safe holds the
+## key-binding fee.
 
 # [cowswap.xdai2wxhopr]
 # set to false to never sell node xDAI; default: true

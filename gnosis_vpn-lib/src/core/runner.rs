@@ -408,7 +408,7 @@ pub(crate) async fn buy_wxhopr(
     worker_params: WorkerParams,
     blokli_timeout: Duration,
     cfg: cowswap::BuyConfig,
-    safe_address: Address,
+    safe_address: Option<Address>,
     attempt: u64,
     unreclaimed: Option<cowswap::PlacedOrder>,
     results_sender: mpsc::Sender<Results>,
@@ -694,7 +694,7 @@ async fn run_buy_wxhopr(
     worker_params: &WorkerParams,
     blokli_timeout: Duration,
     cfg: &cowswap::BuyConfig,
-    safe_address: Address,
+    safe_address: Option<Address>,
     unreclaimed: Option<cowswap::PlacedOrder>,
 ) -> Result<cowswap::BuyOutcome, Error> {
     let chain_key = worker_params.calc_keys().await?.chain_key;

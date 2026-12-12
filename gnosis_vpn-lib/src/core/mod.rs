@@ -2054,6 +2054,10 @@ impl Core {
         if !cfg.enabled || matches!(self.buy, BuyState::InFlight) {
             return;
         }
+        // A starting node's Safe is only cached until the chain confirms it; the wxHOPR waits for that.
+        if self.refuel_safe.is_none() && !matches!(self.phase, Phase::CheckingSafe { .. }) {
+            return;
+        }
         if !self.buy_recheck && node_xdai < cfg.trigger_above {
             return;
         }
@@ -2061,9 +2065,6 @@ impl Core {
             tracing::debug!(%node_xdai, ?remaining, "wxHOPR purchase cooling down after a failed attempt");
             return;
         }
-        let Some(safe_address) = self.refuel_safe else {
-            return;
-        };
         self.buy = BuyState::InFlight;
         self.buy_attempt += 1;
         if node_xdai < cfg.trigger_above {
@@ -2073,7 +2074,8 @@ impl Core {
         }
         // Its wrap-then-forward would race the sweep for the same wxHOPR and the same nonce.
         self.stop_node_wxhopr_sweep();
-        self.spawn_buy_runner(safe_address, results_sender);
+        // Without a Safe the wxHOPR stays on the node, and the deployment takes it along.
+        self.spawn_buy_runner(self.refuel_safe, results_sender);
     }
 
     fn on_results_buy(
@@ -2126,7 +2128,7 @@ impl Core {
         }
     }
 
-    fn spawn_buy_runner(&self, safe_address: Address, results_sender: &mpsc::Sender<Results>) {
+    fn spawn_buy_runner(&self, safe_address: Option<Address>, results_sender: &mpsc::Sender<Results>) {
         let cancel = self.cancel_buy.clone();
         let attempt = self.buy_attempt;
         let worker_params = self.worker_params.clone();
@@ -2171,15 +2173,20 @@ impl Core {
                 tracing::info!(balance = %presafe, "waiting for minimum balance recommendation before safe deployment");
                 return;
             };
-            // wxHOPR is no condition: the Safe deploys empty and a purchase or the user fills it afterwards.
             if presafe.node_xdai < recommendation.xdai {
                 tracing::warn!(
                     balance = %presafe,
                     required_xdai = %recommendation.xdai,
                     "insufficient xDAI to start safe deployment - waiting for funding"
                 );
+            } else if matches!(self.buy, BuyState::InFlight) {
+                // It shares the node's nonce, and its wxHOPR is what the deployment takes along.
+                tracing::debug!(balance = %presafe, "safe deployment waits for the wxHOPR purchase");
+            } else if presafe.node_wxhopr < recommendation.fee_to_start {
+                // No Safe for a purchase that never fills: the wxHOPR comes first.
+                self.trigger_buy(presafe.node_xdai, results_sender);
             } else {
-                self.start_fee_in_hand = presafe.node_wxhopr >= recommendation.fee_to_start;
+                self.start_fee_in_hand = true;
                 self.phase = Phase::DeployingSafe {
                     node_balance: Querying::Success(presafe.clone()),
                     query_safe: Querying::Success(None),
@@ -3265,29 +3272,13 @@ impl Core {
                     node_balance.issue(),
                     query_safe.issue(),
                     deploy_safe_issue.as_ref(),
+                    self.buy_issue.as_ref(),
                     self.minimum_balance_recommendation_issue.as_ref(),
                     self.start_issue.as_ref(),
                 ]);
                 command::preparing_safe(self.node_address, &balance, issue, self.minimum_balance_recommendation)
             }
-            Phase::DeployingSafe { .. } if self.start_fee_in_hand => command::deploying_safe(self.node_address),
-            // Without wxHOPR the purchase follows, so the funding screen stays through the deployment.
-            Phase::DeployingSafe {
-                node_balance,
-                previous_issue,
-                ..
-            } => {
-                let balance = match node_balance {
-                    Querying::Success(b) => Some(b),
-                    _ => None,
-                };
-                command::preparing_safe(
-                    self.node_address,
-                    &balance,
-                    previous_issue,
-                    self.minimum_balance_recommendation,
-                )
-            }
+            Phase::DeployingSafe { .. } => command::deploying_safe(self.node_address),
             Phase::FundingSafe { balances, .. } => {
                 let funded = match &balances {
                     Querying::Success(pre_start) => Some(pre_start.funded()),
@@ -4893,10 +4884,14 @@ mod tests {
     }
 
     fn checking_safe(node_xdai: &str) -> Phase {
+        checking_safe_holding(node_xdai, 0)
+    }
+
+    fn checking_safe_holding(node_xdai: &str, node_wxhopr: u64) -> Phase {
         Phase::CheckingSafe {
             node_balance: Querying::Success(balance::PreSafe {
                 node_xdai: xdai(node_xdai),
-                node_wxhopr: wxhopr(0),
+                node_wxhopr: wxhopr(node_wxhopr),
             }),
             query_safe: Querying::Success(None),
             deploy_safe_issue: None,
@@ -4920,24 +4915,130 @@ mod tests {
         test
     }
 
+    fn bought() -> Result<cowswap::BuyOutcome, runner::Error> {
+        Ok(cowswap::BuyOutcome::Filled {
+            bought: Default::default(),
+        })
+    }
+
+    async fn core_without_safe(fee_to_start: u64) -> TestCore {
+        let mut test = fresh_core().await;
+        test.core.minimum_balance_recommendation = Some(recommendation(fee_to_start));
+        test.core.buy_recheck = false;
+        test
+    }
+
     #[tokio::test]
-    async fn a_safe_is_deployed_on_xdai_alone() {
+    async fn xdai_alone_buys_wxhopr_before_any_safe_is_deployed() {
         let TestCore {
             mut core,
             results,
             _state_home,
             ..
-        } = fresh_core().await;
-        core.minimum_balance_recommendation = Some(recommendation(10));
+        } = core_without_safe(10).await;
 
-        core.phase = checking_safe("0.0049 xDai");
+        core.phase = checking_safe("0.9999 xDai");
+        core.trigger_deploy_safe(&results);
+        assert!(matches!(core.buy, BuyState::Idle));
+
+        core.phase = checking_safe("3 xDai");
+        core.trigger_deploy_safe(&results);
+        assert!(matches!(core.buy, BuyState::InFlight));
+        assert!(matches!(core.phase, Phase::CheckingSafe { .. }));
+        assert!(matches!(core.build_status().run_mode, RunMode::PreparingSafe { .. }));
+
+        // The wxHOPR shows on the node before the attempt reports back.
+        core.phase = checking_safe_holding("0.01 xDai", 10);
         core.trigger_deploy_safe(&results);
         assert!(matches!(core.phase, Phase::CheckingSafe { .. }));
 
-        core.phase = checking_safe("0.005 xDai");
+        let attempt = core.buy_attempt;
+        core.on_results(Results::BuyWxhopr { attempt, res: bought() }, &results)
+            .await;
+        core.trigger_deploy_safe(&results);
+        assert!(matches!(core.phase, Phase::DeployingSafe { .. }));
+        assert!(matches!(core.build_status().run_mode, RunMode::DeployingSafe { .. }));
+
+        core.on_results(Results::DeploySafe { res: Ok(chain_safe()) }, &results)
+            .await;
+        core.cancel_on_shutdown.cancel();
+        assert!(matches!(core.phase, Phase::FundingSafe { .. }));
+        assert!(matches!(core.build_status().run_mode, RunMode::Warmup { .. }));
+    }
+
+    #[tokio::test]
+    async fn wxhopr_on_the_node_deploys_the_safe_without_a_purchase() {
+        let TestCore {
+            mut core,
+            results,
+            _state_home,
+            ..
+        } = core_without_safe(10).await;
+
+        core.phase = checking_safe_holding("5 xDai", 9);
+        core.trigger_deploy_safe(&results);
+        assert!(matches!(core.phase, Phase::CheckingSafe { .. }));
+        assert!(matches!(core.buy, BuyState::InFlight));
+        let attempt = core.buy_attempt;
+        core.on_results(Results::BuyWxhopr { attempt, res: bought() }, &results)
+            .await;
+
+        core.phase = checking_safe_holding("0.0049 xDai", 10);
+        core.trigger_deploy_safe(&results);
+        assert!(matches!(core.phase, Phase::CheckingSafe { .. }));
+
+        core.phase = checking_safe_holding("0.005 xDai", 10);
         core.trigger_deploy_safe(&results);
         core.cancel_on_shutdown.cancel();
         assert!(matches!(core.phase, Phase::DeployingSafe { .. }));
+        assert!(matches!(core.buy, BuyState::Idle));
+    }
+
+    #[tokio::test]
+    async fn a_failed_purchase_before_the_safe_shows_on_the_funding_screen() {
+        let TestCore {
+            mut core,
+            results,
+            _state_home,
+            ..
+        } = core_without_safe(10).await;
+        core.phase = checking_safe("3 xDai");
+        core.trigger_deploy_safe(&results);
+
+        let order = cowswap::PlacedOrder {
+            sell: Default::default(),
+            valid_to: 0,
+        };
+        let attempt = core.buy_attempt;
+        let res = Err(unfilled(order, true));
+        core.on_results(Results::BuyWxhopr { attempt, res }, &results).await;
+        core.trigger_deploy_safe(&results);
+        core.cancel_on_shutdown.cancel();
+
+        assert!(matches!(core.buy, BuyState::CoolingDown(_)));
+        let RunMode::PreparingSafe { issue, .. } = core.build_status().run_mode else {
+            panic!("expected the funding screen");
+        };
+        assert!(issue.is_some_and(|issue| issue.message.contains("expired unfilled")));
+    }
+
+    #[tokio::test]
+    async fn a_starting_node_buys_nothing_until_the_chain_confirms_its_safe() {
+        let TestCore {
+            mut core,
+            results,
+            _state_home,
+            ..
+        } = core_without_safe(10).await;
+        core.phase = Phase::Starting {
+            safe_module: cached_safe(),
+            edgli_init_state: None,
+            issue: None,
+        };
+
+        core.trigger_buy(xdai("5 xDai"), &results);
+        core.cancel_on_shutdown.cancel();
+        assert!(matches!(core.buy, BuyState::Idle));
     }
 
     #[tokio::test]
@@ -5063,66 +5164,6 @@ mod tests {
 
         assert!(matches!(core.phase, Phase::FundingSafe { .. }));
         assert!(core.hopr_runner.is_none());
-    }
-
-    #[tokio::test]
-    async fn the_funding_screen_stays_from_an_xdai_only_deployment_until_the_wxhopr_arrives() {
-        let TestCore {
-            mut core,
-            results,
-            _state_home,
-            ..
-        } = fresh_core().await;
-        core.minimum_balance_recommendation = Some(recommendation(10));
-        core.phase = checking_safe("3 xDai");
-
-        core.trigger_deploy_safe(&results);
-        assert!(matches!(core.phase, Phase::DeployingSafe { .. }));
-        assert!(matches!(core.build_status().run_mode, RunMode::PreparingSafe { .. }));
-
-        core.on_results(Results::DeploySafe { res: Ok(chain_safe()) }, &results)
-            .await;
-        core.minimum_balance_recommendation = Some(recommendation(10));
-        core.buy = BuyState::InFlight;
-        core.on_results(pre_start("3 xDai", 0, 0), &results).await;
-        assert!(matches!(core.build_status().run_mode, RunMode::PreparingSafe { .. }));
-
-        core.on_results(pre_start("0.01 xDai", 0, 10), &results).await;
-        core.cancel_on_shutdown.cancel();
-        assert!(matches!(core.build_status().run_mode, RunMode::Warmup { .. }));
-    }
-
-    #[tokio::test]
-    async fn a_deployment_with_wxhopr_on_the_node_never_returns_to_the_funding_screen() {
-        let TestCore {
-            mut core,
-            results,
-            _state_home,
-            ..
-        } = fresh_core().await;
-        core.minimum_balance_recommendation = Some(recommendation(10));
-        core.phase = Phase::CheckingSafe {
-            node_balance: Querying::Success(balance::PreSafe {
-                node_xdai: xdai("0.01 xDai"),
-                node_wxhopr: wxhopr(10),
-            }),
-            query_safe: Querying::Success(None),
-            deploy_safe_issue: None,
-        };
-
-        core.trigger_deploy_safe(&results);
-        assert!(matches!(core.build_status().run_mode, RunMode::DeployingSafe { .. }));
-
-        core.on_results(Results::DeploySafe { res: Ok(chain_safe()) }, &results)
-            .await;
-        assert!(matches!(core.phase, Phase::FundingSafe { .. }));
-        assert!(matches!(core.build_status().run_mode, RunMode::Warmup { .. }));
-
-        core.minimum_balance_recommendation = Some(recommendation(10));
-        core.on_results(pre_start("0.01 xDai", 10, 0), &results).await;
-        core.cancel_on_shutdown.cancel();
-        assert!(core.pre_start_sweep);
-        assert!(matches!(core.build_status().run_mode, RunMode::Warmup { .. }));
     }
 
     #[tokio::test]
