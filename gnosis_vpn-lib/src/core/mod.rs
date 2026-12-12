@@ -223,6 +223,8 @@ const CONNECT_RETRY_BACKOFF: ExponentialBuilder = ExponentialBuilder::new()
     .with_factor(2.0)
     .with_jitter()
     .with_max_times(3);
+/// A fresh worker cannot fund a deposit; paced like the pool refill retry.
+const UNFUNDED_RETRY_DELAY: Duration = Duration::from_secs(60);
 const HOPR_START_MAX_DELAY: Duration = Duration::from_secs(5 * 60);
 /// Never gives up: funds or the chain service can still arrive; final errors stop it instead.
 const HOPR_START_BACKOFF: ExponentialBuilder = ExponentialBuilder::new()
@@ -1173,6 +1175,10 @@ impl Core {
                         ),
                         None => (err.message(), err.issue()),
                     };
+                    let unfunded = matches!(
+                        issue,
+                        ipc::ConnectIssueKind::PaymentFailed | ipc::ConnectIssueKind::InsufficientFunds
+                    );
                     self.note_connect_issue(issue, error);
                     // By identity: a dropped target must still restart the worker, not stick in Connecting.
                     let failed_the_target = self.target.as_deref() == Some(conn.destination.connect_id.as_str());
@@ -1184,10 +1190,14 @@ impl Core {
                         .connect_retries
                         .get_or_insert_with(|| CONNECT_RETRY_BACKOFF.build())
                         .next();
-                    let Some(delay) = delay else {
-                        tracing::info!(id = %conn.destination.connect_id, "restarting connection worker process due to final connection error");
-                        self.reconnecting_since = None;
-                        return false;
+                    let delay = match delay {
+                        Some(delay) => delay,
+                        None if unfunded => UNFUNDED_RETRY_DELAY,
+                        None => {
+                            tracing::info!(id = %conn.destination.connect_id, "restarting connection worker process due to final connection error");
+                            self.reconnecting_since = None;
+                            return false;
+                        }
                     };
                     // Stays Connecting until the retry fires, so act_on_target leaves it alone and a switch cancels the timer.
                     tracing::warn!(id = %conn.destination.connect_id, ?delay, "connection failed - retrying in place");
@@ -4691,6 +4701,44 @@ mod tests {
                 reason: ipc::RegistrationFailure::LocalListenerUnreachable
             }
         );
+    }
+
+    async fn fail_connecting(core: &mut Core, results: &mpsc::Sender<Results>, err: connection::up::Error) -> bool {
+        let conn = attempt("exit", UpPhase::AwaitingPayment);
+        core.target = Some(conn.destination.connect_id.clone());
+        core.phase = Phase::Connecting(conn);
+        core.on_results(Results::ConnectionResult { res: Err(err) }, results)
+            .await
+    }
+
+    #[tokio::test]
+    async fn a_payment_failure_never_restarts_the_worker() {
+        let TestCore { mut core, results, .. } = fresh_core().await;
+
+        for _ in 0..6 {
+            let err = connection::up::Error::Payment(Deposit::Failed);
+            assert!(fail_connecting(&mut core, &results, err).await);
+            assert!(matches!(core.phase, Phase::Connecting(_)), "retrying in place");
+        }
+
+        let issue = core.connect_issue.as_ref().expect("connect issue noted");
+        assert_eq!(issue.kind, ipc::ConnectIssueKind::PaymentFailed);
+        assert_eq!(issue.attempts, 6);
+        core.cancel_on_shutdown.cancel();
+    }
+
+    #[tokio::test]
+    async fn an_exhausted_non_payment_failure_still_restarts_the_worker() {
+        let TestCore { mut core, results, .. } = fresh_core().await;
+
+        for _ in 0..3 {
+            let err = connection::up::Error::Runtime("boom".to_string());
+            assert!(fail_connecting(&mut core, &results, err).await);
+        }
+
+        let err = connection::up::Error::Runtime("boom".to_string());
+        assert!(!fail_connecting(&mut core, &results, err).await);
+        core.cancel_on_shutdown.cancel();
     }
 
     #[tokio::test]
