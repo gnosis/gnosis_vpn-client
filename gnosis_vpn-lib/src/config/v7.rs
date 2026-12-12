@@ -29,8 +29,8 @@ use crate::connection::destination::{
 };
 use crate::connection::options;
 use crate::hopr::blokli_config::BlokliConfig as HoprBlokliConfig;
+use crate::hopr::cowswap_config::{self, CowswapConfig};
 use crate::hopr::pix_config::PixConfig;
-use crate::hopr::refuel_config::RefuelConfig;
 use crate::hopr::strategy_config::StrategyConfig;
 use crate::network_probing::ProbingPolicy;
 use crate::ping;
@@ -38,6 +38,10 @@ use crate::wireguard::Config as WireGuardConfig;
 
 // Maximum supported hop count.
 pub(super) const MAX_HOPS: u8 = 3;
+
+const MIN_ORDER_VALIDITY: Duration = Duration::from_secs(120);
+/// 0.1 xDAI between the target and the purchase line: the purchase's three transactions are paid out of it.
+const PURCHASE_GAS_ROOM_WEI: u64 = 100_000_000_000_000_000;
 
 // ── Connection / session config ───────────────────────────────────────────────
 
@@ -216,7 +220,7 @@ where
     let value = Option::<f64>::deserialize(deserializer)?;
     match value {
         Some(v) if !(0.0..=0.5).contains(&v) => Err(serde::de::Error::custom(
-            "refuel.slippage must be in the range [0.0, 0.5]",
+            "cowswap.wxhopr2xdai.slippage must be in the range [0.0, 0.5]",
         )),
         other => Ok(other),
     }
@@ -684,12 +688,22 @@ impl From<Option<PixStrategy>> for PixConfig {
 
 #[serde_as]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub(super) struct Refuel {
+pub(super) struct Cowswap {
+    #[serde_as(as = "Option<DisplayFromStr>")]
+    #[serde(default)]
+    pub(super) xdai_target: Option<XDaiBalance>,
+    pub(super) wxhopr2xdai: Option<WxHopr2XDai>,
+    pub(super) xdai2wxhopr: Option<XDai2WxHopr>,
+}
+
+#[serde_as]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(super) struct WxHopr2XDai {
     pub(super) enabled: Option<bool>,
     pub(super) only_when_connected: Option<bool>,
     #[serde_as(as = "Option<DisplayFromStr>")]
     #[serde(default)]
-    pub(super) target: Option<XDaiBalance>,
+    pub(super) trigger_below: Option<XDaiBalance>,
     #[serde(default, deserialize_with = "validate_refuel_slippage")]
     pub(super) slippage: Option<f64>,
     #[serde(default, with = "humantime_serde::option")]
@@ -700,23 +714,46 @@ pub(super) struct Refuel {
     pub(super) request_timeout: Option<Duration>,
 }
 
-impl From<Option<Refuel>> for RefuelConfig {
-    fn from(v: Option<Refuel>) -> Self {
-        let def = RefuelConfig::default();
+#[serde_as]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(super) struct XDai2WxHopr {
+    pub(super) enabled: Option<bool>,
+    #[serde_as(as = "Option<DisplayFromStr>")]
+    #[serde(default)]
+    pub(super) trigger_above: Option<XDaiBalance>,
+    #[serde(default, with = "humantime_serde::option")]
+    pub(super) cooldown: Option<Duration>,
+    #[serde(default, with = "humantime_serde::option")]
+    pub(super) order_validity: Option<Duration>,
+}
+
+impl From<Option<Cowswap>> for CowswapConfig {
+    fn from(v: Option<Cowswap>) -> Self {
+        let def = CowswapConfig::default();
+        let Some(v) = v else {
+            return def;
+        };
         Self {
-            enabled: v.as_ref().and_then(|r| r.enabled).unwrap_or(def.enabled),
-            only_when_connected: v
-                .as_ref()
-                .and_then(|r| r.only_when_connected)
-                .unwrap_or(def.only_when_connected),
-            target: v.as_ref().and_then(|r| r.target).unwrap_or(def.target),
-            slippage: v.as_ref().and_then(|r| r.slippage).unwrap_or(def.slippage),
-            cooldown: v.as_ref().and_then(|r| r.cooldown).unwrap_or(def.cooldown),
-            order_validity: v.as_ref().and_then(|r| r.order_validity).unwrap_or(def.order_validity),
-            request_timeout: v
-                .as_ref()
-                .and_then(|r| r.request_timeout)
-                .unwrap_or(def.request_timeout),
+            xdai_target: v.xdai_target.unwrap_or(def.xdai_target),
+            wxhopr2xdai: v
+                .wxhopr2xdai
+                .map_or(def.wxhopr2xdai.clone(), |r| cowswap_config::WxHopr2XDai {
+                    enabled: r.enabled.unwrap_or(def.wxhopr2xdai.enabled),
+                    only_when_connected: r.only_when_connected.unwrap_or(def.wxhopr2xdai.only_when_connected),
+                    trigger_below: r.trigger_below.unwrap_or(def.wxhopr2xdai.trigger_below),
+                    slippage: r.slippage.unwrap_or(def.wxhopr2xdai.slippage),
+                    cooldown: r.cooldown.unwrap_or(def.wxhopr2xdai.cooldown),
+                    order_validity: r.order_validity.unwrap_or(def.wxhopr2xdai.order_validity),
+                    request_timeout: r.request_timeout.unwrap_or(def.wxhopr2xdai.request_timeout),
+                }),
+            xdai2wxhopr: v
+                .xdai2wxhopr
+                .map_or(def.xdai2wxhopr.clone(), |b| cowswap_config::XDai2WxHopr {
+                    enabled: b.enabled.unwrap_or(def.xdai2wxhopr.enabled),
+                    trigger_above: b.trigger_above.unwrap_or(def.xdai2wxhopr.trigger_above),
+                    cooldown: b.cooldown.unwrap_or(def.xdai2wxhopr.cooldown),
+                    order_validity: b.order_validity.unwrap_or(def.xdai2wxhopr.order_validity),
+                }),
         }
     }
 }
@@ -741,7 +778,7 @@ pub struct Config {
     pub(super) pix_strategy: Option<PixStrategy>,
     pub(super) probing: Option<Probing>,
     pub(super) geoip_db: Option<PathBuf>,
-    pub(super) refuel: Option<Refuel>,
+    pub(super) cowswap: Option<Cowswap>,
     pub(super) curvy_zk_dir: Option<PathBuf>,
     pub(super) bootstrap: Option<Bootstrap>,
 }
@@ -1095,22 +1132,33 @@ pub fn wrong_keys(table: &toml::Table) -> Vec<String> {
             }
             continue;
         }
-        if key == "refuel" {
-            if let Some(refuel) = value.as_table() {
-                for (k, _) in refuel.iter() {
-                    if matches!(
-                        k.as_str(),
-                        "enabled"
-                            | "only_when_connected"
-                            | "target"
-                            | "slippage"
-                            | "cooldown"
-                            | "order_validity"
-                            | "request_timeout"
-                    ) {
-                        continue;
+        if key == "cowswap" {
+            if let Some(cowswap) = value.as_table() {
+                for (k, v) in cowswap.iter() {
+                    let known: &[&str] = match k.as_str() {
+                        "xdai_target" => continue,
+                        "wxhopr2xdai" => &[
+                            "enabled",
+                            "only_when_connected",
+                            "trigger_below",
+                            "slippage",
+                            "cooldown",
+                            "order_validity",
+                            "request_timeout",
+                        ],
+                        "xdai2wxhopr" => &["enabled", "trigger_above", "cooldown", "order_validity"],
+                        _ => {
+                            wrong.push(format!("cowswap.{k}"));
+                            continue;
+                        }
+                    };
+                    if let Some(trade) = v.as_table() {
+                        for (tk, _) in trade.iter() {
+                            if !known.contains(&tk.as_str()) {
+                                wrong.push(format!("cowswap.{k}.{tk}"));
+                            }
+                        }
                     }
-                    wrong.push(format!("refuel.{k}"));
                 }
             }
             continue;
@@ -1179,12 +1227,20 @@ impl TryFrom<Config> for config::Config {
         let blokli = value.blokli.into();
         let strategy = value.strategy.into();
         let pix_strategy = value.pix_strategy.into();
-        let refuel: RefuelConfig = value.refuel.into();
-        if crate::balance::gas_level(refuel.target) == crate::balance::FundingLevel::Empty {
-            return Err(config::Error::RefuelTargetTooLow);
+        let cowswap: CowswapConfig = value.cowswap.into();
+        if cowswap.xdai_target < cowswap.wxhopr2xdai.trigger_below {
+            return Err(config::Error::CowswapTargetBelowRefuelLine);
         }
-        if refuel.order_validity < Duration::from_secs(120) {
-            return Err(config::Error::RefuelValidityTooShort);
+        if cowswap.xdai2wxhopr.trigger_above < cowswap.xdai_target + XDaiBalance::from(PURCHASE_GAS_ROOM_WEI) {
+            return Err(config::Error::CowswapPurchaseLineTooLow);
+        }
+        for (trade, validity) in [
+            ("wxhopr2xdai", cowswap.wxhopr2xdai.order_validity),
+            ("xdai2wxhopr", cowswap.xdai2wxhopr.order_validity),
+        ] {
+            if validity < MIN_ORDER_VALIDITY {
+                return Err(config::Error::CowswapValidityTooShort(trade));
+            }
         }
         Ok(config::Config {
             connection,
@@ -1196,7 +1252,7 @@ impl TryFrom<Config> for config::Config {
             pix_strategy,
             probing: value.probing.and_then(|p| p.policy).unwrap_or_default(),
             geoip_db: value.geoip_db.unwrap_or_else(|| crate::geoip::DEFAULT_DB_PATH.into()),
-            refuel,
+            cowswap,
             curvy_zk_dir: value
                 .curvy_zk_dir
                 .unwrap_or_else(|| crate::hopr::pix_config::DEFAULT_CURVY_ZK_DIR.into()),
@@ -1269,8 +1325,8 @@ mod tests {
         convert_destinations, wrong_keys,
     };
     use crate::hopr::blokli_config::BlokliConfig as HoprBlokliConfig;
+    use crate::hopr::cowswap_config::{self, CowswapConfig};
     use crate::hopr::pix_config::PixConfig;
-    use crate::hopr::refuel_config::RefuelConfig;
     use crate::hopr::strategy_config::StrategyConfig;
     use edgli::hopr_lib::HopRouting;
     use edgli::hopr_lib::api::types::primitive::prelude::Address;
@@ -2270,7 +2326,7 @@ pric_per_byte = "5 wxHOPR"
     }
 
     #[test]
-    fn refuel_is_always_registered() {
+    fn cowswap_is_always_registered() {
         let cfg = parse(
             r#####"
 version = 7
@@ -2280,75 +2336,129 @@ address = "0xD9c11f07BfBC1914877d7395459223aFF9Dc2739"
 "#####,
         );
         let result: crate::config::Config = cfg.try_into().expect("should succeed");
-        assert_eq!(result.refuel, RefuelConfig::default());
+        assert_eq!(result.cowswap, CowswapConfig::default());
     }
 
     #[test]
-    fn refuel_fields_are_parsed_and_override_the_default() {
+    fn cowswap_fields_are_parsed_and_override_the_default() {
         let cfg = parse(
             r#####"
 version = 7
 
-[refuel]
+[cowswap]
+xdai_target = "0.02 xDai"
+
+[cowswap.wxhopr2xdai]
 enabled = false
 only_when_connected = false
-target = "0.02 xDai"
+trigger_below = "0.004 xDai"
 slippage = 0.05
 cooldown = "1h"
 order_validity = "15m"
 request_timeout = "45s"
+
+[cowswap.xdai2wxhopr]
+enabled = false
+trigger_above = "3 xDai"
+cooldown = "2h"
+order_validity = "10m"
 "#####,
         );
-        let converted: RefuelConfig = cfg.refuel.into();
-        assert!(!converted.enabled);
-        assert!(!converted.only_when_connected);
-        assert_eq!(converted.target, "0.02 xDai".parse().unwrap());
-        assert_eq!(converted.slippage, 0.05);
-        assert_eq!(converted.cooldown, Duration::from_secs(60 * 60));
-        assert_eq!(converted.order_validity, Duration::from_secs(15 * 60));
-        assert_eq!(converted.request_timeout, Duration::from_secs(45));
+        let converted: CowswapConfig = cfg.cowswap.into();
+        assert_eq!(converted.xdai_target, "0.02 xDai".parse().unwrap());
+        let refuel = converted.wxhopr2xdai;
+        assert!(!refuel.enabled);
+        assert!(!refuel.only_when_connected);
+        assert_eq!(refuel.trigger_below, "0.004 xDai".parse().unwrap());
+        assert_eq!(refuel.slippage, 0.05);
+        assert_eq!(refuel.cooldown, Duration::from_secs(60 * 60));
+        assert_eq!(refuel.order_validity, Duration::from_secs(15 * 60));
+        assert_eq!(refuel.request_timeout, Duration::from_secs(45));
+        let purchase = converted.xdai2wxhopr;
+        assert!(!purchase.enabled);
+        assert_eq!(purchase.trigger_above, "3 xDai".parse().unwrap());
+        assert_eq!(purchase.cooldown, Duration::from_secs(2 * 60 * 60));
+        assert_eq!(purchase.order_validity, Duration::from_secs(10 * 60));
     }
 
     #[test]
-    fn refuel_fields_are_optional_and_fall_back_to_defaults() {
+    fn cowswap_fields_are_optional_and_fall_back_to_defaults() {
         let cfg = parse(
             r#####"
 version = 7
 
-[refuel]
+[cowswap.wxhopr2xdai]
 enabled = false
+
+[cowswap.xdai2wxhopr]
+trigger_above = "2 xDai"
 "#####,
         );
-        let converted: RefuelConfig = cfg.refuel.into();
-        let def = RefuelConfig::default();
-        assert!(!converted.enabled);
-        assert!(converted.only_when_connected);
-        assert_eq!(converted.target, def.target);
-        assert_eq!(converted.slippage, def.slippage);
-        assert_eq!(converted.cooldown, def.cooldown);
-        assert_eq!(converted.order_validity, def.order_validity);
-        assert_eq!(converted.request_timeout, def.request_timeout);
+        let converted: CowswapConfig = cfg.cowswap.into();
+        let def = CowswapConfig::default();
+        assert_eq!(
+            converted,
+            CowswapConfig {
+                wxhopr2xdai: cowswap_config::WxHopr2XDai {
+                    enabled: false,
+                    ..def.wxhopr2xdai
+                },
+                xdai2wxhopr: cowswap_config::XDai2WxHopr {
+                    trigger_above: "2 xDai".parse().unwrap(),
+                    ..def.xdai2wxhopr
+                },
+                ..def
+            }
+        );
     }
 
     #[test]
-    fn refuel_keys_are_known_and_a_typo_is_reported() {
+    fn cowswap_keys_are_known_and_a_typo_is_reported_in_each_table() {
         let table = r#####"
 version = 7
 
-[refuel]
+[cowswap]
+xdai_target = "0.02 xDai"
+target = "0.02 xDai"
+
+[cowswap.wxhopr2xdai]
 enabled = true
 only_when_connected = false
-target = "0.02 xDai"
+trigger_below = "0.004 xDai"
 slippage = 0.05
 cooldown = "1h"
 order_validity = "15m"
 request_timeout = "45s"
 nonsense = 1
+
+[cowswap.xdai2wxhopr]
+enabled = true
+trigger_above = "3 xDai"
+cooldown = "1h"
+order_validity = "15m"
+slippage = 0.05
 "#####
             .parse::<toml::Table>()
             .expect("valid TOML");
 
-        assert_eq!(wrong_keys(&table), vec!["refuel.nonsense".to_string()]);
+        let mut wrong = wrong_keys(&table);
+        wrong.sort();
+        assert_eq!(
+            wrong,
+            vec![
+                "cowswap.target".to_string(),
+                "cowswap.wxhopr2xdai.nonsense".to_string(),
+                "cowswap.xdai2wxhopr.slippage".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_refuel_section_of_the_unreleased_layout_is_an_unknown_key() {
+        let table = "version = 7\n\n[refuel]\nenabled = true\n"
+            .parse::<toml::Table>()
+            .expect("valid TOML");
+        assert_eq!(wrong_keys(&table), vec!["refuel".to_string()]);
     }
 
     #[test]
@@ -2357,7 +2467,7 @@ nonsense = 1
             r#####"
 version = 7
 
-[refuel]
+[cowswap.wxhopr2xdai]
 slippage = 0.6
 "#####,
         );
@@ -2365,39 +2475,59 @@ slippage = 0.6
     }
 
     #[test]
-    fn refuel_target_below_the_empty_line_is_a_load_error() {
+    fn a_target_under_the_refuel_line_is_a_load_error() {
         let with_target = |target: &str| {
             parse(&format!(
                 r#####"
 version = 7
 
-[refuel]
-target = "{target}"
+[cowswap]
+xdai_target = "{target}"
 "#####
             ))
         };
-        for target in ["0 xDai", "0.001 xDai"] {
+        for target in ["0 xDai", "0.0049 xDai"] {
             let result: Result<crate::config::Config, _> = with_target(target).try_into();
             assert!(
-                matches!(result, Err(crate::config::Error::RefuelTargetTooLow)),
+                matches!(result, Err(crate::config::Error::CowswapTargetBelowRefuelLine)),
                 "{target}"
             );
         }
-        assert!(TryInto::<crate::config::Config>::try_into(with_target("0.0015 xDai")).is_ok());
+        assert!(TryInto::<crate::config::Config>::try_into(with_target("0.005 xDai")).is_ok());
     }
 
     #[test]
-    fn refuel_validity_under_two_minutes_is_a_load_error() {
-        let cfg = parse(
-            r#####"
+    fn a_purchase_line_without_gas_room_over_the_target_is_a_load_error() {
+        let with_line = |line: &str| {
+            parse(&format!(
+                r#####"
 version = 7
 
-[refuel]
-order_validity = "90s"
-"#####,
-        );
-        let result: Result<crate::config::Config, _> = cfg.try_into();
-        assert!(matches!(result, Err(crate::config::Error::RefuelValidityTooShort)));
+[cowswap.xdai2wxhopr]
+trigger_above = "{line}"
+"#####
+            ))
+        };
+        for line in ["0.01 xDai", "0.1099 xDai"] {
+            let result: Result<crate::config::Config, _> = with_line(line).try_into();
+            assert!(
+                matches!(result, Err(crate::config::Error::CowswapPurchaseLineTooLow)),
+                "{line}"
+            );
+        }
+        assert!(TryInto::<crate::config::Config>::try_into(with_line("0.11 xDai")).is_ok());
+    }
+
+    #[test]
+    fn an_order_validity_under_two_minutes_is_a_load_error_for_either_trade() {
+        for trade in ["wxhopr2xdai", "xdai2wxhopr"] {
+            let cfg = parse(&format!("version = 7\n\n[cowswap.{trade}]\norder_validity = \"90s\"\n"));
+            let result: Result<crate::config::Config, _> = cfg.try_into();
+            assert!(
+                matches!(result, Err(crate::config::Error::CowswapValidityTooShort(named)) if named == trade),
+                "{trade}"
+            );
+        }
     }
 
     #[test]

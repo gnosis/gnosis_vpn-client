@@ -51,6 +51,8 @@ enum Responder {
 }
 
 const NODE_WXHOPR_WITHDRAW_INTERVAL: Duration = Duration::from_secs(45);
+/// One Gnosis block: how often node xDAI is read while the node waits for funds and its Safe.
+const PRE_SAFE_BALANCE_INTERVAL: Duration = Duration::from_secs(5);
 /// Slowest graph walk cadence while a destination is not routable yet or a target is pending.
 const ROUTABILITY_EAGER_INTERVAL: Duration = Duration::from_secs(10);
 /// The probing policy is time-driven, and without an app nothing else wakes Core.
@@ -142,6 +144,19 @@ pub struct Core {
     cancel_refuel: CancellationToken,
     /// Numbers the attempt whose result counts; a cancelled one may already have queued its own.
     refuel_attempt: u64,
+    buy: BuyState,
+    cancel_buy: CancellationToken,
+    buy_attempt: u64,
+    /// An interrupted purchase leaves xHOPR on the node, not xDAI, so the xDAI line alone would never finish it.
+    buy_recheck: bool,
+    /// An expired order whose xDAI the last attempt could not take back.
+    buy_unreclaimed: Option<cowswap::PlacedOrder>,
+    /// Why the last purchase failed, for the funding screen that waits on it.
+    buy_issue: Option<ipc::StartupIssue>,
+    /// Node wxHOPR is on its way to the Safe; a purchase or the node start would race it.
+    pre_start_sweep: bool,
+    /// The wxHOPR for the first announce is there: status shows the start instead of the funding screen.
+    start_fee_in_hand: bool,
     incentive_operations: Option<Arc<dyn IncentiveOperations>>,
     /// Dropping it stops the watch task.
     ticket_params: Option<edgli::TicketParamsWatcher>,
@@ -252,6 +267,11 @@ enum Phase {
         // Carried through the attempt so a repeated failure keeps its `since`.
         previous_issue: Option<ipc::StartupIssue>,
     },
+    /// The Safe exists; the node start waits for the wxHOPR its first announce costs.
+    FundingSafe {
+        safe_module: SafeModule,
+        balances: Querying<balance::PreStart>,
+    },
     /// construct edge client
     Starting {
         safe_module: SafeModule,
@@ -356,6 +376,14 @@ impl Core {
             refuel_disabled_safe: None,
             cancel_refuel: cancel_on_shutdown.child_token(),
             refuel_attempt: 0,
+            buy: BuyState::Idle,
+            cancel_buy: cancel_on_shutdown.child_token(),
+            buy_attempt: 0,
+            buy_recheck: true,
+            buy_unreclaimed: None,
+            buy_issue: None,
+            pre_start_sweep: false,
+            start_fee_in_hand: false,
             hopr: None,
             hopr_runner: None,
             incentive_operations: None,
@@ -903,6 +931,7 @@ impl Core {
                 Ok(balances) => {
                     tracing::info!(%balances, "received balances from hopr");
                     self.trigger_refuel(balances.node_xdai, results_sender);
+                    self.trigger_buy(balances.node_xdai, results_sender);
                     self.balances = Some(balances);
                     // Re-read while the channel list loads, so the first released balances see it.
                     let next_read = if self.channel_settle.is_settled(Instant::now()) {
@@ -932,6 +961,14 @@ impl Core {
             }
             Results::DeploySafe { res } => self.on_results_deploy_safe(res, results_sender).await,
             Results::Refuel { safe, attempt, res } => self.on_results_refuel(safe, attempt, res),
+            Results::BuyWxhopr { attempt, res } => self.on_results_buy(attempt, res, results_sender),
+            Results::PreStartBalances { res } => self.on_results_pre_start_balances(res, results_sender),
+            Results::PreStartSweep { res } => {
+                if let Err(err) = res {
+                    tracing::warn!(%err, "failed to move node wxHOPR to the safe - retrying");
+                }
+                self.pre_start_sweep = false;
+            }
 
             Results::PersistSafe { res, safe_module } => match res {
                 Ok(()) => {
@@ -955,7 +992,9 @@ impl Core {
                         self.adopt_unchecked_safe_for_refuel(results_sender);
                         self.phase = Phase::HoprSyncing;
                         self.hopr = Some(Arc::new(hopr));
-                        self.spawn_node_wxhopr_withdraw_runner(results_sender, Duration::ZERO);
+                        if !matches!(self.buy, BuyState::InFlight) {
+                            self.restart_node_wxhopr_sweep(results_sender);
+                        }
                         self.try_start_reactor(results_sender).await;
                         self.spawn_strategy_sample_runner(results_sender, Duration::ZERO);
                         self.spawn_wait_for_running(results_sender, Duration::from_secs(1));
@@ -981,7 +1020,10 @@ impl Core {
                 if let Err(err) = res {
                     tracing::error!(?err, "failed to withdraw node wxHOPR to safe");
                 }
-                self.spawn_node_wxhopr_withdraw_runner(results_sender, NODE_WXHOPR_WITHDRAW_INTERVAL);
+                // A purchase in flight moves its own wxHOPR; its result restarts the sweep.
+                if !matches!(self.buy, BuyState::InFlight) {
+                    self.spawn_node_wxhopr_withdraw_runner(results_sender, NODE_WXHOPR_WITHDRAW_INTERVAL);
+                }
             }
 
             Results::HoprRunning => {
@@ -1588,7 +1630,7 @@ impl Core {
                     deploy_safe_issue,
                 };
                 // trigger retry - will be canceled if safe deployment starts
-                self.spawn_node_balance_runner(results_sender, Duration::from_secs(10));
+                self.spawn_node_balance_runner(results_sender, PRE_SAFE_BALANCE_INTERVAL);
                 self.trigger_deploy_safe(results_sender);
             }
             (
@@ -1605,12 +1647,15 @@ impl Core {
                     query_safe,
                     deploy_safe_issue,
                 };
-                self.spawn_node_balance_runner(results_sender, Duration::from_secs(10));
+                self.spawn_node_balance_runner(results_sender, PRE_SAFE_BALANCE_INTERVAL);
             }
             // hopr-lib refuses to start an unfunded node, so the running node's balances tick never comes.
             (res, Phase::Starting { .. } | Phase::HoprSyncing) => {
                 match res {
-                    Ok(presafe) => self.trigger_refuel(presafe.node_xdai, results_sender),
+                    Ok(presafe) => {
+                        self.trigger_refuel(presafe.node_xdai, results_sender);
+                        self.trigger_buy(presafe.node_xdai, results_sender);
+                    }
                     Err(err) => tracing::warn!(?err, "failed to read node xDAI while starting - retrying"),
                 }
                 // Replaced so a stale pre-Safe result cannot start a second chain.
@@ -1632,13 +1677,7 @@ impl Core {
         match (res, self.phase.clone()) {
             (Ok(Some(safe_module)), Phase::CheckingSafe { .. }) => {
                 tracing::info!(?safe_module, "found safe module");
-                self.cancel_presafe_queries.cancel();
-                self.cancel_presafe_queries = self.cancel_on_shutdown.child_token();
-                // start edge client with queried safe module
-                self.start_hopr_runner(safe_module.clone(), results_sender);
-                self.watch_gas_for_refuel(&safe_module, results_sender);
-                // try persisting safe module to disk - might fail but we consider this non critical
-                self.spawn_store_safe(safe_module, results_sender, Duration::ZERO);
+                self.await_start_funds(safe_module, results_sender);
             }
             (
                 Ok(None),
@@ -1688,11 +1727,7 @@ impl Core {
         match (res, self.phase.clone()) {
             (Ok(safe_module), Phase::DeployingSafe { .. }) => {
                 tracing::info!(?safe_module, "deployed safe module");
-                // start edge client with new safe module
-                self.start_hopr_runner(safe_module.clone(), results_sender);
-                self.watch_gas_for_refuel(&safe_module, results_sender);
-                // try persisting safe module to disk - might fail but we consider this non critical
-                self.spawn_store_safe(safe_module, results_sender, Duration::ZERO);
+                self.await_start_funds(safe_module, results_sender);
             }
             (
                 Err(err),
@@ -1714,6 +1749,141 @@ impl Core {
             (res, phase) => {
                 tracing::warn!(?res, ?phase, "ignoring deploy safe result in unexpected phase");
             }
+        }
+    }
+
+    /// A new node's first announce is paid by the Safe, so a start on an empty one only fails and costs gas.
+    fn await_start_funds(&mut self, safe_module: SafeModule, results_sender: &mpsc::Sender<Results>) {
+        self.cancel_presafe_queries.cancel();
+        self.cancel_presafe_queries = self.cancel_on_shutdown.child_token();
+        // An unparsable address fails the node start itself, which reports it.
+        let Ok(safe_address) = safe_module.safe_address.parse::<Address>() else {
+            self.start_node_on(safe_module, results_sender);
+            return;
+        };
+        self.refuel_safe = Some(safe_address);
+        self.pre_start_sweep = false;
+        // Its fee is zero once the key is bound, which a start that failed after announcing has changed.
+        self.minimum_balance_recommendation = None;
+        self.spawn_minimum_balance_recommendation_runner(results_sender, Duration::ZERO);
+        self.phase = Phase::FundingSafe {
+            safe_module,
+            balances: Querying::Init,
+        };
+        self.spawn_pre_start_balances_runner(safe_address, results_sender, Duration::ZERO);
+    }
+
+    fn start_node_on(&mut self, safe_module: SafeModule, results_sender: &mpsc::Sender<Results>) {
+        self.cancel_presafe_queries.cancel();
+        self.cancel_presafe_queries = self.cancel_on_shutdown.child_token();
+        self.start_hopr_runner(safe_module.clone(), results_sender);
+        self.watch_gas_for_refuel(&safe_module, results_sender);
+        // Cached only now, so a restart during the wait asks the chain and waits again.
+        self.spawn_store_safe(safe_module, results_sender, Duration::ZERO);
+    }
+
+    fn on_results_pre_start_balances(
+        &mut self,
+        res: Result<balance::PreStart, runner::Error>,
+        results_sender: &mpsc::Sender<Results>,
+    ) {
+        let (Phase::FundingSafe { safe_module, balances }, Some(safe_address)) = (self.phase.clone(), self.refuel_safe)
+        else {
+            tracing::warn!(?res, phase = ?self.phase, "ignoring pre-start balances in unexpected phase");
+            return;
+        };
+        match res {
+            Ok(pre_start) => {
+                tracing::info!(%pre_start, "on pre-start balances");
+                if let Some(recommendation) = self.minimum_balance_recommendation {
+                    self.start_fee_in_hand = pre_start.funded().node_wxhopr >= recommendation.fee_to_start;
+                }
+                self.phase = Phase::FundingSafe {
+                    safe_module: safe_module.clone(),
+                    balances: Querying::Success(pre_start.clone()),
+                };
+                self.fund_safe_or_start(safe_module, safe_address, &pre_start, results_sender);
+            }
+            Err(err) => {
+                tracing::error!(?err, "failed to fetch pre-start balances - retrying");
+                self.phase = Phase::FundingSafe {
+                    safe_module,
+                    balances: Querying::Error(startup_issue::failed(balances.issue(), &err)),
+                };
+            }
+        }
+        if matches!(self.phase, Phase::FundingSafe { .. }) {
+            self.spawn_pre_start_balances_runner(safe_address, results_sender, PRE_SAFE_BALANCE_INTERVAL);
+        }
+    }
+
+    fn fund_safe_or_start(
+        &mut self,
+        safe_module: SafeModule,
+        safe_address: Address,
+        pre_start: &balance::PreStart,
+        results_sender: &mpsc::Sender<Results>,
+    ) {
+        let Some(recommendation) = self.minimum_balance_recommendation else {
+            tracing::info!("waiting for the key-binding fee before the node start");
+            return;
+        };
+        // Both move the node's funds: their result decides, not a balance read from the middle of them.
+        if matches!(self.buy, BuyState::InFlight) || self.pre_start_sweep {
+            return;
+        }
+        if pre_start.safe_wxhopr >= recommendation.fee_to_start {
+            tracing::info!(%pre_start, fee = %recommendation.fee_to_start, "safe covers the key-binding fee - starting node");
+            self.start_node_on(safe_module, results_sender);
+        } else if !pre_start.node.node_wxhopr.is_zero() {
+            tracing::info!(amount = %pre_start.node.node_wxhopr, "moving node wxHOPR to the safe");
+            self.pre_start_sweep = true;
+            self.spawn_pre_start_sweep_runner(safe_address, pre_start.node.node_wxhopr, results_sender);
+        } else {
+            self.trigger_buy(pre_start.node.node_xdai, results_sender);
+        }
+    }
+
+    fn spawn_pre_start_balances_runner(
+        &self,
+        safe_address: Address,
+        results_sender: &mpsc::Sender<Results>,
+        delay: Duration,
+    ) {
+        let cancel = self.cancel_presafe_queries.clone();
+        let results_sender = results_sender.clone();
+        if let Some(incentive_operations) = self.incentive_operations.clone() {
+            tokio::spawn(async move {
+                cancel
+                    .run_until_cancelled(async move {
+                        time::sleep(delay).await;
+                        runner::pre_start_balances(incentive_operations, safe_address, results_sender).await
+                    })
+                    .await
+            });
+        }
+    }
+
+    fn spawn_pre_start_sweep_runner(
+        &self,
+        safe_address: Address,
+        amount: balance::Balance<balance::WxHOPR>,
+        results_sender: &mpsc::Sender<Results>,
+    ) {
+        // Not under the pre-Safe token: its result has to arrive to clear `pre_start_sweep`.
+        let cancel = self.cancel_on_shutdown.clone();
+        let results_sender = results_sender.clone();
+        if let Some(incentive_operations) = self.incentive_operations.clone() {
+            tokio::spawn(async move {
+                cancel
+                    .run_until_cancelled(runner::pre_start_sweep(
+                        incentive_operations,
+                        safe_address,
+                        amount,
+                        results_sender,
+                    ))
+                    .await
+            });
         }
     }
 
@@ -1748,25 +1918,25 @@ impl Core {
     }
 
     fn trigger_refuel(&mut self, node_xdai: balance::Balance<balance::XDai>, results_sender: &mpsc::Sender<Results>) {
-        let cfg = &self.config.refuel;
-        if !cfg.enabled || balance::gas_level(node_xdai) != balance::FundingLevel::Empty {
+        let cfg = &self.config.cowswap.wxhopr2xdai;
+        if !cfg.enabled || node_xdai >= cfg.trigger_below {
             return;
         }
         if matches!(self.refuel, RefuelState::InFlight { .. } | RefuelState::Disabled) {
             return;
         }
         if let Some(remaining) = self.refuel.cooldown_remaining(cfg.cooldown, Instant::now()) {
-            tracing::info!(%node_xdai, ?remaining, "gas empty - refuel cooling down after a failed attempt");
+            tracing::info!(%node_xdai, ?remaining, "gas below the refuel line - refuel cooling down after a failed attempt");
             return;
         }
         if !self.refuel_reaches_cow(false) {
-            // Without gas this node never runs, so no tunnel will come up for the refuel to wait for.
+            // A node this low may never run, and then no tunnel comes up for the refuel to wait for.
             if matches!(self.phase, Phase::Starting { .. } | Phase::HoprSyncing) && !self.killswitch_armed {
                 tracing::warn!(
-                    "gas empty before the first connection - `gnosis_vpn-ctl refuel --force` refuels outside the tunnel"
+                    "gas below the refuel line before the first connection - `gnosis_vpn-ctl refuel --force` refuels outside the tunnel"
                 );
             } else {
-                tracing::info!("gas empty - refuel waits for the tunnel");
+                tracing::info!("gas below the refuel line - refuel waits for the tunnel");
             }
             return;
         }
@@ -1775,13 +1945,13 @@ impl Core {
         };
         self.refuel = RefuelState::InFlight { forced: false };
         self.refuel_attempt += 1;
-        tracing::info!(%node_xdai, "gas empty - refueling via cow protocol");
+        tracing::info!(%node_xdai, "gas below the refuel line - refueling via cow protocol");
         self.spawn_refuel_runner(safe_address, false, results_sender);
     }
 
     /// Asked for by hand, so neither the cooldown nor an earlier permanent failure holds it back.
     fn refuel_on_request(&mut self, force: bool, results_sender: &mpsc::Sender<Results>) -> ipc::RefuelResponse {
-        if !self.config.refuel.enabled {
+        if !self.config.cowswap.wxhopr2xdai.enabled {
             return ipc::RefuelResponse::Disabled;
         }
         if matches!(self.refuel, RefuelState::InFlight { .. }) {
@@ -1806,7 +1976,7 @@ impl Core {
 
     /// `forced` leaves only the armed killswitch in the way, which blocks the call anyway.
     fn refuel_reaches_cow(&self, forced: bool) -> bool {
-        match (&self.phase, forced, self.config.refuel.only_when_connected) {
+        match (&self.phase, forced, self.config.cowswap.wxhopr2xdai.only_when_connected) {
             (Phase::Connected(_), ..) => true,
             (_, true, _) => !self.killswitch_armed,
             (_, false, true) => false,
@@ -1845,7 +2015,7 @@ impl Core {
     }
 
     /// The chain's answer came too late to restart the node on its Safe; the refuel must still not sell from another.
-    fn deny_refuel_safe_unless(&mut self, chain_safe: Option<&SafeModule>) {
+    fn deny_refuel_safe_unless(&mut self, chain_safe: Option<&SafeModule>, results_sender: &mpsc::Sender<Results>) {
         let chain_address: Option<Address> = chain_safe.and_then(|safe| safe.safe_address.parse().ok());
         if self.refuel_safe.is_some() && self.refuel_safe == chain_address {
             return;
@@ -1854,6 +2024,7 @@ impl Core {
         self.refuel_safe = None;
         self.refuel_safe_denied = true;
         self.cancel_refuel_attempt();
+        self.cancel_buy_attempt(results_sender);
     }
 
     fn spawn_refuel_runner(&self, safe_address: Address, manual: bool, results_sender: &mpsc::Sender<Results>) {
@@ -1861,7 +2032,7 @@ impl Core {
         let attempt = self.refuel_attempt;
         let worker_params = self.worker_params.clone();
         let blokli_timeout = self.config.blokli.request_timeout;
-        let cfg = self.config.refuel.clone();
+        let cfg = self.config.cowswap.clone();
         let results_sender = results_sender.clone();
         tokio::spawn(async move {
             cancel
@@ -1878,6 +2049,119 @@ impl Core {
         });
     }
 
+    fn trigger_buy(&mut self, node_xdai: balance::Balance<balance::XDai>, results_sender: &mpsc::Sender<Results>) {
+        let cfg = &self.config.cowswap.xdai2wxhopr;
+        if !cfg.enabled || matches!(self.buy, BuyState::InFlight) {
+            return;
+        }
+        // A starting node's Safe is only cached until the chain confirms it; the wxHOPR waits for that.
+        if self.refuel_safe.is_none() && !matches!(self.phase, Phase::CheckingSafe { .. }) {
+            return;
+        }
+        if !self.buy_recheck && node_xdai < cfg.trigger_above {
+            return;
+        }
+        if let Some(remaining) = self.buy.cooldown_remaining(cfg.cooldown, Instant::now()) {
+            tracing::debug!(%node_xdai, ?remaining, "wxHOPR purchase cooling down after a failed attempt");
+            return;
+        }
+        self.buy = BuyState::InFlight;
+        self.buy_attempt += 1;
+        if node_xdai < cfg.trigger_above {
+            tracing::info!(%node_xdai, "checking the node for an unfinished wxHOPR purchase");
+        } else {
+            tracing::info!(%node_xdai, "buying wxHOPR with the node's spare xDAI");
+        }
+        // Its wrap-then-forward would race the sweep for the same wxHOPR and the same nonce.
+        self.stop_node_wxhopr_sweep();
+        // Without a Safe the wxHOPR stays on the node, and the deployment takes it along.
+        self.spawn_buy_runner(self.refuel_safe, results_sender);
+    }
+
+    fn on_results_buy(
+        &mut self,
+        attempt: u64,
+        res: Result<cowswap::BuyOutcome, runner::Error>,
+        results_sender: &mpsc::Sender<Results>,
+    ) {
+        if attempt != self.buy_attempt {
+            tracing::debug!(?res, "ignoring result of a cancelled wxHOPR purchase");
+            return;
+        }
+        // The attempt had its one further try at the order it was handed.
+        self.buy_unreclaimed = None;
+        self.buy = match res {
+            Ok(outcome) => {
+                tracing::info!(%outcome, "wxHOPR purchase attempt done");
+                self.buy_recheck = false;
+                self.buy_issue = None;
+                // More xDAI arriving is a new purchase, not a retry; the cooldown only throttles failures.
+                BuyState::Idle
+            }
+            Err(err) => {
+                if let runner::Error::Refuel(cowswap::Error::Unfilled {
+                    order,
+                    reclaimed: false,
+                }) = &err
+                {
+                    self.buy_unreclaimed = Some(*order);
+                }
+                tracing::warn!(%err, "wxHOPR purchase failed - next attempt after cooldown");
+                self.buy_issue = Some(startup_issue::failed(self.buy_issue.as_ref(), &err));
+                self.buy_recheck = true;
+                BuyState::CoolingDown(Instant::now())
+            }
+        };
+        // Also moves what an attempt that failed between wrap and forward left on the node.
+        self.restart_node_wxhopr_sweep(results_sender);
+    }
+
+    /// Dropping the attempt abandons only its wait: a placed order still fills or expires, and the recheck picks it up.
+    fn cancel_buy_attempt(&mut self, results_sender: &mpsc::Sender<Results>) {
+        if matches!(self.buy, BuyState::InFlight) {
+            self.cancel_buy.cancel();
+            self.cancel_buy = self.cancel_on_shutdown.child_token();
+            self.buy_attempt += 1;
+            self.buy_recheck = true;
+            self.buy = BuyState::Idle;
+            self.restart_node_wxhopr_sweep(results_sender);
+        }
+    }
+
+    fn spawn_buy_runner(&self, safe_address: Option<Address>, results_sender: &mpsc::Sender<Results>) {
+        let cancel = self.cancel_buy.clone();
+        let attempt = self.buy_attempt;
+        let worker_params = self.worker_params.clone();
+        let blokli_timeout = self.config.blokli.request_timeout;
+        let cfg = self.config.cowswap.buy_attempt();
+        let unreclaimed = self.buy_unreclaimed;
+        let results_sender = results_sender.clone();
+        tokio::spawn(async move {
+            cancel
+                .run_until_cancelled(runner::buy_wxhopr(
+                    worker_params,
+                    blokli_timeout,
+                    cfg,
+                    safe_address,
+                    attempt,
+                    unreclaimed,
+                    results_sender,
+                ))
+                .await
+        });
+    }
+
+    fn stop_node_wxhopr_sweep(&mut self) {
+        self.cancel_node_wxhopr.cancel();
+        self.cancel_node_wxhopr = self.cancel_on_shutdown.child_token();
+    }
+
+    /// Stops the running chain first, so two never run side by side.
+    fn restart_node_wxhopr_sweep(&mut self, results_sender: &mpsc::Sender<Results>) {
+        self.stop_node_wxhopr_sweep();
+        self.spawn_node_wxhopr_withdraw_runner(results_sender, Duration::ZERO);
+    }
+
     fn trigger_deploy_safe(&mut self, results_sender: &mpsc::Sender<Results>) {
         if let Phase::CheckingSafe {
             node_balance: Querying::Success(presafe),
@@ -1889,14 +2173,20 @@ impl Core {
                 tracing::info!(balance = %presafe, "waiting for minimum balance recommendation before safe deployment");
                 return;
             };
-            if presafe.node_wxhopr < recommendation.wxhopr || presafe.node_xdai < recommendation.xdai {
+            if presafe.node_xdai < recommendation.xdai {
                 tracing::warn!(
                     balance = %presafe,
-                    required_wxhopr = %recommendation.wxhopr,
                     required_xdai = %recommendation.xdai,
-                    "insufficient funds to start safe deployment - waiting for funding"
+                    "insufficient xDAI to start safe deployment - waiting for funding"
                 );
+            } else if matches!(self.buy, BuyState::InFlight) {
+                // It shares the node's nonce, and its wxHOPR is what the deployment takes along.
+                tracing::debug!(balance = %presafe, "safe deployment waits for the wxHOPR purchase");
+            } else if presafe.node_wxhopr < recommendation.fee_to_start {
+                // No Safe for a purchase that never fills: the wxHOPR comes first.
+                self.trigger_buy(presafe.node_xdai, results_sender);
             } else {
+                self.start_fee_in_hand = true;
                 self.phase = Phase::DeployingSafe {
                     node_balance: Querying::Success(presafe.clone()),
                     query_safe: Querying::Success(None),
@@ -2119,6 +2409,7 @@ impl Core {
         self.refuel_safe = None;
         self.refuel_safe_denied = false;
         self.cancel_refuel_attempt();
+        self.cancel_buy_attempt(results_sender);
         self.spawn_hopr_runner(safe_module, results_sender, delay);
     }
 
@@ -2138,10 +2429,12 @@ impl Core {
         if matches!(self.refuel, RefuelState::Disabled) && self.refuel_disabled_safe != self.refuel_safe {
             self.refuel = RefuelState::Idle;
         }
-        if self.config.refuel.enabled {
+        let cowswap = &self.config.cowswap;
+        if !cowswap.wxhopr2xdai.enabled {
+            tracing::info!("auto-refuel disabled by [cowswap.wxhopr2xdai] enabled = false");
+        }
+        if cowswap.wxhopr2xdai.enabled || cowswap.xdai2wxhopr.enabled {
             self.spawn_node_balance_runner(results_sender, Duration::ZERO);
-        } else {
-            tracing::info!("auto-refuel disabled by [refuel] enabled = false");
         }
     }
 
@@ -2185,7 +2478,7 @@ impl Core {
         } = &self.phase
         else {
             tracing::warn!(?chain_safe, phase = ?self.phase, "cached safe check answered in unexpected phase");
-            self.deny_refuel_safe_unless(chain_safe.as_ref());
+            self.deny_refuel_safe_unless(chain_safe.as_ref(), results_sender);
             return;
         };
         let cache_confirmed = chain_safe.as_ref().is_some_and(|chain| chain.matches(cached_safe));
@@ -2200,7 +2493,7 @@ impl Core {
                 ?chain_safe,
                 "cached safe differs from chain but the hopr runner already finished"
             );
-            self.deny_refuel_safe_unless(chain_safe.as_ref());
+            self.deny_refuel_safe_unless(chain_safe.as_ref(), results_sender);
             return;
         }
         self.set_aside_cached_safe().await;
@@ -2979,12 +3272,29 @@ impl Core {
                     node_balance.issue(),
                     query_safe.issue(),
                     deploy_safe_issue.as_ref(),
+                    self.buy_issue.as_ref(),
                     self.minimum_balance_recommendation_issue.as_ref(),
                     self.start_issue.as_ref(),
                 ]);
                 command::preparing_safe(self.node_address, &balance, issue, self.minimum_balance_recommendation)
             }
             Phase::DeployingSafe { .. } => command::deploying_safe(self.node_address),
+            Phase::FundingSafe { balances, .. } => {
+                let funded = match &balances {
+                    Querying::Success(pre_start) => Some(pre_start.funded()),
+                    _ => None,
+                };
+                let issue = startup_issue::longest([
+                    balances.issue(),
+                    self.buy_issue.as_ref(),
+                    self.minimum_balance_recommendation_issue.as_ref(),
+                ]);
+                if self.start_fee_in_hand {
+                    command::warmup(None, None, issue)
+                } else {
+                    command::preparing_safe(self.node_address, &funded, issue, self.minimum_balance_recommendation)
+                }
+            }
             Phase::Starting {
                 edgli_init_state,
                 issue,
@@ -3666,7 +3976,25 @@ impl RefuelState {
     }
 }
 
-/// Whether a refuel may call api.cow.fi outside a tunnel; asked only with `refuel.only_when_connected` off.
+/// What Core keeps between wxHOPR purchases to decide whether the next attempt may start.
+#[derive(Debug)]
+enum BuyState {
+    Idle,
+    InFlight,
+    /// Since when; set after a failed or expired attempt, a fill does not wait.
+    CoolingDown(Instant),
+}
+
+impl BuyState {
+    fn cooldown_remaining(&self, cooldown: Duration, now: Instant) -> Option<Duration> {
+        match self {
+            BuyState::CoolingDown(at) => cooldown.checked_sub(now.saturating_duration_since(*at)),
+            _ => None,
+        }
+    }
+}
+
+/// Whether a refuel may call api.cow.fi outside a tunnel; asked only with `cowswap.wxhopr2xdai.only_when_connected` off.
 ///
 /// A target without a tunnel means the killswitch blocks the call, or a WAN call would leak the real IP.
 /// A node that has yet to run cannot have a tunnel and already starts over the WAN, so only the armed
@@ -4340,6 +4668,583 @@ mod tests {
         core.on_results_refuel(safe_address(&chain_safe()), core.refuel_attempt, Err(unreadable.into()));
 
         assert!(matches!(core.refuel, RefuelState::CoolingDown(_)));
+    }
+
+    fn xdai(amount: &str) -> balance::Balance<balance::XDai> {
+        amount.parse().expect("valid xDAI amount")
+    }
+
+    /// On a confirmed Safe, with the look every start owes an unfinished purchase already taken.
+    async fn core_ready_to_buy() -> TestCore {
+        let mut test = fresh_core().await;
+        test.core.refuel_safe = Some(safe_address(&chain_safe()));
+        test.core.buy_recheck = false;
+        test
+    }
+
+    fn unfilled(order: cowswap::PlacedOrder, reclaimed: bool) -> runner::Error {
+        cowswap::Error::Unfilled { order, reclaimed }.into()
+    }
+
+    #[tokio::test]
+    async fn a_refuel_fires_below_its_configured_line_and_not_at_it() {
+        let TestCore {
+            mut core,
+            results,
+            _state_home,
+            ..
+        } = fresh_core().await;
+        core.phase = Phase::Connected(attempt("exit", UpPhase::AdjustToMain));
+        core.refuel_safe = Some(safe_address(&chain_safe()));
+
+        core.trigger_refuel(xdai("0.005 xDai"), &results);
+        assert!(matches!(core.refuel, RefuelState::Idle));
+
+        core.trigger_refuel(xdai("0.0049 xDai"), &results);
+        core.cancel_on_shutdown.cancel();
+        assert!(matches!(core.refuel, RefuelState::InFlight { forced: false }));
+    }
+
+    #[tokio::test]
+    async fn a_purchase_fires_at_its_line_and_not_below() {
+        let TestCore {
+            mut core,
+            results,
+            _state_home,
+            ..
+        } = core_ready_to_buy().await;
+
+        core.trigger_buy(xdai("0.9999 xDai"), &results);
+        assert!(matches!(core.buy, BuyState::Idle));
+
+        core.trigger_buy(xdai("1 xDai"), &results);
+        core.cancel_on_shutdown.cancel();
+        assert!(matches!(core.buy, BuyState::InFlight));
+    }
+
+    // A fill leaves xHOPR on the node and no spare xDAI, so only a look below the line finds it.
+    #[tokio::test]
+    async fn the_first_look_after_a_start_checks_for_an_unfinished_purchase() {
+        let TestCore {
+            mut core,
+            results,
+            _state_home,
+            ..
+        } = fresh_core().await;
+        core.refuel_safe = Some(safe_address(&chain_safe()));
+
+        core.trigger_buy(xdai("0.01 xDai"), &results);
+        core.cancel_on_shutdown.cancel();
+
+        assert!(matches!(core.buy, BuyState::InFlight));
+    }
+
+    #[tokio::test]
+    async fn a_purchase_needs_a_confirmed_safe_and_stays_off_when_disabled() {
+        let TestCore {
+            mut core,
+            results,
+            _state_home,
+            ..
+        } = core_ready_to_buy().await;
+
+        core.refuel_safe = None;
+        core.trigger_buy(xdai("5 xDai"), &results);
+        assert!(matches!(core.buy, BuyState::Idle));
+
+        core.refuel_safe = Some(safe_address(&chain_safe()));
+        core.config.cowswap.xdai2wxhopr.enabled = false;
+        core.trigger_buy(xdai("5 xDai"), &results);
+        assert!(matches!(core.buy, BuyState::Idle));
+    }
+
+    #[tokio::test]
+    async fn a_finished_purchase_rearms_at_once_and_stops_looking_below_the_line() {
+        let TestCore {
+            mut core,
+            results,
+            _state_home,
+            ..
+        } = fresh_core().await;
+        core.refuel_safe = Some(safe_address(&chain_safe()));
+        core.buy = BuyState::InFlight;
+
+        let filled = cowswap::BuyOutcome::Filled {
+            bought: Default::default(),
+        };
+        core.on_results_buy(core.buy_attempt, Ok(filled), &results);
+        assert!(matches!(core.buy, BuyState::Idle));
+
+        core.trigger_buy(xdai("0.5 xDai"), &results);
+        assert!(matches!(core.buy, BuyState::Idle));
+        core.trigger_buy(xdai("2 xDai"), &results);
+        core.cancel_on_shutdown.cancel();
+        assert!(matches!(core.buy, BuyState::InFlight));
+    }
+
+    #[tokio::test]
+    async fn a_failed_purchase_cools_down_and_then_looks_again_below_the_line() {
+        let TestCore {
+            mut core,
+            results,
+            _state_home,
+            ..
+        } = core_ready_to_buy().await;
+        core.buy = BuyState::InFlight;
+
+        let unreadable = worker_params::Error::PassFileMissing { dir: "identity".into() };
+        core.on_results_buy(core.buy_attempt, Err(unreadable.into()), &results);
+        core.trigger_buy(xdai("5 xDai"), &results);
+        assert!(matches!(core.buy, BuyState::CoolingDown(_)));
+
+        core.config.cowswap.xdai2wxhopr.cooldown = Duration::ZERO;
+        core.trigger_buy(xdai("0.01 xDai"), &results);
+        core.cancel_on_shutdown.cancel();
+        assert!(matches!(core.buy, BuyState::InFlight));
+    }
+
+    #[tokio::test]
+    async fn an_order_left_unreclaimed_is_handed_to_one_more_attempt_only() {
+        let TestCore {
+            mut core,
+            results,
+            _state_home,
+            ..
+        } = core_ready_to_buy().await;
+        let order = cowswap::PlacedOrder {
+            sell: Default::default(),
+            valid_to: 1_900_000_000,
+        };
+
+        core.buy = BuyState::InFlight;
+        core.on_results_buy(core.buy_attempt, Err(unfilled(order, true)), &results);
+        assert_eq!(core.buy_unreclaimed, None);
+
+        core.buy = BuyState::InFlight;
+        core.on_results_buy(core.buy_attempt, Err(unfilled(order, false)), &results);
+        assert_eq!(core.buy_unreclaimed, Some(order));
+
+        core.buy = BuyState::InFlight;
+        let unreadable = worker_params::Error::PassFileMissing { dir: "identity".into() };
+        core.on_results_buy(core.buy_attempt, Err(unreadable.into()), &results);
+        assert_eq!(core.buy_unreclaimed, None);
+    }
+
+    #[tokio::test]
+    async fn a_node_restart_stops_the_purchase_and_its_late_result_decides_nothing() {
+        let TestCore {
+            mut core,
+            results,
+            _state_home,
+            ..
+        } = core_ready_to_buy().await;
+        core.buy = BuyState::InFlight;
+        let (attempt, cancelled) = (core.buy_attempt, core.cancel_buy.clone());
+
+        core.start_hopr_runner(chain_safe(), &results);
+        assert!(cancelled.is_cancelled());
+        assert!(matches!(core.buy, BuyState::Idle));
+
+        core.on_results_buy(attempt, Ok(cowswap::BuyOutcome::NothingToSwap), &results);
+        core.cancel_on_shutdown.cancel();
+        // Still owed: the cancelled attempt may have placed an order that fills later.
+        assert!(core.buy_recheck);
+    }
+
+    fn wxhopr(wei: u64) -> balance::Balance<balance::WxHOPR> {
+        balance::Balance::<balance::WxHOPR>::from(wei)
+    }
+
+    fn recommendation(fee_to_start: u64) -> balance::BalanceRecommendation {
+        balance::BalanceRecommendation {
+            wxhopr: wxhopr(1_000_000),
+            xdai: xdai("0.005 xDai"),
+            channel_stakes: wxhopr(1_000_000),
+            pix_pool: wxhopr(0),
+            fee_to_start: wxhopr(fee_to_start),
+            txs_to_start: 3,
+            xdai_fee_per_tx: xdai("0.001 xDai"),
+            topup_headroom: wxhopr(0),
+            pix_top_up: wxhopr(0),
+            pix_min_available: wxhopr(0),
+            channel_max_balance: wxhopr(1),
+        }
+    }
+
+    fn pre_start(node_xdai: &str, node_wxhopr: u64, safe_wxhopr: u64) -> Results {
+        Results::PreStartBalances {
+            res: Ok(balance::PreStart {
+                node: balance::PreSafe {
+                    node_xdai: xdai(node_xdai),
+                    node_wxhopr: wxhopr(node_wxhopr),
+                },
+                safe_wxhopr: wxhopr(safe_wxhopr),
+            }),
+        }
+    }
+
+    fn checking_safe(node_xdai: &str) -> Phase {
+        checking_safe_holding(node_xdai, 0)
+    }
+
+    fn checking_safe_holding(node_xdai: &str, node_wxhopr: u64) -> Phase {
+        Phase::CheckingSafe {
+            node_balance: Querying::Success(balance::PreSafe {
+                node_xdai: xdai(node_xdai),
+                node_wxhopr: wxhopr(node_wxhopr),
+            }),
+            query_safe: Querying::Success(None),
+            deploy_safe_issue: None,
+        }
+    }
+
+    /// The chain just named the node's Safe, the key-binding fee is known, no purchase is owed a look.
+    async fn core_funding_safe(fee_to_start: u64) -> TestCore {
+        let mut test = fresh_core().await;
+        test.core.phase = checking_safe("5 xDai");
+        test.core
+            .on_results(
+                Results::QuerySafe {
+                    res: Ok(Some(chain_safe())),
+                },
+                &test.results,
+            )
+            .await;
+        test.core.minimum_balance_recommendation = Some(recommendation(fee_to_start));
+        test.core.buy_recheck = false;
+        test
+    }
+
+    fn bought() -> Result<cowswap::BuyOutcome, runner::Error> {
+        Ok(cowswap::BuyOutcome::Filled {
+            bought: Default::default(),
+        })
+    }
+
+    async fn core_without_safe(fee_to_start: u64) -> TestCore {
+        let mut test = fresh_core().await;
+        test.core.minimum_balance_recommendation = Some(recommendation(fee_to_start));
+        test.core.buy_recheck = false;
+        test
+    }
+
+    #[tokio::test]
+    async fn xdai_alone_buys_wxhopr_before_any_safe_is_deployed() {
+        let TestCore {
+            mut core,
+            results,
+            _state_home,
+            ..
+        } = core_without_safe(10).await;
+
+        core.phase = checking_safe("0.9999 xDai");
+        core.trigger_deploy_safe(&results);
+        assert!(matches!(core.buy, BuyState::Idle));
+
+        core.phase = checking_safe("3 xDai");
+        core.trigger_deploy_safe(&results);
+        assert!(matches!(core.buy, BuyState::InFlight));
+        assert!(matches!(core.phase, Phase::CheckingSafe { .. }));
+        assert!(matches!(core.build_status().run_mode, RunMode::PreparingSafe { .. }));
+
+        // The wxHOPR shows on the node before the attempt reports back.
+        core.phase = checking_safe_holding("0.01 xDai", 10);
+        core.trigger_deploy_safe(&results);
+        assert!(matches!(core.phase, Phase::CheckingSafe { .. }));
+
+        let attempt = core.buy_attempt;
+        core.on_results(Results::BuyWxhopr { attempt, res: bought() }, &results)
+            .await;
+        core.trigger_deploy_safe(&results);
+        assert!(matches!(core.phase, Phase::DeployingSafe { .. }));
+        assert!(matches!(core.build_status().run_mode, RunMode::DeployingSafe { .. }));
+
+        core.on_results(Results::DeploySafe { res: Ok(chain_safe()) }, &results)
+            .await;
+        core.cancel_on_shutdown.cancel();
+        assert!(matches!(core.phase, Phase::FundingSafe { .. }));
+        assert!(matches!(core.build_status().run_mode, RunMode::Warmup { .. }));
+    }
+
+    #[tokio::test]
+    async fn wxhopr_on_the_node_deploys_the_safe_without_a_purchase() {
+        let TestCore {
+            mut core,
+            results,
+            _state_home,
+            ..
+        } = core_without_safe(10).await;
+
+        core.phase = checking_safe_holding("5 xDai", 9);
+        core.trigger_deploy_safe(&results);
+        assert!(matches!(core.phase, Phase::CheckingSafe { .. }));
+        assert!(matches!(core.buy, BuyState::InFlight));
+        let attempt = core.buy_attempt;
+        core.on_results(Results::BuyWxhopr { attempt, res: bought() }, &results)
+            .await;
+
+        core.phase = checking_safe_holding("0.0049 xDai", 10);
+        core.trigger_deploy_safe(&results);
+        assert!(matches!(core.phase, Phase::CheckingSafe { .. }));
+
+        core.phase = checking_safe_holding("0.005 xDai", 10);
+        core.trigger_deploy_safe(&results);
+        core.cancel_on_shutdown.cancel();
+        assert!(matches!(core.phase, Phase::DeployingSafe { .. }));
+        assert!(matches!(core.buy, BuyState::Idle));
+    }
+
+    #[tokio::test]
+    async fn a_failed_purchase_before_the_safe_shows_on_the_funding_screen() {
+        let TestCore {
+            mut core,
+            results,
+            _state_home,
+            ..
+        } = core_without_safe(10).await;
+        core.phase = checking_safe("3 xDai");
+        core.trigger_deploy_safe(&results);
+
+        let order = cowswap::PlacedOrder {
+            sell: Default::default(),
+            valid_to: 0,
+        };
+        let attempt = core.buy_attempt;
+        let res = Err(unfilled(order, true));
+        core.on_results(Results::BuyWxhopr { attempt, res }, &results).await;
+        core.trigger_deploy_safe(&results);
+        core.cancel_on_shutdown.cancel();
+
+        assert!(matches!(core.buy, BuyState::CoolingDown(_)));
+        let RunMode::PreparingSafe { issue, .. } = core.build_status().run_mode else {
+            panic!("expected the funding screen");
+        };
+        assert!(issue.is_some_and(|issue| issue.message.contains("expired unfilled")));
+    }
+
+    #[tokio::test]
+    async fn a_starting_node_buys_nothing_until_the_chain_confirms_its_safe() {
+        let TestCore {
+            mut core,
+            results,
+            _state_home,
+            ..
+        } = core_without_safe(10).await;
+        core.phase = Phase::Starting {
+            safe_module: cached_safe(),
+            edgli_init_state: None,
+            issue: None,
+        };
+
+        core.trigger_buy(xdai("5 xDai"), &results);
+        core.cancel_on_shutdown.cancel();
+        assert!(matches!(core.buy, BuyState::Idle));
+    }
+
+    #[tokio::test]
+    async fn a_safe_found_or_deployed_waits_for_the_key_binding_fee_uncached() {
+        let TestCore {
+            mut core,
+            results,
+            _state_home,
+            ..
+        } = core_funding_safe(10).await;
+        let cache_dir = core.worker_params.network_cache_dir();
+
+        assert!(matches!(core.phase, Phase::FundingSafe { .. }));
+        assert_eq!(core.refuel_safe, Some(safe_address(&chain_safe())));
+        assert!(core.hopr_runner.is_none());
+        assert!(!hopr_config::safe_file(&cache_dir).exists());
+
+        core.phase = Phase::DeployingSafe {
+            node_balance: Querying::Init,
+            query_safe: Querying::Success(None),
+            previous_issue: None,
+        };
+        core.on_results(Results::DeploySafe { res: Ok(chain_safe()) }, &results)
+            .await;
+        core.cancel_on_shutdown.cancel();
+
+        assert!(matches!(core.phase, Phase::FundingSafe { .. }));
+        assert!(core.hopr_runner.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_safe_that_covers_the_key_binding_fee_starts_the_node() {
+        let TestCore {
+            mut core,
+            results,
+            _state_home,
+            ..
+        } = core_funding_safe(10).await;
+
+        core.on_results(pre_start("0.01 xDai", 0, 9), &results).await;
+        assert!(matches!(core.phase, Phase::FundingSafe { .. }));
+
+        core.on_results(pre_start("0.01 xDai", 0, 10), &results).await;
+        core.cancel_on_shutdown.cancel();
+
+        assert!(starting_safe(&core.phase).is_some_and(|safe| safe.matches(&chain_safe())));
+        assert!(core.hopr_runner.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_bound_key_starts_the_node_on_an_empty_safe() {
+        let TestCore {
+            mut core,
+            results,
+            _state_home,
+            ..
+        } = core_funding_safe(0).await;
+
+        core.on_results(pre_start("0.01 xDai", 0, 0), &results).await;
+        core.cancel_on_shutdown.cancel();
+
+        assert!(starting_safe(&core.phase).is_some_and(|safe| safe.matches(&chain_safe())));
+    }
+
+    #[tokio::test]
+    async fn an_empty_safe_buys_its_wxhopr_at_the_purchase_line() {
+        let TestCore {
+            mut core,
+            results,
+            _state_home,
+            ..
+        } = core_funding_safe(10).await;
+
+        core.on_results(pre_start("0.9999 xDai", 0, 0), &results).await;
+        assert!(matches!(core.buy, BuyState::Idle));
+
+        core.on_results(pre_start("5 xDai", 0, 0), &results).await;
+        core.cancel_on_shutdown.cancel();
+
+        assert!(matches!(core.buy, BuyState::InFlight));
+        assert!(matches!(core.phase, Phase::FundingSafe { .. }));
+    }
+
+    #[tokio::test]
+    async fn wxhopr_on_the_node_is_moved_to_the_safe_instead_of_buying() {
+        let TestCore {
+            mut core,
+            results,
+            _state_home,
+            ..
+        } = core_funding_safe(10).await;
+
+        core.on_results(pre_start("5 xDai", 4, 0), &results).await;
+        assert!(core.pre_start_sweep);
+        assert!(matches!(core.buy, BuyState::Idle));
+
+        // Until the move reports, a balance that looks sufficient decides nothing.
+        core.on_results(pre_start("5 xDai", 4, 10), &results).await;
+        assert!(matches!(core.phase, Phase::FundingSafe { .. }));
+
+        core.on_results(Results::PreStartSweep { res: Ok(()) }, &results).await;
+        core.cancel_on_shutdown.cancel();
+        assert!(!core.pre_start_sweep);
+    }
+
+    #[tokio::test]
+    async fn the_node_start_waits_for_a_running_purchase_and_for_the_fee_to_be_known() {
+        let TestCore {
+            mut core,
+            results,
+            _state_home,
+            ..
+        } = core_funding_safe(10).await;
+
+        core.buy = BuyState::InFlight;
+        core.on_results(pre_start("0.01 xDai", 0, 10), &results).await;
+        assert!(matches!(core.phase, Phase::FundingSafe { .. }));
+
+        core.buy = BuyState::Idle;
+        core.minimum_balance_recommendation = None;
+        core.on_results(pre_start("0.01 xDai", 0, 10), &results).await;
+        core.cancel_on_shutdown.cancel();
+
+        assert!(matches!(core.phase, Phase::FundingSafe { .. }));
+        assert!(core.hopr_runner.is_none());
+    }
+
+    #[tokio::test]
+    async fn the_funding_screen_counts_safe_wxhopr_and_shows_why_a_purchase_failed() {
+        let TestCore {
+            mut core,
+            results,
+            _state_home,
+            ..
+        } = core_funding_safe(10).await;
+        core.buy = BuyState::InFlight;
+        core.buy_attempt = 1;
+
+        core.on_results(pre_start("0.01 xDai", 2, 3), &results).await;
+        core.on_results(
+            Results::BuyWxhopr {
+                attempt: 1,
+                res: Err(unfilled(
+                    cowswap::PlacedOrder {
+                        sell: Default::default(),
+                        valid_to: 0,
+                    },
+                    true,
+                )),
+            },
+            &results,
+        )
+        .await;
+        core.cancel_on_shutdown.cancel();
+
+        let RunMode::PreparingSafe { node_wxhopr, issue, .. } = core.build_status().run_mode else {
+            panic!("expected the funding screen");
+        };
+        assert_eq!(node_wxhopr, wire::wxhopr(wxhopr(5)));
+        assert!(issue.is_some_and(|issue| issue.message.contains("expired unfilled")));
+    }
+
+    #[tokio::test]
+    async fn a_safe_denied_on_chain_stops_the_purchase_heading_for_it() {
+        let TestCore {
+            mut core,
+            results,
+            _state_home,
+            ..
+        } = fresh_core().await;
+        core.phase = Phase::HoprSyncing;
+        core.refuel_safe = Some(safe_address(&cached_safe()));
+        core.buy = BuyState::InFlight;
+        let cancelled = core.cancel_buy.clone();
+
+        let denied = Results::CachedSafeChecked {
+            chain_safe: Some(chain_safe()),
+        };
+        core.on_results(denied, &results).await;
+
+        assert!(cancelled.is_cancelled());
+        assert!(matches!(core.buy, BuyState::Idle));
+    }
+
+    // Both would move the node's wxHOPR to the Safe, on the same nonce.
+    #[tokio::test]
+    async fn the_wxhopr_sweep_is_held_while_a_purchase_runs() {
+        let TestCore {
+            mut core,
+            results,
+            _state_home,
+            ..
+        } = core_ready_to_buy().await;
+        let sweep_before = core.cancel_node_wxhopr.clone();
+
+        core.trigger_buy(xdai("2 xDai"), &results);
+        assert!(sweep_before.is_cancelled());
+
+        let sweep_during = core.cancel_node_wxhopr.clone();
+        core.on_results(Results::NodeWxhoprWithdraw { res: Ok(()) }, &results)
+            .await;
+        assert!(!sweep_during.is_cancelled());
+
+        core.on_results_buy(core.buy_attempt, Ok(cowswap::BuyOutcome::NothingToSwap), &results);
+        core.cancel_on_shutdown.cancel();
+        assert!(matches!(core.buy, BuyState::Idle));
     }
 
     #[tokio::test]
@@ -5136,7 +6041,7 @@ mod tests {
         assert_eq!(core.refuel_on_request(true, &results), ipc::RefuelResponse::NotReady);
 
         core.refuel_safe = Some(safe_address(&chain_safe()));
-        core.config.refuel.enabled = false;
+        core.config.cowswap.wxhopr2xdai.enabled = false;
         assert_eq!(core.refuel_on_request(true, &results), ipc::RefuelResponse::Disabled);
     }
 
@@ -5145,7 +6050,7 @@ mod tests {
         let TestCore {
             mut core, _state_home, ..
         } = fresh_core().await;
-        assert!(core.config.refuel.only_when_connected);
+        assert!(core.config.cowswap.wxhopr2xdai.only_when_connected);
 
         for phase in [starting(), Phase::HoprSyncing, Phase::HoprRunning] {
             core.phase = phase;
@@ -5156,7 +6061,7 @@ mod tests {
         core.target = Some("exit".to_string());
         assert!(core.refuel_reaches_cow(false));
 
-        core.config.refuel.only_when_connected = false;
+        core.config.cowswap.wxhopr2xdai.only_when_connected = false;
         assert!(core.refuel_reaches_cow(false));
         core.phase = Phase::HoprRunning;
         assert!(!core.refuel_reaches_cow(false));
