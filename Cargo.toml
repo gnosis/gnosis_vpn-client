@@ -20,7 +20,7 @@ bytesize = "~2.7.0"
 cfg-if = "~1.0.5"
 clap = { version = "~4.6.7", features = ["derive", "env"] }
 clap_complete = "~4.6.11"
-edgli = { git = "https://github.com/hoprnet/edge-client.git", branch = "main", default-features = false, features = [
+edgli = { git = "https://github.com/hoprnet/edge-client.git", rev = "b666f6397195486ad39003af3a8c495d7ca08647", default-features = false, features = [
   # No PIX deposit pool here: edgli's `pix-test` and `pix-curvy` are mutually exclusive, and a
   # feature listed on a workspace dependency cannot be switched off by a member. Every crate
   # forwards one, `pix-curvy` by default; see the `pix-test` build in nix/gnosisvpn.nix.
@@ -35,12 +35,12 @@ exitcode = "~1.1.2"
 futures = "~0.3.34"
 futures-util = "~0.3.34"
 # only for the feature: edgli's `telemetry` doesn't forward `hopr-strategy/telemetry`
-hopr-strategy = { version = "~12.0.0", default-features = false, features = [
+hopr-strategy = { git = "https://github.com/hoprnet/hopr-strategy", rev = "5df665254421fa9041b29cb901baf6eaf6a29e8f", default-features = false, features = [
   "telemetry",
 ] }
-# Pinned by BRANCH to match edgli's own `hopr-lib` pin: cargo treats `?branch=X#sha` and
+# Pinned by REV to match edgli's own `hopr-lib` pin: cargo treats `?branch=X#sha` and
 # `?rev=sha` as distinct sources, so mixing them vendors hoprnet twice and fails to compile.
-hopr-utils-session = { git = "https://github.com/hoprnet/hoprnet", branch = "master", features = [
+hopr-utils-session = { git = "https://github.com/hoprnet/hoprnet", rev = "a6cb56e530c92c2ffb8522aa1c4c260b4f64e73e", features = [
   "runtime-tokio",
 ] }
 human-bandwidth = "~0.1.4"
