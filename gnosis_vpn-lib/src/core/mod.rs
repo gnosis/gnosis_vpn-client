@@ -197,6 +197,8 @@ pub struct Core {
     pix_hold_failures: PixHoldFailures,
     /// Retry budget of the current connect attempts; reset once connected or on a user disconnect or switch.
     connect_retries: Option<ExponentialBackoff>,
+    /// Takes over from `connect_retries` for payment blockers only; reset with it.
+    unfunded_retries: Option<ExponentialBackoff>,
     /// What holds the connect up; kept across in-place retries so the count spans them.
     connect_issue: Option<ipc::ConnectIssue>,
     /// Bumped on every connection teardown so an already-queued RetryConnect of an older attempt is dropped.
@@ -397,6 +399,7 @@ impl Core {
             reconnecting_since: None,
             pix_hold_failures: PixHoldFailures::default(),
             connect_retries: None,
+            unfunded_retries: None,
             connect_issue: None,
             start_retries: None,
             start_issue: None,
@@ -715,6 +718,7 @@ impl Core {
                         self.target_since = None;
                         self.reconnecting_since = None;
                         self.connect_retries = None;
+                        self.unfunded_retries = None;
                         self.connect_issue = None;
                         self.pix_hold_failures = PixHoldFailures::default();
                         self.abandon_resume(results_sender).await;
@@ -1137,6 +1141,7 @@ impl Core {
                     tracing::info!(%conn, "connection established successfully");
                     self.reconnecting_since = None;
                     self.connect_retries = None;
+                    self.unfunded_retries = None;
                     self.connect_issue = None;
                     conn.connected();
                     self.phase = Phase::Connected(conn.clone());
@@ -1197,7 +1202,10 @@ impl Core {
                         .next();
                     // A node restart cannot fix payment blockers.
                     if delay.is_none() && payment_blocked {
-                        delay = self.connect_retries.insert(UNFUNDED_RETRY_BACKOFF.build()).next();
+                        delay = self
+                            .unfunded_retries
+                            .get_or_insert_with(|| UNFUNDED_RETRY_BACKOFF.build())
+                            .next();
                     }
                     let Some(delay) = delay else {
                         tracing::info!(id = %conn.destination.connect_id, "restarting connection worker process due to final connection error");
@@ -3330,6 +3338,7 @@ impl Core {
         self.cancel_session_deposits(closed_sessions(conn, None));
         self.cancel_connection.cancel();
         self.connect_retries = None;
+        self.unfunded_retries = None;
         self.connect_issue = None;
         self.connection_generation += 1;
         self.cancel_connection = self.cancel_on_shutdown.child_token();
@@ -3429,6 +3438,7 @@ impl Core {
     async fn reset_connect_attempt(&mut self, results_sender: &mpsc::Sender<Results>) {
         self.reconnecting_since = None;
         self.connect_retries = None;
+        self.unfunded_retries = None;
         self.connect_issue = None;
         self.abandon_resume(results_sender).await;
     }
@@ -4750,6 +4760,20 @@ mod tests {
 
         for _ in 0..3 {
             let err = connection::up::Error::Runtime("boom".to_string());
+            assert!(fail_connecting(&mut core, &results, err).await);
+        }
+
+        let err = connection::up::Error::Runtime("boom".to_string());
+        assert!(!fail_connecting(&mut core, &results, err).await);
+        core.cancel_on_shutdown.cancel();
+    }
+
+    #[tokio::test]
+    async fn a_non_payment_failure_after_unfunded_retries_restarts_the_worker() {
+        let TestCore { mut core, results, .. } = fresh_core().await;
+
+        for _ in 0..5 {
+            let err = connection::up::Error::Payment(Deposit::Failed);
             assert!(fail_connecting(&mut core, &results, err).await);
         }
 
