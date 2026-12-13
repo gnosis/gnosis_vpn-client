@@ -223,8 +223,13 @@ const CONNECT_RETRY_BACKOFF: ExponentialBuilder = ExponentialBuilder::new()
     .with_factor(2.0)
     .with_jitter()
     .with_max_times(3);
-/// A fresh worker cannot fund a deposit; paced like the pool refill retry.
-const UNFUNDED_RETRY_DELAY: Duration = Duration::from_secs(60);
+/// Never gives up: a top-up or a cheaper relayer quote can still let the deposit through.
+const UNFUNDED_RETRY_BACKOFF: ExponentialBuilder = ExponentialBuilder::new()
+    .with_min_delay(Duration::from_secs(20))
+    .with_max_delay(Duration::from_secs(5 * 60))
+    .with_factor(2.0)
+    .with_jitter()
+    .without_max_times();
 const HOPR_START_MAX_DELAY: Duration = Duration::from_secs(5 * 60);
 /// Never gives up: funds or the chain service can still arrive; final errors stop it instead.
 const HOPR_START_BACKOFF: ExponentialBuilder = ExponentialBuilder::new()
@@ -1175,7 +1180,7 @@ impl Core {
                         ),
                         None => (err.message(), err.issue()),
                     };
-                    let unfunded = matches!(
+                    let payment_blocked = matches!(
                         issue,
                         ipc::ConnectIssueKind::PaymentFailed | ipc::ConnectIssueKind::InsufficientFunds
                     );
@@ -1186,18 +1191,18 @@ impl Core {
                         self.reconnecting_since = None;
                         return true;
                     }
-                    let delay = self
+                    let mut delay = self
                         .connect_retries
                         .get_or_insert_with(|| CONNECT_RETRY_BACKOFF.build())
                         .next();
-                    let delay = match delay {
-                        Some(delay) => delay,
-                        None if unfunded => UNFUNDED_RETRY_DELAY,
-                        None => {
-                            tracing::info!(id = %conn.destination.connect_id, "restarting connection worker process due to final connection error");
-                            self.reconnecting_since = None;
-                            return false;
-                        }
+                    // A node restart cannot fix payment blockers.
+                    if delay.is_none() && payment_blocked {
+                        delay = self.connect_retries.insert(UNFUNDED_RETRY_BACKOFF.build()).next();
+                    }
+                    let Some(delay) = delay else {
+                        tracing::info!(id = %conn.destination.connect_id, "restarting connection worker process due to final connection error");
+                        self.reconnecting_since = None;
+                        return false;
                     };
                     // Stays Connecting until the retry fires, so act_on_target leaves it alone and a switch cancels the timer.
                     tracing::warn!(id = %conn.destination.connect_id, ?delay, "connection failed - retrying in place");
@@ -3876,6 +3881,18 @@ mod tests {
         assert_eq!(delays.len(), 3);
         // Jitter adds up to one more delay on top of the 10 s cap.
         assert!(delays.iter().all(|d| *d <= Duration::from_secs(20)));
+    }
+
+    #[test]
+    fn unfunded_retry_backoff_never_gives_up_and_stays_capped() {
+        let delays: Vec<Duration> = UNFUNDED_RETRY_BACKOFF.build().take(100).collect();
+        assert_eq!(delays.len(), 100);
+        // Jitter adds up to one more delay on top of the 5 min cap.
+        assert!(
+            delays
+                .iter()
+                .all(|d| *d > Duration::ZERO && *d <= Duration::from_secs(10 * 60))
+        );
     }
 
     fn destination(id: &str) -> Destination {
