@@ -417,17 +417,14 @@ pub(crate) async fn buy_wxhopr(
     unreclaimed: Option<cowswap::PlacedOrder>,
     results_sender: mpsc::Sender<Results>,
 ) {
-    let placed_sender = results_sender.clone();
-    let on_placed = move |_| {
-        tokio::spawn(async move { placed_sender.send(Results::BuyPlaced { attempt }).await });
-    };
     let res = run_buy_wxhopr(
         &worker_params,
         blokli_timeout,
         &cfg,
         safe_address,
         unreclaimed,
-        on_placed,
+        attempt,
+        &results_sender,
     )
     .await;
     let _ = results_sender.send(Results::BuyWxhopr { attempt, res }).await;
@@ -712,7 +709,8 @@ async fn run_buy_wxhopr(
     cfg: &cowswap::BuyConfig,
     safe_address: Option<Address>,
     unreclaimed: Option<cowswap::PlacedOrder>,
-    on_placed: impl FnOnce(cowswap::PlacedOrder) + Send,
+    attempt: u64,
+    results_sender: &mpsc::Sender<Results>,
 ) -> Result<cowswap::BuyOutcome, Error> {
     let chain_key = worker_params.calc_keys().await?.chain_key;
     let endpoint = worker_params.blokli_endpoint(blokli_timeout);
@@ -725,7 +723,15 @@ async fn run_buy_wxhopr(
             }
         }
     }
-    Ok(cowswap::buy_wxhopr(&endpoint, &chain_key, safe_address, cfg, on_placed).await?)
+    let pending = match cowswap::place_wxhopr_order(&endpoint, &chain_key, safe_address, cfg).await? {
+        cowswap::Placement::NothingToSwap => return Ok(cowswap::BuyOutcome::NothingToSwap),
+        cowswap::Placement::Leftover(pending) => pending,
+        cowswap::Placement::Placed(_, pending) => {
+            let _ = results_sender.send(Results::BuyPlaced { attempt }).await;
+            pending
+        }
+    };
+    Ok(pending.settle().await?)
 }
 
 async fn run_query_safe(incentive_operations: Arc<dyn IncentiveOperations>) -> Result<Option<SafeModule>, Error> {
