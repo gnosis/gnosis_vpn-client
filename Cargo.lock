@@ -3681,7 +3681,7 @@ dependencies = [
 [[package]]
 name = "edgli"
 version = "5.4.0"
-source = "git+https://github.com/hoprnet/edge-client.git?rev=1fdbdc1de70256f7d9345a14b0cd5df3c18af365#1fdbdc1de70256f7d9345a14b0cd5df3c18af365"
+source = "git+https://github.com/hoprnet/edge-client.git?branch=main#e77d06226937bde0d42764d225464cfcec4578f3"
 dependencies = [
  "anyhow",
  "async-signal",
