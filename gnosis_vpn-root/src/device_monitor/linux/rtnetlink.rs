@@ -1,3 +1,5 @@
+use std::io::Result;
+
 use futures::StreamExt;
 use rtnetlink::{
     constants::{RTMGRP_IPV4_IFADDR, RTMGRP_IPV4_ROUTE, RTMGRP_IPV6_ROUTE, RTMGRP_LINK, RTMGRP_NOTIFY},
@@ -10,9 +12,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::device_monitor::NetworkEvent;
 
-pub fn start(
-    tx: mpsc::UnboundedSender<NetworkEvent>,
-) -> std::io::Result<(CancellationToken, tokio::task::JoinHandle<()>)> {
+pub fn start(tx: mpsc::UnboundedSender<NetworkEvent>) -> Result<(CancellationToken, tokio::task::JoinHandle<()>)> {
     let (mut conn, _handle, messages) = rtnetlink::new_connection()?;
 
     // Match Mullvad's subscription: route + link + notify.
