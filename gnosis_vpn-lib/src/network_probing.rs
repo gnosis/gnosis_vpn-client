@@ -3,7 +3,6 @@ use rand::seq::SliceRandom;
 use serde::{Deserialize, Serialize};
 
 use std::collections::VecDeque;
-use std::path::Path;
 use std::time::{Duration, Instant, SystemTime};
 
 use gnosis_vpn_ipc::{ProbingLevel, ProbingReason};
@@ -15,12 +14,9 @@ use crate::route_health::{RouteHealth, RouteWalk};
 const WALK_FRESHNESS: Duration = Duration::from_secs(120);
 const MAX_FOCUS: usize = 10;
 const MAX_PINNED: usize = 5;
-/// The length of the app's former recent list.
-const MAX_HISTORY: usize = 6;
 /// How long readiness, or its absence, must last for one more level step.
 const STEP_HOLD: Duration = Duration::from_secs(30);
 const ROTATION_PERIOD: Duration = Duration::from_secs(5 * 60);
-const HISTORY_FILE: &str = "recent_exits.json";
 /// With probing off only session traffic moves the scores, so walks can idle.
 const WALK_WITHOUT_PROBING: Duration = Duration::from_secs(60);
 
@@ -53,6 +49,8 @@ pub(crate) struct Inputs {
     pub any_ready: bool,
     /// The exit an open probe session targets.
     pub probed: Option<ExitKey>,
+    /// Recently connected exits, newest first.
+    pub recent: Vec<ExitKey>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -89,30 +87,15 @@ pub(crate) struct NetworkProbing {
     /// None until the first idle decision, and again after every connection.
     readiness: Option<Readiness>,
     rotation: Rotation,
-    /// Recently connected exits, newest first.
-    history: Vec<ExitKey>,
 }
 
 impl NetworkProbing {
-    pub(crate) fn new(history: Vec<ExitKey>) -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             level: ProbingLevel::High,
             readiness: None,
             rotation: Rotation::default(),
-            history,
         }
-    }
-
-    pub(crate) fn history(&self) -> &[ExitKey] {
-        &self.history
-    }
-
-    /// Returns the updated history for the caller to persist.
-    pub(crate) fn remember_connected(&mut self, key: ExitKey) -> &[ExitKey] {
-        self.history.retain(|k| *k != key);
-        self.history.insert(0, key);
-        self.history.truncate(MAX_HISTORY);
-        &self.history
     }
 
     /// One level up; readiness walks it back down after the usual hold.
@@ -176,7 +159,7 @@ impl NetworkProbing {
         };
         let eligible = |key: &ExitKey| inputs.selectable.contains(key) && Some(*key) != connected;
         let probed = inputs.probed.filter(|key| eligible(key));
-        let recent = self.history.iter().copied().filter(|key| Some(*key) != probed);
+        let recent = inputs.recent.iter().copied().filter(|key| Some(*key) != probed);
         let mut focus: Vec<ExitKey> = probed
             .into_iter()
             .chain(recent)
@@ -285,48 +268,6 @@ fn walk_is_ready(walk: &RouteWalk, now: SystemTime) -> bool {
     age <= WALK_FRESHNESS
 }
 
-#[derive(Serialize, Deserialize)]
-struct HistoryFile {
-    recent: Vec<String>,
-}
-
-/// The history is a hint: anything unreadable starts empty instead of being migrated.
-pub(crate) async fn load_history(dir: &Path) -> Vec<ExitKey> {
-    let path = dir.join(HISTORY_FILE);
-    let content = match tokio::fs::read_to_string(&path).await {
-        Ok(content) => content,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
-        Err(error) => {
-            tracing::warn!(path = %path.display(), %error, "cannot read recent exits - starting empty");
-            return Vec::new();
-        }
-    };
-    match parse_history(&content) {
-        Ok(history) => history,
-        Err(error) => {
-            tracing::warn!(path = %path.display(), %error, "cannot parse recent exits - starting empty");
-            Vec::new()
-        }
-    }
-}
-
-fn parse_history(content: &str) -> Result<Vec<ExitKey>, String> {
-    let file: HistoryFile = serde_json::from_str(content).map_err(|e| e.to_string())?;
-    file.recent.iter().take(MAX_HISTORY).map(|key| key.parse()).collect()
-}
-
-/// Temp file plus rename, so a crash never leaves half a file behind.
-pub(crate) async fn save_history(dir: &Path, history: &[ExitKey]) -> std::io::Result<()> {
-    let file = HistoryFile {
-        recent: history.iter().map(ToString::to_string).collect(),
-    };
-    let json = serde_json::to_string(&file).map_err(std::io::Error::other)?;
-    let path = dir.join(HISTORY_FILE);
-    let tmp = path.with_extension("json.tmp");
-    tokio::fs::write(&tmp, json).await?;
-    tokio::fs::rename(&tmp, &path).await
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -350,6 +291,7 @@ mod tests {
             selectable: keys(1..=3),
             any_ready,
             probed: None,
+            recent: Vec::new(),
         }
     }
 
@@ -370,7 +312,7 @@ mod tests {
 
     #[test]
     fn a_network_that_never_gets_ready_stays_high() {
-        let mut probing = NetworkProbing::new(Vec::new());
+        let mut probing = NetworkProbing::new();
         let (plan, _) = run(&mut probing, &idle(false), Instant::now(), secs(600));
         assert_eq!(plan.level, ProbingLevel::High);
         assert!(matches!(plan.reason, ProbingReason::NotReady { .. }));
@@ -378,7 +320,7 @@ mod tests {
 
     #[test]
     fn readiness_steps_down_at_once_and_again_after_each_hold() {
-        let mut probing = NetworkProbing::new(Vec::new());
+        let mut probing = NetworkProbing::new();
         let start = Instant::now();
         assert_eq!(probing.decide(&idle(true), start).level, ProbingLevel::Medium);
         assert_eq!(
@@ -396,7 +338,7 @@ mod tests {
 
     #[test]
     fn losing_readiness_steps_up_at_once_and_again_after_each_hold() {
-        let mut probing = NetworkProbing::new(Vec::new());
+        let mut probing = NetworkProbing::new();
         let (_, at) = run(&mut probing, &idle(true), Instant::now(), STEP_HOLD);
         assert_eq!(probing.decide(&idle(false), at + secs(5)).level, ProbingLevel::Medium);
         let plan = probing.decide(&idle(false), at + secs(5) + STEP_HOLD);
@@ -405,7 +347,7 @@ mod tests {
 
     #[test]
     fn a_boost_steps_up_and_restarts_the_hold() {
-        let mut probing = NetworkProbing::new(Vec::new());
+        let mut probing = NetworkProbing::new();
         let (_, at) = run(&mut probing, &idle(true), Instant::now(), STEP_HOLD);
         probing.boost(at + secs(1));
         assert_eq!(probing.decide(&idle(true), at + secs(5)).level, ProbingLevel::Medium);
@@ -418,8 +360,9 @@ mod tests {
 
     #[test]
     fn connecting_is_ultra_and_focuses_on_the_target_only() {
-        let mut probing = NetworkProbing::new(vec![key(1)]);
+        let mut probing = NetworkProbing::new();
         let inputs = Inputs {
+            recent: vec![key(1)],
             activity: Activity::Connecting(key(2)),
             ..idle(false)
         };
@@ -431,8 +374,9 @@ mod tests {
 
     #[test]
     fn connected_is_low_and_leaves_the_connected_exit_out_of_focus() {
-        let mut probing = NetworkProbing::new(vec![key(1), key(2)]);
+        let mut probing = NetworkProbing::new();
         let inputs = Inputs {
+            recent: vec![key(1), key(2)],
             activity: Activity::Connected(key(1)),
             ..idle(true)
         };
@@ -445,7 +389,7 @@ mod tests {
 
     #[test]
     fn after_a_connection_the_staircase_resumes_where_it_was() {
-        let mut probing = NetworkProbing::new(Vec::new());
+        let mut probing = NetworkProbing::new();
         let (_, at) = run(&mut probing, &idle(true), Instant::now(), STEP_HOLD);
         let connected = Inputs {
             activity: Activity::Connected(key(1)),
@@ -458,8 +402,9 @@ mod tests {
 
     #[test]
     fn degraded_is_ultra_and_focuses_on_the_connected_exit_only() {
-        let mut probing = NetworkProbing::new(vec![key(2)]);
+        let mut probing = NetworkProbing::new();
         let inputs = Inputs {
+            recent: vec![key(2)],
             activity: Activity::Degraded(key(1)),
             ..idle(true)
         };
@@ -471,7 +416,7 @@ mod tests {
 
     #[test]
     fn recovering_from_degraded_drops_back_to_low_at_once() {
-        let mut probing = NetworkProbing::new(Vec::new());
+        let mut probing = NetworkProbing::new();
         let start = Instant::now();
         let degraded = Inputs {
             activity: Activity::Degraded(key(1)),
@@ -487,7 +432,7 @@ mod tests {
 
     #[test]
     fn degraded_does_not_move_the_idle_staircase() {
-        let mut probing = NetworkProbing::new(Vec::new());
+        let mut probing = NetworkProbing::new();
         let (_, at) = run(&mut probing, &idle(true), Instant::now(), STEP_HOLD);
         let degraded = Inputs {
             activity: Activity::Degraded(key(1)),
@@ -499,9 +444,9 @@ mod tests {
 
     #[test]
     fn focus_pins_recent_exits_first_and_caps_at_10() {
-        let history = keys(1..=6);
-        let mut probing = NetworkProbing::new(history);
+        let mut probing = NetworkProbing::new();
         let inputs = Inputs {
+            recent: keys(1..=6),
             selectable: keys(1..=20),
             ..idle(false)
         };
@@ -514,8 +459,9 @@ mod tests {
 
     #[test]
     fn focus_pins_the_probed_exit_first() {
-        let mut probing = NetworkProbing::new(keys(1..=6));
+        let mut probing = NetworkProbing::new();
         let inputs = Inputs {
+            recent: keys(1..=6),
             selectable: keys(1..=20),
             probed: Some(key(20)),
             ..idle(false)
@@ -529,8 +475,9 @@ mod tests {
 
     #[test]
     fn focus_lists_a_probed_recent_exit_once() {
-        let mut probing = NetworkProbing::new(keys(1..=3));
+        let mut probing = NetworkProbing::new();
         let inputs = Inputs {
+            recent: keys(1..=3),
             probed: Some(key(2)),
             ..idle(false)
         };
@@ -540,7 +487,7 @@ mod tests {
 
     #[test]
     fn focus_ignores_a_probed_exit_that_is_not_selectable() {
-        let mut probing = NetworkProbing::new(Vec::new());
+        let mut probing = NetworkProbing::new();
         let inputs = Inputs {
             probed: Some(key(9)),
             ..idle(false)
@@ -551,12 +498,17 @@ mod tests {
 
     #[test]
     fn focus_drops_exits_that_are_no_longer_selectable() {
-        let mut probing = NetworkProbing::new(vec![key(9)]);
-        let plan = probing.decide(&idle(false), Instant::now());
+        let mut probing = NetworkProbing::new();
+        let recent_unselectable = Inputs {
+            recent: vec![key(9)],
+            ..idle(false)
+        };
+        let plan = probing.decide(&recent_unselectable, Instant::now());
         assert!(!plan.focus.contains(&key(9)));
         let start = Instant::now();
         probing.decide(&idle(false), start);
         let fewer = Inputs {
+            recent: vec![key(9)],
             selectable: vec![key(1)],
             ..idle(false)
         };
@@ -565,7 +517,7 @@ mod tests {
 
     #[test]
     fn new_exits_enter_the_rotation_at_the_front() {
-        let mut probing = NetworkProbing::new(Vec::new());
+        let mut probing = NetworkProbing::new();
         let start = Instant::now();
         let many = Inputs {
             selectable: keys(1..=30),
@@ -581,7 +533,7 @@ mod tests {
 
     #[test]
     fn rotation_advances_every_5_min_and_wraps() {
-        let mut probing = NetworkProbing::new(Vec::new());
+        let mut probing = NetworkProbing::new();
         let inputs = Inputs {
             selectable: keys(1..=25),
             ..idle(false)
@@ -599,17 +551,6 @@ mod tests {
             "every exit is probed in one cycle"
         );
         assert_eq!(third.len(), MAX_FOCUS, "the window wraps around the ring");
-    }
-
-    #[test]
-    fn remember_connected_dedups_and_caps_the_history() {
-        let mut probing = NetworkProbing::new(keys(1..=6));
-        let history = probing.remember_connected(key(3)).to_vec();
-        assert_eq!(history, vec![key(3), key(1), key(2), key(4), key(5), key(6)]);
-        let history = probing.remember_connected(key(7)).to_vec();
-        assert_eq!(history.len(), MAX_HISTORY);
-        assert_eq!(history[0], key(7));
-        assert!(!history.contains(&key(6)));
     }
 
     #[test]
@@ -657,23 +598,6 @@ mod tests {
         );
         assert!(!walk_is_ready(&walk(WALK_FRESHNESS + secs(1), 0.95), now));
         assert!(!walk_is_ready(&RouteWalk::NotAnnounced { walked_at: now }, now));
-    }
-
-    #[tokio::test]
-    async fn history_round_trips_through_the_file() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        save_history(dir.path(), &keys(1..=3)).await.expect("save");
-        assert_eq!(load_history(dir.path()).await, keys(1..=3));
-    }
-
-    #[tokio::test]
-    async fn missing_or_corrupt_history_starts_empty() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        assert!(load_history(dir.path()).await.is_empty());
-        tokio::fs::write(dir.path().join(HISTORY_FILE), r#"{"recent":["nope"]}"#)
-            .await
-            .expect("write");
-        assert!(load_history(dir.path()).await.is_empty());
     }
 
     #[test]

@@ -32,6 +32,7 @@ use crate::hopr::{self, Hopr, HoprError, config as hopr_config, identity};
 use crate::network_probing::{self, Activity, NetworkProbing, Plan};
 use crate::peer::Peer;
 use crate::probe::{self, OpenRetries, Probe};
+use crate::recent_exits::{RecentExits, SessionSummary};
 use crate::route_health::{self, RouteHealth};
 use crate::worker_params::{self, WorkerParams};
 use crate::{balance, foreign_vpn, log_output, wire, wireguard};
@@ -120,6 +121,7 @@ pub struct Core {
     /// What root was last told about its idle hold; see `sync_root_idle_hold`.
     root_idle_hold: bool,
     network_probing: NetworkProbing,
+    recent_exits: RecentExits,
     /// The last plan, for status and to log only changes.
     probing_plan: Option<Plan>,
 
@@ -311,7 +313,7 @@ impl Core {
         // A database that does not open is a broken install, not a reason to run blind.
         let geoip = GeoIp::open(&config.geoip_db)?;
         let cancel_on_shutdown = CancellationToken::new();
-        let history = network_probing::load_history(&worker_params.network_data_dir()).await;
+        let recent_exits = RecentExits::load(&worker_params.network_data_dir()).await;
         let mut route_healths = HashMap::new();
         for (key, dest) in config.destinations.iter() {
             route_healths.insert(
@@ -350,7 +352,8 @@ impl Core {
             other_vpns: Vec::new(),
             announced_peers_loop_running: false,
             root_idle_hold: false,
-            network_probing: NetworkProbing::new(history),
+            network_probing: NetworkProbing::new(),
+            recent_exits,
             probing_plan: None,
 
             // user provided data
@@ -480,6 +483,7 @@ impl Core {
                     }
                     self.sync_discovery_holds(&results_sender);
                     self.sync_root_idle_hold().await;
+                    self.sync_recent_exits().await;
                     self.sync_network_probing();
                     self.sync_pix_deposit_hold();
                     self.sync_refuel_reach();
@@ -493,6 +497,7 @@ impl Core {
                     }
                     self.sync_discovery_holds(&results_sender);
                     self.sync_root_idle_hold().await;
+                    self.sync_recent_exits().await;
                     self.sync_network_probing();
                     self.sync_pix_deposit_hold();
                     self.sync_refuel_reach();
@@ -505,6 +510,13 @@ impl Core {
     }
 
     async fn shut_down(&mut self) {
+        // The loop ends here, so a live session is summarised and saved now or never.
+        if let Phase::Connected(conn) | Phase::Connecting(conn) = &self.phase
+            && let Some(summary) = SessionSummary::from_samples(&conn.wg_stats, SystemTime::now())
+        {
+            self.recent_exits.record_session(conn.destination.key(), summary);
+        }
+        self.sync_recent_exits().await;
         self.phase = Phase::ShuttingDown;
         // no need to recreate cancellation tokens after shutdown
         self.cancel_on_shutdown.cancel();
@@ -1145,7 +1157,7 @@ impl Core {
                     self.connect_issue = None;
                     conn.connected();
                     self.phase = Phase::Connected(conn.clone());
-                    self.remember_connected(conn.destination.key()).await;
+                    self.recent_exits.remember_connected(conn.destination.key());
                     let route = format!(
                         "{}({})",
                         conn.destination.pretty_print_path(),
@@ -3096,8 +3108,8 @@ impl Core {
             pix_chunk_bytes: self.hopr.as_ref().map(|h| h.pix_chunk_bytes()),
             pix_price_per_byte: wire::wxhopr(self.config.pix_strategy.price_per_byte),
             recent: self
-                .network_probing
-                .history()
+                .recent_exits
+                .keys()
                 .iter()
                 .filter_map(|key| self.destination_id(key))
                 .collect(),
@@ -3219,14 +3231,17 @@ impl Core {
                 .as_ref()
                 .or(self.connection_probe.as_ref())
                 .map(Probe::key),
+            recent: self.recent_exits.keys(),
         }
     }
 
-    /// Recorded on Connected, not on connect, so an attempt that never came up stays out of the history.
-    async fn remember_connected(&mut self, key: ExitKey) {
-        let history = self.network_probing.remember_connected(key).to_vec();
+    /// Saved after the event that changed it; a connect is recorded on Connected, so failed attempts stay out.
+    async fn sync_recent_exits(&mut self) {
+        if !self.recent_exits.is_unsaved() {
+            return;
+        }
         let dir = self.worker_params.network_data_dir();
-        if let Err(error) = network_probing::save_history(&dir, &history).await {
+        if let Err(error) = self.recent_exits.save(&dir).await {
             tracing::warn!(dir = %dir.display(), %error, "cannot save recent exits");
         }
     }
@@ -3334,6 +3349,9 @@ impl Core {
     }
 
     fn disconnect_from_connection(&mut self, conn: &connection::up::Up, results_sender: &mpsc::Sender<Results>) {
+        if let Some(summary) = SessionSummary::from_samples(&conn.wg_stats, SystemTime::now()) {
+            self.recent_exits.record_session(conn.destination.key(), summary);
+        }
         self.close_relayer_sidecar(conn);
         self.cancel_session_deposits(closed_sessions(conn, None));
         self.cancel_connection.cancel();

@@ -15,6 +15,7 @@ pub mod logging;
 pub mod network_probing;
 pub mod ping;
 pub mod probe;
+pub mod recent_exits;
 pub mod route_health;
 pub mod shell_command_ext;
 pub mod socket;
