@@ -53,6 +53,8 @@ enum Responder {
 const NODE_WXHOPR_WITHDRAW_INTERVAL: Duration = Duration::from_secs(45);
 /// One Gnosis block: how often node xDAI is read while the node waits for funds and its Safe.
 const PRE_SAFE_BALANCE_INTERVAL: Duration = Duration::from_secs(5);
+/// Gap between looks for the fill of an order no running attempt waits on.
+const LATE_FILL_LOOK_INTERVAL: Duration = Duration::from_secs(60);
 /// Slowest graph walk cadence while a destination is not routable yet or a target is pending.
 const ROUTABILITY_EAGER_INTERVAL: Duration = Duration::from_secs(10);
 /// The probing policy is time-driven, and without an app nothing else wakes Core.
@@ -151,6 +153,13 @@ pub struct Core {
     buy_placed: bool,
     /// An interrupted purchase leaves xHOPR on the node, not xDAI, so the xDAI line alone would never finish it.
     buy_recheck: bool,
+    /// An order placed before a restart or by a cancelled attempt may fill until then, below the xDAI line too.
+    buy_late_fill_until: Instant,
+    buy_last_look: Instant,
+    /// Bumped when the pre-Safe balance chain is replaced; older results are dropped.
+    presafe_epoch: u64,
+    /// The order took xDAI after the stored balance was read; the deployment waits for a new one.
+    presafe_balance_stale: bool,
     /// An expired order whose xDAI the last attempt could not take back.
     buy_unreclaimed: Option<cowswap::PlacedOrder>,
     /// Why the last purchase failed, for the funding screen that waits on it.
@@ -347,6 +356,7 @@ impl Core {
 
         let (incoming_sender, incoming_receiver) = mpsc::channel(32);
         let pinned_peer_hosts = worker_params.pinned_peer_hosts();
+        let late_fill_window = config.cowswap.xdai2wxhopr.order_validity + LATE_FILL_LOOK_INTERVAL;
         let core = Core {
             // config data
             config,
@@ -392,6 +402,10 @@ impl Core {
             buy_attempt: 0,
             buy_placed: false,
             buy_recheck: true,
+            buy_late_fill_until: Instant::now() + late_fill_window,
+            buy_last_look: Instant::now(),
+            presafe_epoch: 0,
+            presafe_balance_stale: false,
             buy_unreclaimed: None,
             buy_issue: None,
             pre_start_sweep: false,
@@ -968,7 +982,10 @@ impl Core {
                 self.spawn_pix_pool_runner(results_sender, PIX_POOL_POLL);
             }
 
-            Results::NodeBalance { res } => self.on_results_node_balance(res, results_sender).await,
+            Results::NodeBalance { epoch, res } if epoch == self.presafe_epoch => {
+                self.on_results_node_balance(res, results_sender).await
+            }
+            Results::NodeBalance { res, .. } => tracing::debug!(?res, "ignoring node balance of a replaced read"),
             Results::QuerySafe { res } => self.on_results_query_safe(res, results_sender).await,
             Results::CachedSafeChecked { chain_safe } => {
                 self.on_results_cached_safe_checked(chain_safe, results_sender).await
@@ -1651,6 +1668,7 @@ impl Core {
                 },
             ) => {
                 tracing::info!(%presafe, "on presafe node balance");
+                self.presafe_balance_stale = false;
                 self.phase = Phase::CheckingSafe {
                     node_balance: Querying::Success(presafe.clone()),
                     query_safe,
@@ -2085,7 +2103,10 @@ impl Core {
         if self.refuel_safe.is_none() && !matches!(self.phase, Phase::CheckingSafe { .. }) {
             return;
         }
-        if !self.buy_recheck && node_xdai < cfg.trigger_above {
+        let now = Instant::now();
+        let late_fill_look =
+            now < self.buy_late_fill_until && now.duration_since(self.buy_last_look) >= LATE_FILL_LOOK_INTERVAL;
+        if !self.buy_recheck && !late_fill_look && node_xdai < cfg.trigger_above {
             return;
         }
         if let Some(remaining) = self.buy.cooldown_remaining(cfg.cooldown, Instant::now()) {
@@ -2095,6 +2116,7 @@ impl Core {
         self.buy = BuyState::InFlight;
         self.buy_attempt += 1;
         self.buy_placed = false;
+        self.buy_last_look = now;
         if node_xdai < cfg.trigger_above {
             tracing::info!(%node_xdai, "checking the node for an unfinished wxHOPR purchase");
         } else {
@@ -2113,6 +2135,8 @@ impl Core {
         self.buy_placed = true;
         if matches!(self.phase, Phase::CheckingSafe { .. }) {
             // The order took the xDAI: the deployment decides on what is left, read now.
+            self.presafe_balance_stale = true;
+            self.presafe_epoch += 1;
             self.cancel_presafe_queries.cancel();
             self.cancel_presafe_queries = self.cancel_on_shutdown.child_token();
             self.spawn_node_balance_runner(results_sender, Duration::ZERO);
@@ -2131,8 +2155,10 @@ impl Core {
             return;
         }
         self.buy_placed = false;
-        // The attempt had its one further try at the order it was handed.
-        self.buy_unreclaimed = None;
+        // The attempt had its one further try at the order it was handed, unless it failed before reaching it.
+        if !matches!(res, Err(runner::Error::WorkerParams(_))) {
+            self.buy_unreclaimed = None;
+        }
         self.buy = match res {
             Ok(outcome) => {
                 tracing::info!(%outcome, "wxHOPR purchase attempt done");
@@ -2167,6 +2193,7 @@ impl Core {
             self.buy_attempt += 1;
             self.buy_placed = false;
             self.buy_recheck = true;
+            self.buy_late_fill_until = Instant::now() + self.late_fill_window();
             self.buy = BuyState::Idle;
             self.restart_node_wxhopr_sweep(results_sender);
         }
@@ -2177,7 +2204,11 @@ impl Core {
         let attempt = self.buy_attempt;
         let worker_params = self.worker_params.clone();
         let blokli_timeout = self.config.blokli.request_timeout;
-        let cfg = self.config.cowswap.buy_attempt();
+        let mut cfg = self.config.cowswap.buy_attempt();
+        // Without a Safe, what the purchase leaves must still pay for the deployment.
+        if let (None, Some(recommendation)) = (safe_address, self.minimum_balance_recommendation) {
+            cfg.keep = cfg.keep.max(recommendation.xdai);
+        }
         let unreclaimed = self.buy_unreclaimed;
         let results_sender = results_sender.clone();
         tokio::spawn(async move {
@@ -2206,7 +2237,14 @@ impl Core {
         self.spawn_node_wxhopr_withdraw_runner(results_sender, Duration::ZERO);
     }
 
+    fn late_fill_window(&self) -> Duration {
+        self.config.cowswap.xdai2wxhopr.order_validity + LATE_FILL_LOOK_INTERVAL
+    }
+
     fn trigger_deploy_safe(&mut self, results_sender: &mpsc::Sender<Results>) {
+        if self.presafe_balance_stale {
+            return;
+        }
         if let Phase::CheckingSafe {
             node_balance: Querying::Success(presafe),
             query_safe: Querying::Success(None),
@@ -2375,13 +2413,14 @@ impl Core {
 
     fn spawn_node_balance_runner(&self, results_sender: &mpsc::Sender<Results>, delay: Duration) {
         let cancel = self.cancel_presafe_queries.clone();
+        let epoch = self.presafe_epoch;
         let results_sender = results_sender.clone();
         if let Some(incentive_operations) = self.incentive_operations.clone() {
             tokio::spawn(async move {
                 cancel
                     .run_until_cancelled(async move {
                         time::sleep(delay).await;
-                        runner::node_balance(incentive_operations, results_sender).await
+                        runner::node_balance(incentive_operations, epoch, results_sender).await
                     })
                     .await
             });
@@ -4898,7 +4937,37 @@ mod tests {
         core.buy = BuyState::InFlight;
         let unreadable = worker_params::Error::PassFileMissing { dir: "identity".into() };
         core.on_results_buy(core.buy_attempt, Err(unreadable.into()), &results);
+        assert_eq!(core.buy_unreclaimed, Some(order));
+
+        core.buy = BuyState::InFlight;
+        core.on_results_buy(core.buy_attempt, Ok(cowswap::BuyOutcome::NothingToSwap), &results);
         assert_eq!(core.buy_unreclaimed, None);
+    }
+
+    #[tokio::test]
+    async fn an_order_that_may_still_fill_is_looked_for_below_the_line() {
+        let TestCore {
+            mut core,
+            results,
+            _state_home,
+            ..
+        } = core_ready_to_buy().await;
+        let below = xdai("0.01 xDai");
+
+        core.trigger_buy(below, &results);
+        assert!(matches!(core.buy, BuyState::Idle));
+
+        let due = Instant::now().checked_sub(LATE_FILL_LOOK_INTERVAL).unwrap();
+        core.buy_last_look = due;
+        core.trigger_buy(below, &results);
+        assert!(matches!(core.buy, BuyState::InFlight));
+
+        core.on_results_buy(core.buy_attempt, Ok(cowswap::BuyOutcome::NothingToSwap), &results);
+        core.buy_last_look = due;
+        core.buy_late_fill_until = Instant::now();
+        core.trigger_buy(below, &results);
+        core.cancel_on_shutdown.cancel();
+        assert!(matches!(core.buy, BuyState::Idle));
     }
 
     #[tokio::test]
@@ -5026,12 +5095,23 @@ mod tests {
         core.on_results(Results::BuyPlaced { attempt }, &results).await;
         assert!(core.buy_placed);
 
-        core.phase = checking_safe("0.0049 xDai");
-        core.trigger_deploy_safe(&results);
+        // Read before the order: neither the stored balance nor a queued one may deploy.
+        core.on_results(Results::QuerySafe { res: Ok(None) }, &results).await;
+        let read = |epoch, node_xdai: &str| Results::NodeBalance {
+            epoch,
+            res: Ok(balance::PreSafe {
+                node_xdai: xdai(node_xdai),
+                node_wxhopr: wxhopr(0),
+            }),
+        };
+        let epoch = core.presafe_epoch;
+        core.on_results(read(epoch - 1, "3 xDai"), &results).await;
         assert!(matches!(core.phase, Phase::CheckingSafe { .. }));
 
-        core.phase = checking_safe("0.01 xDai");
-        core.trigger_deploy_safe(&results);
+        core.on_results(read(epoch, "0.0049 xDai"), &results).await;
+        assert!(matches!(core.phase, Phase::CheckingSafe { .. }));
+
+        core.on_results(read(epoch, "0.01 xDai"), &results).await;
         assert!(matches!(core.phase, Phase::DeployingSafe { .. }));
         assert!(matches!(core.buy, BuyState::InFlight));
         assert!(matches!(core.build_status().run_mode, RunMode::PreparingSafe { .. }));

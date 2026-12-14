@@ -354,6 +354,7 @@ path    = { hops = 1 }
 
 # [cowswap]
 # must be at least wxhopr2xdai.trigger_below, and at least 0.1 xDai under xdai2wxhopr.trigger_above;
+# trigger_above must also be above wxhopr2xdai.trigger_below + xdai_target, the most a refuel leaves;
 # default: 0.01 xDai
 # xdai_target = "0.01 xDai"
 
@@ -390,11 +391,13 @@ path    = { hops = 1 }
 ## less the gas of its own three transactions (order, wrap, transfer to the Safe). It is a market
 ## order with no price limit: only CoW's solver competition bounds the price. Nothing but Blokli is
 ## contacted, so it runs with or without a VPN connection, and needs a Blokli that relays calls to
-## CoW's ETH-flow contract. An order that does not fill has its xDAI taken back after order_validity.
+## CoW's ETH-flow contract. An order that does not fill stops being fillable after order_validity;
+## taking its xDAI back is then tried, twice at most, and a failure is logged as an error.
 ## If the service stops while an order waits and CoW neither fills nor refunds it, the order is only
 ## in the log line `placed cow eth-flow order`.
 ## It also onboards a node funded with xDAI alone: the order is placed first, the Safe is deployed
-## while it fills, and the node starts once the bought wxHOPR in the Safe covers the key-binding fee.
+## while it fills if the xDAI left on the node still covers the deployment, and the node starts once
+## the bought wxHOPR in the Safe covers the key-binding fee.
 
 # [cowswap.xdai2wxhopr]
 # set to false to never sell node xDAI; default: true

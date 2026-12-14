@@ -1234,6 +1234,9 @@ impl TryFrom<Config> for config::Config {
         if cowswap.xdai2wxhopr.trigger_above < cowswap.xdai_target + XDaiBalance::from(PURCHASE_GAS_ROOM_WEI) {
             return Err(config::Error::CowswapPurchaseLineTooLow);
         }
+        if cowswap.xdai2wxhopr.trigger_above <= cowswap.wxhopr2xdai.trigger_below + cowswap.xdai_target {
+            return Err(config::Error::CowswapPurchaseLineWithinRefuel);
+        }
         for (trade, validity) in [
             ("wxhopr2xdai", cowswap.wxhopr2xdai.order_validity),
             ("xdai2wxhopr", cowswap.xdai2wxhopr.order_validity),
@@ -2494,6 +2497,34 @@ xdai_target = "{target}"
             );
         }
         assert!(TryInto::<crate::config::Config>::try_into(with_target("0.005 xDai")).is_ok());
+    }
+
+    #[test]
+    fn a_purchase_line_a_refuel_can_reach_is_a_load_error() {
+        let with_line = |line: &str| {
+            parse(&format!(
+                r#####"
+version = 7
+
+[cowswap]
+xdai_target = "1 xDai"
+
+[cowswap.wxhopr2xdai]
+trigger_below = "0.99 xDai"
+
+[cowswap.xdai2wxhopr]
+trigger_above = "{line}"
+"#####
+            ))
+        };
+        for line in ["1.1 xDai", "1.99 xDai"] {
+            let result: Result<crate::config::Config, _> = with_line(line).try_into();
+            assert!(
+                matches!(result, Err(crate::config::Error::CowswapPurchaseLineWithinRefuel)),
+                "{line}"
+            );
+        }
+        assert!(TryInto::<crate::config::Config>::try_into(with_line("2 xDai")).is_ok());
     }
 
     #[test]

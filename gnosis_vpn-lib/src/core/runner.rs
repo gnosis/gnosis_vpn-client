@@ -44,6 +44,8 @@ const OTHER_VPNS_INTERVAL: Duration = Duration::from_secs(5);
 /// These runners are usually spawned and want to report data or progress back to the core application loop.
 pub(crate) enum Results {
     NodeBalance {
+        /// Numbers the read chain, so a result queued by a replaced one is told apart.
+        epoch: u64,
         res: Result<balance::PreSafe, Error>,
     },
     QuerySafe {
@@ -302,10 +304,11 @@ pub(crate) async fn pix_pool_funds(pool: PixPool, results_sender: mpsc::Sender<R
 
 pub(crate) async fn node_balance(
     incentive_operations: Arc<dyn IncentiveOperations>,
+    epoch: u64,
     results_sender: mpsc::Sender<Results>,
 ) {
     let res = run_node_balance(incentive_operations).await;
-    let _ = results_sender.send(Results::NodeBalance { res }).await;
+    let _ = results_sender.send(Results::NodeBalance { epoch, res }).await;
 }
 
 pub(crate) async fn query_safe(
@@ -919,7 +922,7 @@ impl Display for Results {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
             Results::HoprConstruction(state) => write!(f, "HoprConstruction: {:?}", state),
-            Results::NodeBalance { res } => match res {
+            Results::NodeBalance { res, .. } => match res {
                 Ok(presafe) => write!(f, "NodeBalance: {}", presafe),
                 Err(err) => write!(f, "NodeBalance: Error({})", err),
             },

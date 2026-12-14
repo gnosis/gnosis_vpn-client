@@ -122,6 +122,10 @@ pub enum Error {
     CowswapTargetBelowRefuelLine,
     #[error("cowswap.xdai2wxhopr.trigger_above must be at least 0.1 xDai above cowswap.xdai_target")]
     CowswapPurchaseLineTooLow,
+    #[error(
+        "cowswap.xdai2wxhopr.trigger_above must be above cowswap.wxhopr2xdai.trigger_below plus cowswap.xdai_target, or a refuel is sold straight back"
+    )]
+    CowswapPurchaseLineWithinRefuel,
     #[error("cowswap.{0}.order_validity must be at least 2 minutes")]
     CowswapValidityTooShort(&'static str),
     #[error("connection.surb_balancing.{tier}: {source}")]
