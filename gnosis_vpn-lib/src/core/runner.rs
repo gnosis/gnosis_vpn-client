@@ -113,6 +113,10 @@ pub(crate) enum Results {
         attempt: u64,
         res: Result<cowswap::BuyOutcome, Error>,
     },
+    /// The attempt's order is on chain; its fill is still awaited.
+    BuyPlaced {
+        attempt: u64,
+    },
     AnnouncedPeers {
         res: Result<HashMap<Address, peer::Peer>, Error>,
     },
@@ -413,7 +417,19 @@ pub(crate) async fn buy_wxhopr(
     unreclaimed: Option<cowswap::PlacedOrder>,
     results_sender: mpsc::Sender<Results>,
 ) {
-    let res = run_buy_wxhopr(&worker_params, blokli_timeout, &cfg, safe_address, unreclaimed).await;
+    let placed_sender = results_sender.clone();
+    let on_placed = move |_| {
+        tokio::spawn(async move { placed_sender.send(Results::BuyPlaced { attempt }).await });
+    };
+    let res = run_buy_wxhopr(
+        &worker_params,
+        blokli_timeout,
+        &cfg,
+        safe_address,
+        unreclaimed,
+        on_placed,
+    )
+    .await;
     let _ = results_sender.send(Results::BuyWxhopr { attempt, res }).await;
 }
 
@@ -696,6 +712,7 @@ async fn run_buy_wxhopr(
     cfg: &cowswap::BuyConfig,
     safe_address: Option<Address>,
     unreclaimed: Option<cowswap::PlacedOrder>,
+    on_placed: impl FnOnce(cowswap::PlacedOrder) + Send,
 ) -> Result<cowswap::BuyOutcome, Error> {
     let chain_key = worker_params.calc_keys().await?.chain_key;
     let endpoint = worker_params.blokli_endpoint(blokli_timeout);
@@ -708,7 +725,7 @@ async fn run_buy_wxhopr(
             }
         }
     }
-    Ok(cowswap::buy_wxhopr(&endpoint, &chain_key, safe_address, cfg).await?)
+    Ok(cowswap::buy_wxhopr(&endpoint, &chain_key, safe_address, cfg, on_placed).await?)
 }
 
 async fn run_query_safe(incentive_operations: Arc<dyn IncentiveOperations>) -> Result<Option<SafeModule>, Error> {
@@ -965,6 +982,7 @@ impl Display for Results {
                 Ok(outcome) => write!(f, "BuyWxhopr: {}", outcome),
                 Err(err) => write!(f, "BuyWxhopr: Error({})", err),
             },
+            Results::BuyPlaced { attempt } => write!(f, "BuyPlaced: attempt {}", attempt),
             Results::AnnouncedPeers { res } => match res {
                 Ok(peers) => write!(f, "AnnouncedPeers: {}", peers.len()),
                 Err(err) => write!(f, "AnnouncedPeers: Error({})", err),
