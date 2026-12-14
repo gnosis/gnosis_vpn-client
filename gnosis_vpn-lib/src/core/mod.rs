@@ -214,6 +214,8 @@ pub struct Core {
     pix_hold_failures: PixHoldFailures,
     /// Retry budget of the current connect attempts; reset once connected or on a user disconnect or switch.
     connect_retries: Option<ExponentialBackoff>,
+    /// Takes over from `connect_retries` for payment blockers only; reset with it.
+    unfunded_retries: Option<ExponentialBackoff>,
     /// What holds the connect up; kept across in-place retries so the count spans them.
     connect_issue: Option<ipc::ConnectIssue>,
     /// Bumped on every connection teardown so an already-queued RetryConnect of an older attempt is dropped.
@@ -240,6 +242,13 @@ const CONNECT_RETRY_BACKOFF: ExponentialBuilder = ExponentialBuilder::new()
     .with_factor(2.0)
     .with_jitter()
     .with_max_times(3);
+/// Never gives up: a top-up or a cheaper relayer quote can still let the deposit through.
+const UNFUNDED_RETRY_BACKOFF: ExponentialBuilder = ExponentialBuilder::new()
+    .with_min_delay(Duration::from_secs(20))
+    .with_max_delay(Duration::from_secs(5 * 60))
+    .with_factor(2.0)
+    .with_jitter()
+    .without_max_times();
 const HOPR_START_MAX_DELAY: Duration = Duration::from_secs(5 * 60);
 /// Never gives up: funds or the chain service can still arrive; final errors stop it instead.
 const HOPR_START_BACKOFF: ExponentialBuilder = ExponentialBuilder::new()
@@ -421,6 +430,7 @@ impl Core {
             reconnecting_since: None,
             pix_hold_failures: PixHoldFailures::default(),
             connect_retries: None,
+            unfunded_retries: None,
             connect_issue: None,
             start_retries: None,
             start_issue: None,
@@ -739,6 +749,7 @@ impl Core {
                         self.target_since = None;
                         self.reconnecting_since = None;
                         self.connect_retries = None;
+                        self.unfunded_retries = None;
                         self.connect_issue = None;
                         self.pix_hold_failures = PixHoldFailures::default();
                         self.abandon_resume(results_sender).await;
@@ -1176,6 +1187,7 @@ impl Core {
                     tracing::info!(%conn, "connection established successfully");
                     self.reconnecting_since = None;
                     self.connect_retries = None;
+                    self.unfunded_retries = None;
                     self.connect_issue = None;
                     conn.connected();
                     self.phase = Phase::Connected(conn.clone());
@@ -1219,6 +1231,10 @@ impl Core {
                         ),
                         None => (err.message(), err.issue()),
                     };
+                    let payment_blocked = matches!(
+                        issue,
+                        ipc::ConnectIssueKind::PaymentFailed | ipc::ConnectIssueKind::InsufficientFunds
+                    );
                     self.note_connect_issue(issue, error);
                     // By identity: a dropped target must still restart the worker, not stick in Connecting.
                     let failed_the_target = self.target.as_deref() == Some(conn.destination.connect_id.as_str());
@@ -1226,10 +1242,17 @@ impl Core {
                         self.reconnecting_since = None;
                         return true;
                     }
-                    let delay = self
+                    let mut delay = self
                         .connect_retries
                         .get_or_insert_with(|| CONNECT_RETRY_BACKOFF.build())
                         .next();
+                    // A node restart cannot fix payment blockers.
+                    if delay.is_none() && payment_blocked {
+                        delay = self
+                            .unfunded_retries
+                            .get_or_insert_with(|| UNFUNDED_RETRY_BACKOFF.build())
+                            .next();
+                    }
                     let Some(delay) = delay else {
                         tracing::info!(id = %conn.destination.connect_id, "restarting connection worker process due to final connection error");
                         self.reconnecting_since = None;
@@ -3659,6 +3682,7 @@ impl Core {
         self.cancel_session_deposits(closed_sessions(conn, None));
         self.cancel_connection.cancel();
         self.connect_retries = None;
+        self.unfunded_retries = None;
         self.connect_issue = None;
         self.connection_generation += 1;
         self.cancel_connection = self.cancel_on_shutdown.child_token();
@@ -3758,6 +3782,7 @@ impl Core {
     async fn reset_connect_attempt(&mut self, results_sender: &mpsc::Sender<Results>) {
         self.reconnecting_since = None;
         self.connect_retries = None;
+        self.unfunded_retries = None;
         self.connect_issue = None;
         self.abandon_resume(results_sender).await;
     }
@@ -4228,6 +4253,18 @@ mod tests {
         assert_eq!(delays.len(), 3);
         // Jitter adds up to one more delay on top of the 10 s cap.
         assert!(delays.iter().all(|d| *d <= Duration::from_secs(20)));
+    }
+
+    #[test]
+    fn unfunded_retry_backoff_never_gives_up_and_stays_capped() {
+        let delays: Vec<Duration> = UNFUNDED_RETRY_BACKOFF.build().take(100).collect();
+        assert_eq!(delays.len(), 100);
+        // Jitter adds up to one more delay on top of the 5 min cap.
+        assert!(
+            delays
+                .iter()
+                .all(|d| *d > Duration::ZERO && *d <= Duration::from_secs(10 * 60))
+        );
     }
 
     fn destination(id: &str) -> Destination {
@@ -5668,6 +5705,58 @@ mod tests {
                 reason: ipc::RegistrationFailure::LocalListenerUnreachable
             }
         );
+    }
+
+    async fn fail_connecting(core: &mut Core, results: &mpsc::Sender<Results>, err: connection::up::Error) -> bool {
+        let conn = attempt("exit", UpPhase::AwaitingPayment);
+        core.target = Some(conn.destination.connect_id.clone());
+        core.phase = Phase::Connecting(conn);
+        core.on_results(Results::ConnectionResult { res: Err(err) }, results)
+            .await
+    }
+
+    #[tokio::test]
+    async fn a_payment_failure_never_restarts_the_worker() {
+        let TestCore { mut core, results, .. } = fresh_core().await;
+
+        for _ in 0..6 {
+            let err = connection::up::Error::Payment(Deposit::Failed);
+            assert!(fail_connecting(&mut core, &results, err).await);
+            assert!(matches!(core.phase, Phase::Connecting(_)), "retrying in place");
+        }
+
+        let issue = core.connect_issue.as_ref().expect("connect issue noted");
+        assert_eq!(issue.kind, ipc::ConnectIssueKind::PaymentFailed);
+        assert_eq!(issue.attempts, 6);
+        core.cancel_on_shutdown.cancel();
+    }
+
+    #[tokio::test]
+    async fn an_exhausted_non_payment_failure_still_restarts_the_worker() {
+        let TestCore { mut core, results, .. } = fresh_core().await;
+
+        for _ in 0..3 {
+            let err = connection::up::Error::Runtime("boom".to_string());
+            assert!(fail_connecting(&mut core, &results, err).await);
+        }
+
+        let err = connection::up::Error::Runtime("boom".to_string());
+        assert!(!fail_connecting(&mut core, &results, err).await);
+        core.cancel_on_shutdown.cancel();
+    }
+
+    #[tokio::test]
+    async fn a_non_payment_failure_after_unfunded_retries_restarts_the_worker() {
+        let TestCore { mut core, results, .. } = fresh_core().await;
+
+        for _ in 0..5 {
+            let err = connection::up::Error::Payment(Deposit::Failed);
+            assert!(fail_connecting(&mut core, &results, err).await);
+        }
+
+        let err = connection::up::Error::Runtime("boom".to_string());
+        assert!(!fail_connecting(&mut core, &results, err).await);
+        core.cancel_on_shutdown.cancel();
     }
 
     #[tokio::test]
