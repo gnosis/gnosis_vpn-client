@@ -20,17 +20,37 @@ pub enum RouteWalk {
     },
     Paths {
         walked_at: SystemTime,
-        count: u32,
-        /// 1 means a single point of failure; 0 only on a direct route.
-        distinct_first_relays: u32,
-        /// Relays of the best-valued path, in path order.
-        best_relays: Vec<gnosis_vpn_ipc::Address>,
-        /// In (0.0, 1.0]; higher is better.
-        best_value: f64,
-        return_count: u32,
-        return_best_relays: Vec<gnosis_vpn_ipc::Address>,
-        return_best_value: f64,
+        // Boxed: two legs inline would make every other variant as large.
+        forward: Box<Leg>,
+        back: Box<Leg>,
+        exit_channels: ExitChannels,
     },
+}
+
+/// One direction of a walk; the `best_*` fields describe the best-valued path.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Leg {
+    pub count: u32,
+    /// 1 means a single point of failure; 0 only on a direct route.
+    pub distinct_first_relays: u32,
+    /// Relays in path order.
+    pub best_relays: Vec<gnosis_vpn_ipc::Address>,
+    /// In (0.0, 1.0]; higher is better.
+    pub best_value: f64,
+    /// None while any edge lacks a latency measurement.
+    pub best_latency_ms: Option<u32>,
+    /// The worst edge's; None while no edge has data.
+    pub best_ack_rate: Option<f64>,
+    pub best_probe_success_rate: Option<f64>,
+    /// Single-hop tickets the poorest channel on the path can still fund.
+    pub best_fundable_tickets: Option<u128>,
+}
+
+/// The exit's open incoming channels on chain; few channels cap what it can relay back.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ExitChannels {
+    pub open: u32,
+    pub stake: gnosis_vpn_ipc::Balance<gnosis_vpn_ipc::WxHopr>,
 }
 
 impl RouteWalk {
@@ -100,10 +120,8 @@ impl RouteHealth {
         }
         match self.last_walk {
             Some(RouteWalk::Paths {
-                best_value,
-                return_best_value,
-                ..
-            }) => Some(best_value.min(return_best_value)),
+                ref forward, ref back, ..
+            }) => Some(forward.best_value.min(back.best_value)),
             _ => None,
         }
     }
@@ -261,17 +279,36 @@ mod tests {
         }
     }
 
-    fn walk_with_paths(now: SystemTime) -> RouteWalk {
-        RouteWalk::Paths {
-            walked_at: now,
-            count: 3,
+    fn leg(value: f64, relay: u8) -> Leg {
+        Leg {
+            count: 2,
             distinct_first_relays: 2,
-            best_relays: vec![gnosis_vpn_ipc::Address::new([2u8; 20])],
-            best_value: 0.75,
-            return_count: 2,
-            return_best_relays: vec![gnosis_vpn_ipc::Address::new([3u8; 20])],
-            return_best_value: 0.5,
+            best_relays: vec![gnosis_vpn_ipc::Address::new([relay; 20])],
+            best_value: value,
+            best_latency_ms: Some(80),
+            best_ack_rate: Some(0.99),
+            best_probe_success_rate: Some(0.95),
+            best_fundable_tickets: Some(1_000),
         }
+    }
+
+    fn paths(walked_at: SystemTime, forward: f64, back: f64) -> RouteWalk {
+        RouteWalk::Paths {
+            walked_at,
+            forward: Box::new(Leg {
+                count: 3,
+                ..leg(forward, 2)
+            }),
+            back: Box::new(leg(back, 3)),
+            exit_channels: ExitChannels {
+                open: 4,
+                stake: gnosis_vpn_ipc::Balance::zero(),
+            },
+        }
+    }
+
+    fn walk_with_paths(now: SystemTime) -> RouteWalk {
+        paths(now, 0.75, 0.5)
     }
 
     fn no_path(forward_count: u32, return_count: u32) -> RouteWalk {
@@ -343,7 +380,7 @@ mod tests {
         assert!(rh.apply_walk(walk_with_paths(now)));
         assert_eq!(phase(&rh), RouteHealthState::Routable);
         assert!(rh.last_error().is_none(), "a walk that ran clears the previous failure");
-        assert!(matches!(rh.walk(), Some(RouteWalk::Paths { count: 3, .. })));
+        assert!(matches!(rh.walk(), Some(RouteWalk::Paths { forward, .. }) if forward.count == 3));
 
         assert!(!rh.apply_walk(no_path(0, 0)));
         assert_eq!(phase(&rh), RouteHealthState::NoRoute);
@@ -483,16 +520,7 @@ mod tests {
             .map(|(id, forward, back)| {
                 let mut rh = RouteHealth::new(&destination(1), false, false);
                 rh.key.address = Address::from([*id; 20]);
-                rh.apply_walk(RouteWalk::Paths {
-                    walked_at: SystemTime::now(),
-                    count: 1,
-                    distinct_first_relays: 1,
-                    best_relays: Vec::new(),
-                    best_value: *forward,
-                    return_count: 1,
-                    return_best_relays: Vec::new(),
-                    return_best_value: *back,
-                });
+                rh.apply_walk(paths(SystemTime::now(), *forward, *back));
                 (rh.key, rh)
             })
             .collect()
