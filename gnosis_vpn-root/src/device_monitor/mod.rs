@@ -29,7 +29,9 @@ pub enum NetworkEvent {
     RouteChanged,
 }
 
-pub fn start(tx: mpsc::Sender<NetworkEvent>) -> std::io::Result<(CancellationToken, tokio::task::JoinHandle<()>)> {
+pub fn start(
+    tx: mpsc::UnboundedSender<NetworkEvent>,
+) -> std::io::Result<(CancellationToken, tokio::task::JoinHandle<()>)> {
     #[cfg(target_os = "linux")]
     {
         linux::start(tx)
