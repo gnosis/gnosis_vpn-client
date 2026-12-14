@@ -39,6 +39,8 @@ const ANNOUNCED_PEERS_INTERVAL: Duration = Duration::from_secs(90);
 const PEER_HOST_RESOLVE_CONCURRENCY: usize = 16;
 /// How soon a Connect button appears after the user turns the other VPN off.
 const OTHER_VPNS_INTERVAL: Duration = Duration::from_secs(5);
+/// Lets a transaction that took the wrap's nonce confirm before the purchase is finished again.
+const BUY_SETTLE_RETRY_DELAY: Duration = Duration::from_secs(15);
 
 /// Results indicate events that arise from concurrent runners.
 /// These runners are usually spawned and want to report data or progress back to the core application loop.
@@ -734,7 +736,15 @@ async fn run_buy_wxhopr(
             pending
         }
     };
-    Ok(pending.settle().await?)
+    match pending.settle().await {
+        Err(err) if !matches!(err, cowswap::Error::Unfilled { .. }) => {
+            // The Safe deployment or the node shares the nonce; what was bought is still on the node.
+            tracing::warn!(%err, "finishing the wxHOPR purchase failed - trying once more");
+            time::sleep(BUY_SETTLE_RETRY_DELAY).await;
+            Ok(cowswap::buy_wxhopr(&endpoint, &chain_key, safe_address, cfg).await?)
+        }
+        res => Ok(res?),
+    }
 }
 
 async fn run_query_safe(incentive_operations: Arc<dyn IncentiveOperations>) -> Result<Option<SafeModule>, Error> {

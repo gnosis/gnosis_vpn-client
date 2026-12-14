@@ -155,6 +155,8 @@ pub struct Core {
     buy_recheck: bool,
     /// An order placed before a restart or by a cancelled attempt may fill until then, below the xDAI line too.
     buy_late_fill_until: Instant,
+    /// One look is due after that window as well: reads failing across its end must not skip the last fill.
+    buy_final_look_owed: bool,
     buy_last_look: Instant,
     /// Bumped when the pre-Safe balance chain is replaced; older results are dropped.
     presafe_epoch: u64,
@@ -403,6 +405,7 @@ impl Core {
             buy_placed: false,
             buy_recheck: true,
             buy_late_fill_until: Instant::now() + late_fill_window,
+            buy_final_look_owed: true,
             buy_last_look: Instant::now(),
             presafe_epoch: 0,
             presafe_balance_stale: false,
@@ -2104,8 +2107,9 @@ impl Core {
             return;
         }
         let now = Instant::now();
-        let late_fill_look =
-            now < self.buy_late_fill_until && now.duration_since(self.buy_last_look) >= LATE_FILL_LOOK_INTERVAL;
+        let may_still_fill = now < self.buy_late_fill_until;
+        let late_fill_look = (may_still_fill || self.buy_final_look_owed)
+            && now.duration_since(self.buy_last_look) >= LATE_FILL_LOOK_INTERVAL;
         if !self.buy_recheck && !late_fill_look && node_xdai < cfg.trigger_above {
             return;
         }
@@ -2117,6 +2121,7 @@ impl Core {
         self.buy_attempt += 1;
         self.buy_placed = false;
         self.buy_last_look = now;
+        self.buy_final_look_owed &= may_still_fill;
         if node_xdai < cfg.trigger_above {
             tracing::info!(%node_xdai, "checking the node for an unfinished wxHOPR purchase");
         } else {
@@ -2194,6 +2199,7 @@ impl Core {
             self.buy_placed = false;
             self.buy_recheck = true;
             self.buy_late_fill_until = Instant::now() + self.late_fill_window();
+            self.buy_final_look_owed = true;
             self.buy = BuyState::Idle;
             self.restart_node_wxhopr_sweep(results_sender);
         }
@@ -4962,9 +4968,15 @@ mod tests {
         core.trigger_buy(below, &results);
         assert!(matches!(core.buy, BuyState::InFlight));
 
+        // Reads failed until the order could no longer fill: one look is still owed, and only one.
         core.on_results_buy(core.buy_attempt, Ok(cowswap::BuyOutcome::NothingToSwap), &results);
         core.buy_last_look = due;
         core.buy_late_fill_until = Instant::now();
+        core.trigger_buy(below, &results);
+        assert!(matches!(core.buy, BuyState::InFlight));
+
+        core.on_results_buy(core.buy_attempt, Ok(cowswap::BuyOutcome::NothingToSwap), &results);
+        core.buy_last_look = due;
         core.trigger_buy(below, &results);
         core.cancel_on_shutdown.cancel();
         assert!(matches!(core.buy, BuyState::Idle));
