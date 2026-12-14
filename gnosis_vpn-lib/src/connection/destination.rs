@@ -339,12 +339,18 @@ impl Destinations {
         }
     }
 
-    /// Joined on `(address, path)`, so a configured entry at another path keeps its own destination.
-    pub fn merge_discovered(&mut self, discovered: &HashMap<Address, ExitNodeInfo>, defaults: DefaultTargets) {
+    /// Joined on `(address, path)`; a `held` exit is in use and stays exactly as it is until released.
+    pub fn merge_discovered(
+        &mut self,
+        discovered: &HashMap<Address, ExitNodeInfo>,
+        defaults: DefaultTargets,
+        held: &HashSet<ExitKey>,
+    ) {
         let default_path = default_path();
         let is_discovered = |dest: &Destination| dest.routing == default_path && discovered.contains_key(&dest.address);
 
-        self.by_exit.retain(|_, dest| match dest.source {
+        self.by_exit.retain(|key, dest| match dest.source {
+            _ if held.contains(key) => true,
             DestinationSource::Discovered if !is_discovered(dest) => false,
             DestinationSource::ConfiguredAndDiscovered if !is_discovered(dest) => {
                 dest.source = DestinationSource::Configured;
@@ -359,6 +365,9 @@ impl Destinations {
                 address: *address,
                 routing: default_path,
             };
+            if held.contains(&key) {
+                continue;
+            }
             if let Some(dest) = self.by_exit.get_mut(&key) {
                 if dest.source == DestinationSource::Configured {
                     dest.source = DestinationSource::ConfiguredAndDiscovered;
@@ -379,23 +388,23 @@ impl Destinations {
             self.by_exit.insert(key, dest);
         }
 
-        self.assign_connect_ids();
+        self.assign_connect_ids(held);
     }
 
-    /// Configured ids win: published metadata is unverified and must never take a user's own id.
-    fn assign_connect_ids(&mut self) {
+    /// Configured and held ids win: published metadata is unverified, and a target or probe names a held exit.
+    fn assign_connect_ids(&mut self, held: &HashSet<ExitKey>) {
         let mut taken: HashSet<String> = self
             .by_exit
-            .values()
-            .filter(|d| d.source != DestinationSource::Discovered)
-            .map(|d| d.connect_id.clone())
+            .iter()
+            .filter(|(key, d)| d.source != DestinationSource::Discovered || held.contains(key))
+            .map(|(_, d)| d.connect_id.clone())
             .collect();
 
         // Sorted, because HashMap order would shuffle which entry gets which numbered fallback.
         let mut discovered: Vec<ExitKey> = self
             .by_exit
             .iter()
-            .filter(|(_, d)| d.source == DestinationSource::Discovered)
+            .filter(|(key, d)| d.source == DestinationSource::Discovered && !held.contains(key))
             .map(|(key, _)| *key)
             .collect();
         discovered.sort_unstable_by_key(|key| key.sort_key());
@@ -523,7 +532,7 @@ mod tests {
         let mut discovered = HashMap::new();
         discovered.insert(addr, info);
 
-        destinations.merge_discovered(&discovered, defaults());
+        destinations.merge_discovered(&discovered, defaults(), &HashSet::new());
 
         destinations.values().next().expect("the destination survives").clone()
     }
@@ -610,15 +619,48 @@ mod tests {
         info.meta.insert("name".to_string(), "FRA-1".to_string());
         let mut discovered = HashMap::new();
         discovered.insert(addr, info);
-        destinations.merge_discovered(&discovered, defaults());
+        destinations.merge_discovered(&discovered, defaults(), &HashSet::new());
 
-        destinations.merge_discovered(&HashMap::new(), defaults());
+        destinations.merge_discovered(&HashMap::new(), defaults(), &HashSet::new());
 
         let dest = &destinations.by_connect_id("dest-1").unwrap();
         assert_eq!(dest.source, DestinationSource::Configured);
         assert_eq!(Some("fast"), dest.meta.description.as_deref());
         assert_eq!(None, dest.meta.name.as_deref());
         assert_eq!(dest.gnosis_vpn_server, defaults().gnosis_vpn_server);
+    }
+
+    #[test]
+    fn a_held_exit_stays_as_it_is_until_released() {
+        let addr = address(1);
+        let mut info = exit_node(addr);
+        info.meta.insert("name".to_string(), "FRA-1".to_string());
+        let mut destinations = Destinations::default();
+        destinations.merge_discovered(&HashMap::from([(addr, info)]), defaults(), &HashSet::new());
+        let key = destinations.keys().next().copied().expect("discovered");
+        let id = destinations.connect_ids().remove(0);
+        let held = HashSet::from([key]);
+
+        let mut moved = exit_node(addr);
+        moved.gnosis_vpn_server = "10.0.0.9:8000".parse().unwrap();
+        moved.meta.insert("name".to_string(), "BER-1".to_string());
+        destinations.merge_discovered(&HashMap::from([(addr, moved.clone())]), defaults(), &held);
+        assert_eq!(destinations.get(&key).unwrap().connect_id, id);
+        assert_ne!(
+            destinations.get(&key).unwrap().gnosis_vpn_server,
+            moved.gnosis_vpn_server
+        );
+
+        destinations.merge_discovered(&HashMap::new(), defaults(), &held);
+        assert!(destinations.get(&key).is_some(), "a held exit is never removed");
+
+        destinations.merge_discovered(&HashMap::from([(addr, moved.clone())]), defaults(), &HashSet::new());
+        assert_eq!(
+            destinations.get(&key).unwrap().gnosis_vpn_server,
+            moved.gnosis_vpn_server
+        );
+        destinations.merge_discovered(&HashMap::new(), defaults(), &HashSet::new());
+        assert!(destinations.get(&key).is_none());
     }
 
     #[test]
@@ -631,7 +673,7 @@ mod tests {
         let mut discovered = HashMap::new();
         discovered.insert(addr, exit_node(addr));
 
-        destinations.merge_discovered(&discovered, defaults());
+        destinations.merge_discovered(&discovered, defaults(), &HashSet::new());
 
         assert_eq!(2, destinations.len());
         assert_eq!(
@@ -654,7 +696,7 @@ mod tests {
         let mut discovered = HashMap::new();
         discovered.insert(addr, exit_node(addr));
 
-        destinations.merge_discovered(&discovered, defaults());
+        destinations.merge_discovered(&discovered, defaults(), &HashSet::new());
 
         assert_eq!(2, destinations.len());
         // The configured entry keeps the id it was given, so the discovered exit takes a suffix.
@@ -782,7 +824,7 @@ mod tests {
         let info = exit_node(addr);
         discovered.insert(addr, info.clone());
 
-        destinations.merge_discovered(&discovered, defaults());
+        destinations.merge_discovered(&discovered, defaults(), &HashSet::new());
 
         assert_eq!(destinations.len(), 1);
         let dest = destinations.values().next().unwrap();
@@ -799,10 +841,10 @@ mod tests {
         let mut destinations = Destinations::default();
         let mut discovered = HashMap::new();
         discovered.insert(addr, exit_node(addr));
-        destinations.merge_discovered(&discovered, defaults());
+        destinations.merge_discovered(&discovered, defaults(), &HashSet::new());
         assert_eq!(destinations.len(), 1);
 
-        destinations.merge_discovered(&HashMap::new(), defaults());
+        destinations.merge_discovered(&HashMap::new(), defaults(), &HashSet::new());
         assert!(destinations.is_empty());
     }
 
@@ -813,13 +855,13 @@ mod tests {
         destinations.insert(configured("dest-4", addr));
         let mut discovered = HashMap::new();
         discovered.insert(addr, exit_node(addr));
-        destinations.merge_discovered(&discovered, defaults());
+        destinations.merge_discovered(&discovered, defaults(), &HashSet::new());
         assert_eq!(
             destinations.by_connect_id("dest-4").unwrap().source,
             DestinationSource::ConfiguredAndDiscovered
         );
 
-        destinations.merge_discovered(&HashMap::new(), defaults());
+        destinations.merge_discovered(&HashMap::new(), defaults(), &HashSet::new());
         assert_eq!(destinations.len(), 1);
         assert_eq!(
             destinations.by_connect_id("dest-4").unwrap().source,
@@ -834,9 +876,9 @@ mod tests {
         let mut discovered = HashMap::new();
         discovered.insert(addr, exit_node(addr));
 
-        destinations.merge_discovered(&discovered, defaults());
-        destinations.merge_discovered(&discovered, defaults());
-        destinations.merge_discovered(&discovered, defaults());
+        destinations.merge_discovered(&discovered, defaults(), &HashSet::new());
+        destinations.merge_discovered(&discovered, defaults(), &HashSet::new());
+        destinations.merge_discovered(&discovered, defaults(), &HashSet::new());
 
         assert_eq!(destinations.len(), 1);
         assert_eq!(
@@ -987,7 +1029,7 @@ mod tests {
         info.meta.insert("name".to_string(), "Frankfurt 1".to_string());
         let mut destinations = Destinations::default();
 
-        destinations.merge_discovered(&HashMap::from([(addr, info)]), defaults());
+        destinations.merge_discovered(&HashMap::from([(addr, info)]), defaults(), &HashSet::new());
 
         assert_eq!(vec![pinned_id(addr, "frankfurt-1")], destinations.connect_ids());
     }
@@ -997,7 +1039,7 @@ mod tests {
         let addr = address(1);
         let mut destinations = Destinations::default();
 
-        destinations.merge_discovered(&HashMap::from([(addr, exit_node(addr))]), defaults());
+        destinations.merge_discovered(&HashMap::from([(addr, exit_node(addr))]), defaults(), &HashSet::new());
 
         assert_eq!(vec![pinned_id(addr, &addr.to_checksum())], destinations.connect_ids());
     }
@@ -1051,6 +1093,7 @@ mod tests {
                 (second, named_exit(second, "Berlin")),
             ]),
             defaults(),
+            &HashSet::new(),
         );
 
         let mut expected = vec![pinned_id(first, "berlin"), pinned_id(second, "berlin")];
@@ -1063,12 +1106,17 @@ mod tests {
     fn a_same_named_exit_arriving_later_cannot_take_an_id() {
         let (later, mine) = (address(1), address(2));
         let mut destinations = Destinations::default();
-        destinations.merge_discovered(&HashMap::from([(mine, named_exit(mine, "Berlin"))]), defaults());
+        destinations.merge_discovered(
+            &HashMap::from([(mine, named_exit(mine, "Berlin"))]),
+            defaults(),
+            &HashSet::new(),
+        );
         let id = destinations.connect_ids().remove(0);
 
         destinations.merge_discovered(
             &HashMap::from([(mine, named_exit(mine, "Berlin")), (later, named_exit(later, "Berlin"))]),
             defaults(),
+            &HashSet::new(),
         );
 
         assert_eq!(pinned_id(mine, "berlin"), id);
@@ -1082,7 +1130,11 @@ mod tests {
         let mut destinations = Destinations::default();
         destinations.insert(configured("berlin", mine));
 
-        destinations.merge_discovered(&HashMap::from([(theirs, named_exit(theirs, "Berlin"))]), defaults());
+        destinations.merge_discovered(
+            &HashMap::from([(theirs, named_exit(theirs, "Berlin"))]),
+            defaults(),
+            &HashSet::new(),
+        );
 
         assert_eq!(mine, destinations.by_connect_id("berlin").unwrap().address);
     }
@@ -1161,7 +1213,7 @@ mod tests {
 
         let mut info = exit_node(addr);
         info.meta.insert("name".to_string(), "Berlin".to_string());
-        destinations.merge_discovered(&HashMap::from([(addr, info)]), defaults());
+        destinations.merge_discovered(&HashMap::from([(addr, info)]), defaults(), &HashSet::new());
 
         assert_eq!(addr, destinations.by_connect_id(&key.to_string()).unwrap().address);
     }
@@ -1180,7 +1232,7 @@ mod tests {
 
         let mut info = exit_node(addr);
         info.meta.insert("name".to_string(), "Berlin".to_string());
-        destinations.merge_discovered(&HashMap::from([(addr, info)]), defaults());
+        destinations.merge_discovered(&HashMap::from([(addr, info)]), defaults(), &HashSet::new());
 
         assert_eq!(addr, destinations.by_connect_id(&format!("{key}-2")).unwrap().address);
     }
@@ -1193,7 +1245,11 @@ mod tests {
         let id = pinned_id(addr, "berlin");
         assert!(destinations.by_connect_id(&id).is_none());
 
-        destinations.merge_discovered(&HashMap::from([(addr, named_exit(addr, "Berlin"))]), defaults());
+        destinations.merge_discovered(
+            &HashMap::from([(addr, named_exit(addr, "Berlin"))]),
+            defaults(),
+            &HashSet::new(),
+        );
 
         assert_eq!(addr, destinations.by_connect_id(&id).unwrap().address);
     }
@@ -1277,7 +1333,7 @@ mod tests {
         let mut discovered = HashMap::new();
         discovered.insert(addr, info);
 
-        destinations.merge_discovered(&discovered, defaults());
+        destinations.merge_discovered(&discovered, defaults(), &HashSet::new());
 
         let refreshed = destinations.by_connect_id("dest-1").unwrap();
         assert!(live.same_exit(refreshed));
@@ -1373,7 +1429,7 @@ mod tests {
         destinations.insert(configured("sydney", sydney));
         let mut discovered = HashMap::new();
         discovered.insert(omaha, exit_node(omaha));
-        destinations.merge_discovered(&discovered, defaults());
+        destinations.merge_discovered(&discovered, defaults(), &HashSet::new());
         let mut announced = HashMap::new();
         announced.insert(sydney, vec!["185.9.1.9".parse().unwrap()]);
         announced.insert(omaha, vec!["185.9.1.73".parse().unwrap()]);
@@ -1423,7 +1479,7 @@ mod tests {
         let mut discovered = HashMap::new();
         discovered.insert(late, exit_node(late));
 
-        destinations.merge_discovered(&discovered, defaults());
+        destinations.merge_discovered(&discovered, defaults(), &HashSet::new());
         destinations.refresh_geo(&announced, &geoip);
 
         assert_eq!(Some("NL".to_string()), country_of(&destinations, late));

@@ -98,7 +98,7 @@ fn respond(request: Request, run_mode: RunMode) -> Response {
             target: None,
             connection: Connection::Disconnected,
             disconnecting: vec![],
-            probe: None,
+            probes: vec![],
             pix_chunk_bytes: None,
             pix_price_per_byte: Balance::from_wei(9_000_000_000),
             recent: vec![],

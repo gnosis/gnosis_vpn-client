@@ -14,7 +14,7 @@ use crate::connection::options::Options;
 use crate::core::runner::Results;
 use crate::hopr::types::SessionClientMetadata;
 use crate::hopr::{Hopr, HoprError};
-use crate::probe::one_shot_capabilities;
+use crate::probe::{ProbeSession, one_shot_capabilities};
 use crate::{gvpn_client, remote_data};
 
 use super::{Error, Event};
@@ -26,8 +26,8 @@ pub(crate) struct Runner {
     down: connection::down::Down,
     hopr: Arc<Hopr>,
     options: Options,
-    /// The probe's session to unregister over; without it the runner opens and closes its own bridge.
-    reuse: Option<SessionClientMetadata>,
+    /// The degraded probe's session to unregister over; without it the runner opens its own bridge.
+    reuse: Option<ProbeSession>,
 }
 
 impl Runner {
@@ -35,7 +35,7 @@ impl Runner {
         down: connection::down::Down,
         hopr: Arc<Hopr>,
         options: Options,
-        reuse: Option<SessionClientMetadata>,
+        reuse: Option<ProbeSession>,
     ) -> Self {
         Self {
             down,
@@ -45,7 +45,7 @@ impl Runner {
         }
     }
 
-    pub(crate) async fn start(&self, results_sender: mpsc::Sender<Results>) {
+    pub(crate) async fn start(mut self, results_sender: mpsc::Sender<Results>) {
         let res = self.run(results_sender.clone()).await;
         let _ = results_sender
             .send(Results::DisconnectionResult {
@@ -55,12 +55,13 @@ impl Runner {
             .await;
     }
 
-    async fn run(&self, results_sender: mpsc::Sender<Results>) -> Result<(), Error> {
+    async fn run(&mut self, results_sender: mpsc::Sender<Results>) -> Result<(), Error> {
         // 0. disconnect wg tunnel done from root - already happens in spawning process
 
         // 1. reuse the probe session or open a bridge of our own
-        let bridge_session = match &self.reuse {
-            Some(session) => session.clone(),
+        let reuse = self.reuse.take();
+        let bridge_session = match &reuse {
+            Some(session) => session.meta().clone(),
             None => {
                 let _ = results_sender
                     .send(Results::DisconnectionEvent {
@@ -91,15 +92,18 @@ impl Runner {
             Err(_elapsed) => Err(Error::Timeout(UNREGISTER_BUDGET)),
         };
 
-        // 3. close only a bridge we opened ourselves - also after a failed unregister, so it does not linger
+        // 3. close the bridge also after a failed unregister, so it does not linger
         let _ = results_sender
             .send(Results::DisconnectionEvent {
                 wg_public_key: self.down.wg_public_key.clone(),
                 evt: Event::CloseBridge,
             })
             .await;
-        let close_res = match &self.reuse {
-            Some(_) => Ok(()),
+        let close_res = match reuse {
+            Some(session) => {
+                session.close().await;
+                Ok(())
+            }
             None => close_bridge_session(&self.hopr, &bridge_session).await,
         };
 

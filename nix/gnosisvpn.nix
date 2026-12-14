@@ -26,10 +26,10 @@ let
   outputHashes = {
     "git+https://github.com/NordSecurity/neptun.git?tag=v3.0.6#ce185155e1639403cc40e01260d0830065a49555" =
       "sha256-3Hjb/OdjLwy2N3QAF+e8XlZ2YPp+k53Xt17jtUUP1XQ=";
-    "git+https://github.com/hoprnet/edge-client.git?branch=main#8f6ace5c7d61101313224aa0e75685b51d802372" =
-      "sha256-OXWrz6l2q/7SNh67m9WPk9wqEAFxXyIrHpTkgvT2KqU=";
-    "git+https://github.com/hoprnet/hoprnet?branch=master#81b6aab9b812a5f6f1f6b908b6d3747473c70839" =
-      "sha256-lXacmmG2zgSjJ0dgm9XLVteNdQEBku6JEWGSTWeU0+0=";
+    "git+https://github.com/hoprnet/edge-client.git?branch=main#67b426600b7ccdc18248f72c3b4a22e27635c390" =
+      "sha256-gxt830Sx61e2CPxUe7h9njKOV/WOv3GWx+9GMAjA/aE=";
+    "git+https://github.com/hoprnet/hoprnet?branch=master#cbe6ff9b187f96b2b0e131bd6a3a93907bdf2040" =
+      "sha256-SyB8SiiX53LDJBCdZHOuvYMTPVm1QfrX84+H1PTnA74=";
   };
 
   builders = nixLib.mkRustBuilders {
