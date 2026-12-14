@@ -28,8 +28,8 @@ let
       "sha256-3Hjb/OdjLwy2N3QAF+e8XlZ2YPp+k53Xt17jtUUP1XQ=";
     "git+https://github.com/hoprnet/edge-client.git?rev=1fdbdc1de70256f7d9345a14b0cd5df3c18af365#1fdbdc1de70256f7d9345a14b0cd5df3c18af365" =
       "sha256-9hF8Q0ICL+fZV52VtayY3YD8lfcoHQpzDgrlxicO8SE=";
-    "git+https://github.com/hoprnet/hoprnet?branch=master#e884807f21ec1415ead6bfe0ee82a87c6c66d2b9" =
-      "sha256-UkfqsNXsDfQy9Xu0TnIOlQXhfpOsQa9vSbIa17Sy/hg=";
+    "git+https://github.com/hoprnet/hoprnet?branch=master#cbe6ff9b187f96b2b0e131bd6a3a93907bdf2040" =
+      "sha256-SyB8SiiX53LDJBCdZHOuvYMTPVm1QfrX84+H1PTnA74=";
   };
 
   builders = nixLib.mkRustBuilders {
