@@ -1,0 +1,51 @@
+name: Release notes test (throwaway)
+on:
+  pull_request:
+permissions:
+  contents: read
+  pull-requests: read
+jobs:
+  notes:
+    strategy:
+      fail-fast: false
+      matrix:
+        case:
+          - name: main
+            source_branch: main
+            target_commitish: ''
+            expected_base: v1.4.1
+          - name: release-branch
+            source_branch: release-v1.4.2
+            target_commitish: e851a0eea55116be4066f5689e58430a00ae926f
+            expected_base: v1.4.0
+    name: ${{ matrix.case.name }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+          ref: ${{ matrix.case.source_branch }}
+          persist-credentials: false
+      - uses: hoprnet/hopr-workflows/actions/generate-release-notes@e2f630fe01074c2822972190c01340cc62f575d9
+        with:
+          source_branch: ${{ matrix.case.source_branch }}
+          target_commitish: ${{ matrix.case.target_commitish }}
+          format: github
+      # Squash-merge subjects end in "(#N)", an independent source for the expected PR set
+      - name: Compare with the compare-API PR set
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXPECTED_BASE: ${{ matrix.case.expected_base }}
+          TARGET: ${{ matrix.case.target_commitish || format('origin/{0}', matrix.case.source_branch) }}
+        run: |
+          target_sha=$(git rev-parse "${TARGET}")
+          expected=$(gh api "repos/${GITHUB_REPOSITORY}/compare/${EXPECTED_BASE}...${target_sha}" --jq '.commits[].commit.message | split("\n")[0] | capture("\\(#(?<n>[0-9]+)\\)$").n' | sort -n | tr '\n' ' ')
+          got=$(grep -oE ' in #[0-9]+$' release-notes.txt | tr -dc '0-9\n' | sort -n | tr '\n' ' ')
+          {
+            echo "### ${EXPECTED_BASE}..${target_sha}"
+            echo "expected: ${expected}"
+            echo "got: ${got}"
+            cat release-notes.txt
+          } >> "$GITHUB_STEP_SUMMARY"
+          [[ -n ${got// /} && ${got} == "${expected}" ]]
