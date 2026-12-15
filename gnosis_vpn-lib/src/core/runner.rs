@@ -258,10 +258,9 @@ pub(crate) async fn ideal_balance_recommendation(
     results_sender: mpsc::Sender<Results>,
 ) {
     let res = hopr
-        .ideal_balance_recommendation(&cfg)
+        .ideal_balance_recommendation(&cfg, pix_top_up)
         .await
         .map(|rec| balance::BalanceRecommendation {
-            pix_top_up,
             pix_min_available,
             ..rec
         })

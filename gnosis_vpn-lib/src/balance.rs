@@ -14,7 +14,7 @@ pub use gnosis_vpn_ipc::FundingLevel;
 pub struct FundingStatus {
     pub traffic: FundingLevel,
     pub gas: FundingLevel,
-    /// wxHOPR still needed for `DATA_TARGET_BYTES` at the PIX price, at least back to Good; `None` while `traffic` is `Good`.
+    /// wxHOPR still needed for `DATA_TARGET_BYTES` of available data; `None` while `traffic` is `Good`.
     pub wxhopr_deficit: Option<Balance<WxHOPR>>,
     /// xDAI still needed to reach the ideal recommendation; `None` while `gas` is `Good`.
     pub xdai_deficit: Option<Balance<XDai>>,
@@ -22,12 +22,12 @@ pub struct FundingStatus {
     pub refill_shortfall: Option<Balance<WxHOPR>>,
 }
 
-// Channels edgli keeps open when it closes the rest for a PIX pool refill.
-const RECLAIM_KEEPS_CHANNELS: u64 = 1;
-// Low up to this many times the funds that are Empty.
-const LOW_FACTOR: u64 = 2;
-// Data the wxHOPR deficit tops the account up to, at the PIX price.
-const DATA_TARGET_BYTES: u64 = 30 * 1024 * 1024 * 1024;
+const GIB: u64 = 1024 * 1024 * 1024;
+// Available data up to which traffic is Empty and Low.
+const EMPTY_MAX_BYTES: u64 = 5 * GIB;
+const LOW_MAX_BYTES: u64 = 10 * GIB;
+// Available data the wxHOPR deficit tops the account up to.
+const DATA_TARGET_BYTES: u64 = 30 * GIB;
 // 0.0015 / 0.0035 xDAI, in wei
 const XDAI_EMPTY_BELOW_WEI: u64 = 1_500_000_000_000_000;
 const XDAI_LOW_BELOW_WEI: u64 = 3_500_000_000_000_000;
@@ -95,9 +95,14 @@ impl ExitTrafficFunds {
 }
 
 impl CapacityAllocations {
-    /// All wxHOPR, channel stakes included, valued at the PIX price.
-    pub fn total_bytes_at_pix_price(&self) -> u64 {
-        edgli::strategy::bytes_at_pix_price(SnapshotTotals::of(self).stake, self.exit_traffic.price_per_byte)
+    /// All wxHOPR, channel stakes included, less what is `kept_from_data`; `-` saturates.
+    pub fn available(&self, kept_from_data: Balance<WxHOPR>) -> Balance<WxHOPR> {
+        SnapshotTotals::of(self).stake - kept_from_data
+    }
+
+    /// [`Self::available`] valued at the PIX price; zero without one.
+    pub fn available_bytes_at_pix_price(&self, kept_from_data: Balance<WxHOPR>) -> u64 {
+        edgli::strategy::bytes_at_pix_price(self.available(kept_from_data), self.exit_traffic.price_per_byte)
     }
 
     /// Every outgoing channel counted, open or closing.
@@ -457,8 +462,8 @@ pub struct BalanceRecommendation {
     pub pix_top_up: Balance<WxHOPR>,
     /// PIX pool balance below which a refill is shielded; zero without a pool.
     pub pix_min_available: Balance<WxHOPR>,
-    /// The most wxHOPR the strategy leaves in one channel; zero leaves the funding levels uncountable.
-    pub channel_max_balance: Balance<WxHOPR>,
+    /// wxHOPR that buys no data: one PIX pool top-up and every target channel's opening stake; zero when unknown.
+    pub kept_from_data: Balance<WxHOPR>,
     /// wxHOPR the strategy stakes to open one channel; zero when unknown.
     pub channel_opening_stake: Balance<WxHOPR>,
     /// Open channels the strategy needs to run undegraded; zero when unknown.
@@ -478,7 +483,7 @@ impl From<edgli::strategy::BalanceRecommendation> for BalanceRecommendation {
             topup_headroom: rec.topup_headroom,
             pix_top_up: Balance::zero(),
             pix_min_available: Balance::zero(),
-            channel_max_balance: Balance::zero(),
+            kept_from_data: Balance::zero(),
             channel_opening_stake: Balance::zero(),
             min_open_channels: 0,
         }
@@ -568,20 +573,14 @@ pub fn gas_level(node_xdai: Balance<XDai>) -> FundingLevel {
 #[error("unknown channel size")]
 pub struct UnknownChannelSize;
 
-/// A channel is topped up once it is down to the threshold, never above that plus one top-up.
-pub fn channel_max_balance(funding: &hopr_strategy::channel_lifecycle::ResolvedFunding) -> Balance<WxHOPR> {
-    funding
-        .initial_balance
-        .max(funding.lower_balance_threshold + funding.topup_balance)
-}
-
-/// wxHOPR left unusable once the Safe can't pay a PIX pool refill: the channels kept open and less than one refill.
-fn unusable_funds(ideal: &BalanceRecommendation) -> Result<Balance<WxHOPR>, UnknownChannelSize> {
-    if ideal.channel_max_balance.is_zero() {
-        return Err(UnknownChannelSize);
+impl BalanceRecommendation {
+    /// [`Self::kept_from_data`], which is unknown until the channel sizes are.
+    pub fn kept_from_data(&self) -> Result<Balance<WxHOPR>, UnknownChannelSize> {
+        if self.kept_from_data.is_zero() {
+            return Err(UnknownChannelSize);
+        }
+        Ok(self.kept_from_data)
     }
-    // `pix-test` has no PIX pool to refill.
-    Ok(ideal.channel_max_balance * RECLAIM_KEEPS_CHANNELS + ideal.pix_top_up)
 }
 
 /// Fewer open channels than the strategy needs, and a Safe that can't stake another; `-` saturates.
@@ -594,8 +593,8 @@ fn cannot_reach_channel_minimum(
         && spendable_safe < ideal.channel_opening_stake
 }
 
-/// Traffic follows all wxHOPR against the funds that end up unusable, and is Low at best below the
-/// channel minimum; there is no level without the channel sizes.
+/// Traffic follows the data the available wxHOPR buys, and is Low at best below the channel
+/// minimum; there is no level without the channel sizes.
 pub fn to_funding_status(
     ideal: BalanceRecommendation,
     capacity_allocations: &CapacityAllocations,
@@ -603,14 +602,22 @@ pub fn to_funding_status(
     safe_wxhopr: Balance<WxHOPR>,
     pix_reserved: Balance<WxHOPR>,
 ) -> Result<FundingStatus, UnknownChannelSize> {
-    let empty_max = unusable_funds(&ideal)?;
-    let low_max = empty_max * LOW_FACTOR;
+    let kept_from_data = ideal.kept_from_data()?;
     let total = SnapshotTotals::of(capacity_allocations).stake;
+    let available = capacity_allocations.available(kept_from_data);
+    let price_per_byte = capacity_allocations.exit_traffic.price_per_byte;
+    let available_bytes = capacity_allocations.available_bytes_at_pix_price(kept_from_data);
     let spendable_safe = safe_wxhopr - pix_reserved;
     let short_of_channels = cannot_reach_channel_minimum(&ideal, capacity_allocations, spendable_safe);
-    let traffic = if total <= empty_max {
+    // No bytes to count without a PIX price (`pix-test`).
+    let (empty, low) = if price_per_byte.is_zero() {
+        (available.is_zero(), false)
+    } else {
+        (available_bytes <= EMPTY_MAX_BYTES, available_bytes <= LOW_MAX_BYTES)
+    };
+    let traffic = if empty {
         FundingLevel::Empty
-    } else if total <= low_max || short_of_channels {
+    } else if low || short_of_channels {
         FundingLevel::Low
     } else {
         FundingLevel::Good
@@ -623,19 +630,16 @@ pub fn to_funding_status(
     let xdai_low_below = Balance::<XDai>::from(XDAI_LOW_BELOW_WEI);
     let gas = gas_level(node_xdai);
 
-    // No target without a PIX price (`pix-test`), so just past Low; `-` saturates.
-    let data_target = capacity_allocations.exit_traffic.price_per_byte * DATA_TARGET_BYTES;
+    // Without a PIX price (`pix-test`) just past Empty; `-` saturates.
+    let data_target = (price_per_byte * DATA_TARGET_BYTES).max(Balance::<WxHOPR>::from(1u64));
     let opening_stake_missing = if short_of_channels {
         // Counts the reserve the Safe doesn't cover: funds fill that first.
         pix_reserved + ideal.channel_opening_stake - safe_wxhopr
     } else {
         Balance::zero()
     };
-    let wxhopr_deficit = (traffic != FundingLevel::Good).then(|| {
-        (data_target - total)
-            .max(low_max - total + Balance::<WxHOPR>::from(1u64))
-            .max(opening_stake_missing)
-    });
+    let wxhopr_deficit =
+        (traffic != FundingLevel::Good).then(|| (kept_from_data + data_target - total).max(opening_stake_missing));
     // Floored at xdai_low_below so this can't go None while gas isn't Good, even if `ideal` dips below it.
     let xdai_deficit = (gas != FundingLevel::Good)
         .then(|| ideal.xdai.max(xdai_low_below) - node_xdai)
@@ -673,9 +677,11 @@ impl From<&Capacity> for gnosis_vpn_ipc::Capacity {
     }
 }
 
-impl From<&CapacityAllocations> for gnosis_vpn_ipc::CapacityAllocations {
-    fn from(allocations: &CapacityAllocations) -> Self {
-        Self {
+impl CapacityAllocations {
+    /// The wire form; data is counted from the funds beyond `kept_from_data`.
+    pub fn to_wire(&self, kept_from_data: Balance<WxHOPR>) -> gnosis_vpn_ipc::CapacityAllocations {
+        let allocations = self;
+        gnosis_vpn_ipc::CapacityAllocations {
             // Closing channels still hold the user's stake, so clients count them with the open ones.
             peer_allocations: allocations
                 .peer_allocations
@@ -689,7 +695,8 @@ impl From<&CapacityAllocations> for gnosis_vpn_ipc::CapacityAllocations {
                 stake: wire::wxhopr(allocations.exit_traffic.capacity.stake),
                 byte_capacity: allocations.exit_traffic.capacity.byte_capacity,
                 bytes_from_exits: allocations.exit_traffic.bytes_from_exits,
-                total_bytes_at_pix_price: allocations.total_bytes_at_pix_price(),
+                total_bytes_at_pix_price: allocations.available_bytes_at_pix_price(kept_from_data),
+                kept_from_data: wire::wxhopr(kept_from_data),
                 price_per_byte: wire::wxhopr(allocations.exit_traffic.price_per_byte),
             },
         }
@@ -729,8 +736,8 @@ mod tests {
             topup_headroom: Balance::<WxHOPR>::zero(),
             pix_top_up: Balance::<WxHOPR>::zero(),
             pix_min_available: Balance::<WxHOPR>::zero(),
-            // One wei, so any more funds than two wei are Good.
-            channel_max_balance: Balance::<WxHOPR>::from(1u64),
+            // One wei, so without a PIX price any more funds are Good.
+            kept_from_data: Balance::<WxHOPR>::from(1u64),
             channel_opening_stake: Balance::<WxHOPR>::zero(),
             min_open_channels: 0,
         }
@@ -759,15 +766,6 @@ mod tests {
         }
     }
 
-    /// Exit-traffic funds as the reconciler publishes them: already valued.
-    fn valued_exit_funds(stake: u64, bytes: u64) -> ExitTrafficFunds {
-        ExitTrafficFunds {
-            capacity: capacity(stake, bytes),
-            bytes_from_exits: 0,
-            price_per_byte: Balance::zero(),
-        }
-    }
-
     #[test]
     fn traffic_empty_when_no_capacity_anywhere() {
         let status = to_funding_status(
@@ -784,12 +782,20 @@ mod tests {
     /// Stands in for one wxHOPR, small enough that the stakes below fit a u64.
     const W: u64 = 1_000_000_000;
 
-    /// A recommendation that knows the PIX refill and the largest channel, in `W`.
-    fn ideal_sizes(pix: u64, channel: u64) -> BalanceRecommendation {
+    /// A recommendation that keeps the PIX refill and the channels' opening stakes from data, in `W`.
+    fn ideal_sizes(pix: u64, channels: u64) -> BalanceRecommendation {
         BalanceRecommendation {
             pix_top_up: Balance::<WxHOPR>::from(pix * W),
-            channel_max_balance: Balance::<WxHOPR>::from(channel * W),
+            kept_from_data: Balance::<WxHOPR>::from((pix + channels) * W),
             ..ideal(0, 0)
+        }
+    }
+
+    /// A Safe holding `bytes` of data beyond the 57 W [`ideal_sizes`]`(35, 22)` keeps, at 10 wei per byte.
+    fn with_data(bytes: u64) -> CapacityAllocations {
+        CapacityAllocations {
+            exit_traffic: ExitTrafficFunds::new(Balance::zero(), Balance::from(10u64)),
+            ..allocs(None, Capacity::default(), capacity(57 * W + bytes * 10, 0))
         }
     }
 
@@ -823,7 +829,7 @@ mod tests {
             min_open_channels: 5,
             ..ideal_sizes(35, 22)
         };
-        // 125 W in all, above the 114 W that is Low by the total alone.
+        // 125 W in all, above the 57 W kept from data.
         let with_channels = |open: u8| CapacityAllocations {
             peer_allocations: (0..open)
                 .map(|i| (Address::from([i; 20]), capacity(60 * W / u64::from(open), 0)))
@@ -901,7 +907,7 @@ mod tests {
     #[test]
     fn no_funding_status_without_the_channel_sizes() {
         let no_size = BalanceRecommendation {
-            channel_max_balance: Balance::zero(),
+            kept_from_data: Balance::zero(),
             ..ideal_sizes(35, 22)
         };
         let status = to_funding_status(
@@ -915,25 +921,33 @@ mod tests {
     }
 
     #[test]
-    fn empty_up_to_one_kept_channel_and_a_pix_refill() {
+    fn empty_up_to_five_gib_of_data() {
+        let level = |bytes| level_status(ideal_sizes(35, 22), &with_data(bytes)).traffic;
+        assert_eq!(level(0), FundingLevel::Empty);
+        assert_eq!(level(5 * GB), FundingLevel::Empty);
+        assert_eq!(level(5 * GB + 1), FundingLevel::Low);
+    }
+
+    #[test]
+    fn low_up_to_ten_gib_of_data() {
+        let level = |bytes| level_status(ideal_sizes(35, 22), &with_data(bytes)).traffic;
+        assert_eq!(level(10 * GB), FundingLevel::Low);
+        assert_eq!(level(10 * GB + 1), FundingLevel::Good);
+    }
+
+    #[test]
+    fn funds_within_the_kept_share_buy_no_data() {
+        let kept = Balance::<WxHOPR>::from(57 * W);
+        assert_eq!(funded(57, 0, 10).available_bytes_at_pix_price(kept), 0);
+        assert_eq!(funded(40, 10, 10).available_bytes_at_pix_price(kept), 0);
+        assert_eq!(funded(40, 18, 10).available_bytes_at_pix_price(kept), W / 10);
+    }
+
+    #[test]
+    fn without_a_pix_price_any_funds_beyond_the_kept_share_are_good() {
         let level = |safe| level_status(ideal_sizes(35, 22), &funded(safe, 0, 0)).traffic;
         assert_eq!(level(57), FundingLevel::Empty);
-        assert_eq!(level(58), FundingLevel::Low);
-    }
-
-    #[test]
-    fn low_up_to_twice_the_empty_funds() {
-        let level = |safe| level_status(ideal_sizes(35, 22), &funded(safe, 0, 0)).traffic;
-        assert_eq!(level(114), FundingLevel::Low);
-        assert_eq!(level(115), FundingLevel::Good);
-    }
-
-    #[test]
-    fn the_levels_follow_the_pix_refill_size() {
-        let level = |pix| level_status(ideal_sizes(pix, 22), &funded(50, 0, 0)).traffic;
-        assert_eq!(level(0), FundingLevel::Good);
-        assert_eq!(level(10), FundingLevel::Low);
-        assert_eq!(level(35), FundingLevel::Empty);
+        assert_eq!(level(58), FundingLevel::Good);
     }
 
     #[test]
@@ -942,52 +956,32 @@ mod tests {
             node: capacity(30 * W, 0),
             ..allocs(Some(capacity(30 * W, 0)), Capacity::default(), Capacity::default())
         };
-        assert_eq!(
-            level_status(ideal_sizes(35, 22), &allocations).traffic,
-            FundingLevel::Low
-        );
-        let with_pool = CapacityAllocations {
-            exit_traffic: valued_exit_funds(55 * W, 0),
-            ..allocations
+        let with_pool = |pool: u64| CapacityAllocations {
+            exit_traffic: ExitTrafficFunds::new(Balance::from(pool * W), Balance::from(10u64)),
+            ..allocations.clone()
         };
-        assert_eq!(
-            level_status(ideal_sizes(35, 22), &with_pool).traffic,
-            FundingLevel::Good
-        );
+        let level = |pool| level_status(ideal_sizes(35, 22), &with_pool(pool)).traffic;
+        // 3 W beyond the kept 57 W is 0.3 GB; 113 W is 11.3 GB.
+        assert_eq!(level(0), FundingLevel::Empty);
+        assert_eq!(level(110), FundingLevel::Good);
     }
 
     #[test]
-    fn wxhopr_deficit_tops_up_to_the_data_target_at_the_pix_price() {
+    fn wxhopr_deficit_tops_up_to_the_data_target_beyond_the_kept_share() {
         // 30 GiB at 10 wei per byte.
         let target = 10 * DATA_TARGET_BYTES;
         let status = level_status(ideal_sizes(35, 22), &funded(40, 10, 10));
         assert_eq!(status.traffic, FundingLevel::Empty);
-        assert_eq!(status.wxhopr_deficit, Some(Balance::<WxHOPR>::from(target - 50 * W)));
+        assert_eq!(
+            status.wxhopr_deficit,
+            Some(Balance::<WxHOPR>::from(57 * W + target - 50 * W))
+        );
     }
 
     #[test]
-    fn wxhopr_deficit_is_just_past_low_without_a_pix_price() {
+    fn wxhopr_deficit_is_just_past_empty_without_a_pix_price() {
         let status = level_status(ideal_sizes(35, 22), &funded(50, 0, 0));
-        assert_eq!(status.wxhopr_deficit, Some(Balance::<WxHOPR>::from(64 * W + 1)));
-    }
-
-    #[test]
-    fn wxhopr_deficit_never_stops_short_of_good() {
-        // 30 GiB at 1 wei per byte is about 32 W, under the 114 W that are still Low.
-        let status = level_status(ideal_sizes(35, 22), &funded(50, 0, 1));
-        assert_eq!(status.wxhopr_deficit, Some(Balance::<WxHOPR>::from(64 * W + 1)));
-    }
-
-    #[test]
-    fn a_channel_holds_at_most_the_threshold_plus_one_top_up() {
-        let funding = |initial: u64, threshold: u64, top_up: u64| hopr_strategy::channel_lifecycle::ResolvedFunding {
-            initial_balance: Balance::from(initial),
-            topup_balance: Balance::from(top_up),
-            lower_balance_threshold: Balance::from(threshold),
-            face_value: Balance::from(1u64),
-        };
-        assert_eq!(channel_max_balance(&funding(15, 7, 15)), Balance::<WxHOPR>::from(22u64));
-        assert_eq!(channel_max_balance(&funding(40, 7, 15)), Balance::<WxHOPR>::from(40u64));
+        assert_eq!(status.wxhopr_deficit, Some(Balance::<WxHOPR>::from(7 * W + 1)));
     }
 
     #[test]
@@ -1279,31 +1273,37 @@ mod tests {
     }
 
     #[test]
-    fn total_at_pix_price_counts_every_balance() {
+    fn data_at_pix_price_counts_every_balance_beyond_the_kept_share() {
         let caps = CapacityAllocations {
             exit_traffic: ExitTrafficFunds::new(Balance::from(1000u64), Balance::from(10u64)),
             ..allocs(Some(capacity(5000, 0)), capacity(200, 0), capacity(800, 0))
         };
-        assert_eq!(caps.total_bytes_at_pix_price(), 700);
-        let wire = gnosis_vpn_ipc::CapacityAllocations::from(&caps);
+        assert_eq!(caps.available_bytes_at_pix_price(Balance::zero()), 700);
+        let kept = Balance::<WxHOPR>::from(2000u64);
+        assert_eq!(caps.available_bytes_at_pix_price(kept), 500);
+        let wire = caps.to_wire(kept);
         assert_eq!(wire.exit_traffic.bytes_from_exits, 100);
-        assert_eq!(wire.exit_traffic.total_bytes_at_pix_price, 700);
+        assert_eq!(wire.exit_traffic.total_bytes_at_pix_price, 500);
+        assert_eq!(
+            wire.exit_traffic.kept_from_data,
+            gnosis_vpn_ipc::Balance::from_wei(2000)
+        );
         assert_eq!(wire.exit_traffic.price_per_byte, gnosis_vpn_ipc::Balance::from_wei(10));
     }
 
     #[test]
-    fn total_at_pix_price_is_zero_without_a_pix_pool() {
+    fn data_at_pix_price_is_zero_without_a_pix_pool() {
         let caps = allocs(None, Capacity::default(), capacity(800, 0));
-        assert_eq!(caps.total_bytes_at_pix_price(), 0);
+        assert_eq!(caps.available_bytes_at_pix_price(Balance::zero()), 0);
     }
 
     #[test]
-    fn total_at_pix_price_counts_in_flight_stake_folded_into_the_safe() {
+    fn data_at_pix_price_counts_in_flight_stake_folded_into_the_safe() {
         let mut r = CapacityReconciler::default();
         r.reconcile(with_exit(50, 100));
         let out = r.reconcile(with_exit(50, 60));
         assert_eq!(out.safe.stake, Balance::<WxHOPR>::from(100u64));
-        assert_eq!(out.total_bytes_at_pix_price(), 150);
+        assert_eq!(out.available_bytes_at_pix_price(Balance::zero()), 150);
     }
 
     #[test]
@@ -1442,7 +1442,7 @@ mod tests {
     #[test]
     fn closing_channels_count_toward_the_total_and_the_level() {
         let sized = BalanceRecommendation {
-            channel_max_balance: Balance::<WxHOPR>::from(100u64),
+            kept_from_data: Balance::<WxHOPR>::from(100u64),
             ..ideal(0, 0)
         };
         let open = with_channel(Some(30), None, 0);
@@ -1455,7 +1455,7 @@ mod tests {
 
     #[test]
     fn closing_channels_go_out_with_the_open_ones() {
-        let wire = gnosis_vpn_ipc::CapacityAllocations::from(&with_channel(None, Some(100), 0));
+        let wire = with_channel(None, Some(100), 0).to_wire(Balance::zero());
         assert_eq!(wire.peer_allocations.len(), 1);
     }
 

@@ -331,14 +331,17 @@ path    = { hops = 1 }
 # Curvy relayer that submits deposit proofs; the client never submits them itself; Curvy staging is https://api.curvy.dev; default: https://api.curvy.box
 # relayer_url = "https://api.curvy.box"
 # Curvy pool only: the PIX pool is topped up from the Safe before and after each deposit flush, and every minute after a failed top-up, whenever it can pay less than funding_min_available
-# channels are not opened or topped up from the Safe share the next top-up needs: none at a full pool, all of funding_top_up once the pool is down to funding_min_available
-# below half of funding_top_up in the PIX pool, if the Safe can't cover that share, the worst channels are closed until it can cover a whole top-up; one channel always stays
+# data left is all wxHOPR beyond one funding_top_up and the opening stake of every target channel
+# while some of it sits outside the PIX pool, funding_top_up of the Safe is kept from the channels
+# with none left, nothing is paid to exits and no channel is opened, topped up or closed
 # PIX pool balance below which a top-up is shielded; keep it at most half of funding_top_up; default: 2 wxHOPR
 # funding_min_available = "2 wxHOPR"
 # wxHOPR one top-up shields from the Safe, gross of the shield fee; default: 35.35 wxHOPR
 # funding_top_up = "35.35 wxHOPR"
 # also top up once at startup; default: true
 # fund_at_startup = true
+# while data is left outside the PIX pool and the Safe can't cover a top-up, close the worst channels until it can; one channel always stays; default: true
+# reclaim_channels = true
 # how long one top-up may take before it fails; default: 5m
 # max_funding_time = "5m"
 # how long an unconfirmed shield is waited for before it is resent; default: 3m

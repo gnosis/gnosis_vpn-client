@@ -78,6 +78,10 @@ pub struct PixConfig {
     #[serde(default = "PixConfig::default_fund_at_startup")]
     pub fund_at_startup: bool,
 
+    /// Close channels when the Safe can't pay a refill the pool needs.
+    #[serde(default = "PixConfig::default_reclaim_channels")]
+    pub reclaim_channels: bool,
+
     /// Lag budget of one Curvy top-up; unset keeps the pool's default.
     #[serde(default, with = "humantime_serde::option")]
     pub max_funding_time: Option<Duration>,
@@ -103,6 +107,7 @@ impl Default for PixConfig {
             funding_min_available: Self::default_funding_min_available(),
             funding_top_up: Self::default_funding_top_up(),
             fund_at_startup: Self::default_fund_at_startup(),
+            reclaim_channels: Self::default_reclaim_channels(),
             max_funding_time: None,
             direct_shield_settle_grace: None,
         }
@@ -154,6 +159,10 @@ impl PixConfig {
         true
     }
 
+    fn default_reclaim_channels() -> bool {
+        true
+    }
+
     /// What one top-up shields from the Safe; the `pix-test` pool shields nothing.
     pub fn pool_top_up(&self) -> HoprBalance {
         #[cfg(feature = "pix-curvy")]
@@ -190,6 +199,7 @@ impl PixConfig {
                 top_up: self.funding_top_up,
                 fund_at_startup: self.fund_at_startup,
             }),
+            reclaim_channels: self.reclaim_channels,
             max_funding_time: self.max_funding_time.unwrap_or(pool.max_funding_time),
             direct_shield_settle_grace: self
                 .direct_shield_settle_grace
@@ -280,6 +290,7 @@ mod tests {
             funding_min_available: "1 wxHOPR".parse().expect("valid balance"),
             funding_top_up: "10 wxHOPR".parse().expect("valid balance"),
             fund_at_startup: false,
+            reclaim_channels: false,
             max_funding_time: Some(Duration::from_secs(600)),
             direct_shield_settle_grace: Some(Duration::from_secs(60)),
             ..PixConfig::default()
@@ -293,7 +304,9 @@ mod tests {
                 fund_at_startup: false,
             })
         );
+        assert!(unset.pool.reclaim_channels);
         assert_eq!(set.pool.max_funding_time, Duration::from_secs(600));
         assert_eq!(set.pool.direct_shield_settle_grace, Duration::from_secs(60));
+        assert!(!set.pool.reclaim_channels);
     }
 }

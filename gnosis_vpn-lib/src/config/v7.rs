@@ -641,6 +641,8 @@ pub(super) struct PixStrategy {
     pub(super) funding_top_up: Option<HoprBalance>,
     #[serde(default)]
     pub(super) fund_at_startup: Option<bool>,
+    #[serde(default)]
+    pub(super) reclaim_channels: Option<bool>,
     #[serde(default, with = "humantime_serde::option")]
     pub(super) max_funding_time: Option<Duration>,
     #[serde(default, with = "humantime_serde::option")]
@@ -680,6 +682,10 @@ impl From<Option<PixStrategy>> for PixConfig {
                 .as_ref()
                 .and_then(|p| p.fund_at_startup)
                 .unwrap_or(def.fund_at_startup),
+            reclaim_channels: v
+                .as_ref()
+                .and_then(|p| p.reclaim_channels)
+                .unwrap_or(def.reclaim_channels),
             max_funding_time: v.as_ref().and_then(|p| p.max_funding_time),
             direct_shield_settle_grace: v.as_ref().and_then(|p| p.direct_shield_settle_grace),
             relayer_url: v.and_then(|p| p.relayer_url).unwrap_or(def.relayer_url),
@@ -1123,6 +1129,7 @@ pub fn wrong_keys(table: &toml::Table) -> Vec<String> {
                             | "funding_min_available"
                             | "funding_top_up"
                             | "fund_at_startup"
+                            | "reclaim_channels"
                             | "max_funding_time"
                             | "direct_shield_settle_grace"
                     ) {

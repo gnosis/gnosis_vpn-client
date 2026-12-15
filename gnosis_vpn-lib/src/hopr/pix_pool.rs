@@ -15,6 +15,8 @@ pub struct PixPool {
     cancel: edgli::PixDepositCancel,
     #[cfg(feature = "pix-curvy")]
     reserve: edgli::SafeReserve,
+    #[cfg(feature = "pix-curvy")]
+    freeze: edgli::ChannelFreeze,
     // `pix-test` pays straight from the Safe, so it never has a pool to construct.
     #[cfg(not(feature = "pix-curvy"))]
     never: std::convert::Infallible,
@@ -33,6 +35,7 @@ impl PixPool {
                 hold,
                 cancel,
                 reserve: reactor.safe_reserve.clone(),
+                freeze: reactor.channel_freeze.clone(),
             });
         #[cfg(not(feature = "pix-curvy"))]
         {
@@ -52,6 +55,17 @@ impl PixPool {
         #[cfg(not(feature = "pix-curvy"))]
         {
             let _ = held;
+            match self.never {}
+        }
+    }
+
+    /// While frozen no channel is opened, topped up or newly closed.
+    pub fn freeze_channels(&self, frozen: bool) {
+        #[cfg(feature = "pix-curvy")]
+        self.freeze.set(frozen);
+        #[cfg(not(feature = "pix-curvy"))]
+        {
+            let _ = frozen;
             match self.never {}
         }
     }

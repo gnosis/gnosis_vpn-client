@@ -261,17 +261,19 @@ fn balances_are_wei_strings() {
 }
 
 #[test]
-fn exit_traffic_funds_carry_only_stake_and_bytes() {
+fn exit_traffic_funds_carry_stake_bytes_and_the_kept_share() {
     let funds = ExitTrafficFunds {
         stake: Balance::from_wei(84),
         byte_capacity: 17,
         bytes_from_exits: 78,
         total_bytes_at_pix_price: 90,
+        kept_from_data: Balance::from_wei(155),
         price_per_byte: Balance::from_wei(9),
     };
     assert_eq!(
         serde_json::to_value(funds).expect("serialize"),
-        json!({"stake": "84", "byte_capacity": 17, "bytes_from_exits": 78, "total_bytes_at_pix_price": 90, "price_per_byte": "9"})
+        json!({"stake": "84", "byte_capacity": 17, "bytes_from_exits": 78, "total_bytes_at_pix_price": 90,
+            "kept_from_data": "155", "price_per_byte": "9"})
     );
 }
 

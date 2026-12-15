@@ -957,8 +957,11 @@ pub struct ExitTrafficFunds {
     pub byte_capacity: u64,
     /// Data the funds buy from exits.
     pub bytes_from_exits: u64,
-    /// All wxHOPR, channel stakes included, valued at the PIX price.
+    /// Data all wxHOPR beyond `kept_from_data` buys at the PIX price.
     pub total_bytes_at_pix_price: u64,
+    /// wxHOPR that buys no data: one PIX pool top-up and every target channel's opening stake.
+    #[serde(default)]
+    pub kept_from_data: Balance<WxHopr>,
     /// This client's PIX price per byte; zero without a PIX pool.
     pub price_per_byte: Balance<WxHopr>,
 }
