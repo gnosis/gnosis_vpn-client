@@ -5,14 +5,14 @@ use tokio_util::sync::CancellationToken;
 
 use super::NetworkEvent;
 
-pub fn start_pf_route(tx: mpsc::Sender<NetworkEvent>) -> (CancellationToken, tokio::task::JoinHandle<()>) {
+pub fn start_pf_route(tx: mpsc::UnboundedSender<NetworkEvent>) -> (CancellationToken, tokio::task::JoinHandle<()>) {
     let cancel = CancellationToken::new();
     let owned_cancel = cancel.clone();
     let handle = tokio::spawn(run(tx, owned_cancel));
     (cancel, handle)
 }
 
-async fn run(tx: mpsc::Sender<NetworkEvent>, cancel: CancellationToken) {
+async fn run(tx: mpsc::UnboundedSender<NetworkEvent>, cancel: CancellationToken) {
     let owned = match rustix::net::socket(AddressFamily::ROUTE, SocketType::RAW, None) {
         Ok(fd) => fd,
         Err(e) => {
@@ -54,9 +54,11 @@ async fn run(tx: mpsc::Sender<NetworkEvent>, cancel: CancellationToken) {
                     match socket.try_recv(&mut buf) {
                         Ok(n) => {
                             if let Some(event) = to_network_event(&buf[..n]) {
-                                // try_send keeps the drain loop non-blocking; if the channel
-                                // is full we drop the event rather than stalling the socket reader.
-                                let _ = tx.try_send(event);
+                                // Unbounded: the actor skips reads during routing setup, and a dropped link/address event loses a reconnect.
+                                if tx.send(event).is_err() {
+                                    tracing::debug!("device monitor: routing actor gone, stopping");
+                                    return;
+                                }
                             }
                         }
                         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
