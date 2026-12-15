@@ -15,16 +15,13 @@ const FILE: &str = "buy_orders.json";
 const MAX_RECLAIMS: u8 = 2;
 /// The contract compares against block time, which may trail the local clock.
 const EXPIRY_MARGIN_SECS: u64 = 30;
-/// A cancelled attempt's write outlives it and would otherwise interleave with the next attempt's.
+/// Keeps load, change and save of two callers from interleaving.
 static WRITING: Mutex<()> = Mutex::const_new(());
 
 #[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct Stored {
     #[serde(default)]
     orders: Vec<StoredOrder>,
-    /// An order may be on its way to the chain without being known here; its fill is looked for until then.
-    #[serde(default)]
-    placing_until: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -51,27 +48,17 @@ impl StoredOrder {
 }
 
 /// Written before the order is sent: a send cut short may still reach the chain.
-pub(crate) async fn begin_placing(dir: &Path, until: u64) -> std::io::Result<()> {
+pub(crate) async fn add(dir: &Path, order: &PlacedOrder) -> std::io::Result<()> {
     let _writing = WRITING.lock().await;
     let mut stored = load(dir).await?;
-    stored.placing_until = Some(until);
-    save(dir, &stored).await
-}
-
-/// The placement returned: what it placed, if anything, is known from here on.
-pub(crate) async fn placed(dir: &Path, order: Option<&PlacedOrder>) -> std::io::Result<()> {
-    let _writing = WRITING.lock().await;
-    let mut stored = load(dir).await?;
-    stored.placing_until = None;
-    if let Some(order) = order
-        && !stored.orders.iter().any(|known| known.is(order))
-    {
-        stored.orders.push(StoredOrder {
-            sell: order.sell.to_string(),
-            valid_to: order.valid_to,
-            reclaims: 0,
-        });
+    if stored.orders.iter().any(|known| known.is(order)) {
+        return Ok(());
     }
+    stored.orders.push(StoredOrder {
+        sell: order.sell.to_string(),
+        valid_to: order.valid_to,
+        reclaims: 0,
+    });
     save(dir, &stored).await
 }
 
@@ -123,9 +110,9 @@ pub(crate) async fn due(dir: &Path, unix_now: u64) -> std::io::Result<Vec<Placed
 }
 
 /// Whether anything is left that a look at the node could finish.
-pub(crate) async fn watching(dir: &Path, unix_now: u64) -> bool {
+pub(crate) async fn watching(dir: &Path) -> bool {
     match load(dir).await {
-        Ok(stored) => !stored.orders.is_empty() || stored.placing_until.is_some_and(|until| unix_now <= until),
+        Ok(stored) => !stored.orders.is_empty(),
         Err(error) => {
             tracing::error!(%error, "cannot read the stored wxHOPR orders - nothing is sold until they are readable");
             true
@@ -182,25 +169,25 @@ mod tests {
         let (first, second) = (order(1_000), order(2_000));
 
         assert!(due(dir.path(), u64::MAX).await.expect("readable").is_empty());
-        assert!(!watching(dir.path(), 0).await);
-        placed(dir.path(), Some(&first)).await.expect("placed");
-        placed(dir.path(), Some(&first)).await.expect("placed again");
-        placed(dir.path(), Some(&second)).await.expect("placed");
+        assert!(!watching(dir.path()).await);
+        add(dir.path(), &first).await.expect("added");
+        add(dir.path(), &first).await.expect("added again");
+        add(dir.path(), &second).await.expect("added");
         assert_eq!(due(dir.path(), u64::MAX).await.expect("readable"), vec![first, second]);
 
         remove(dir.path(), &first).await.expect("remove");
         remove(dir.path(), &first).await.expect("remove again");
         assert_eq!(due(dir.path(), u64::MAX).await.expect("readable"), vec![second]);
-        assert!(watching(dir.path(), u64::MAX).await);
+        assert!(watching(dir.path()).await);
 
         remove(dir.path(), &second).await.expect("remove");
-        assert!(!watching(dir.path(), 0).await);
+        assert!(!watching(dir.path()).await);
     }
 
     #[tokio::test]
     async fn an_order_is_due_only_once_it_can_no_longer_fill() {
         let dir = tempfile::tempdir().expect("temp dir");
-        placed(dir.path(), Some(&order(1_000))).await.expect("placed");
+        add(dir.path(), &order(1_000)).await.expect("added");
 
         assert!(
             due(dir.path(), 1_000 + EXPIRY_MARGIN_SECS)
@@ -218,7 +205,7 @@ mod tests {
     async fn an_order_is_dropped_after_its_last_failed_reclaim() {
         let dir = tempfile::tempdir().expect("temp dir");
         let order = order(1_000);
-        placed(dir.path(), Some(&order)).await.expect("placed");
+        add(dir.path(), &order).await.expect("added");
 
         for _ in 1..MAX_RECLAIMS {
             count_reclaim(dir.path(), &order).await.expect("count");
@@ -232,28 +219,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_placement_cut_short_is_watched_until_its_order_could_no_longer_fill() {
-        let dir = tempfile::tempdir().expect("temp dir");
-
-        begin_placing(dir.path(), 500).await.expect("begin");
-        assert!(watching(dir.path(), 500).await);
-        assert!(!watching(dir.path(), 501).await);
-
-        // A placement that returned leaves only what it placed.
-        placed(dir.path(), None).await.expect("placed");
-        assert!(!watching(dir.path(), 0).await);
-    }
-
-    #[tokio::test]
     async fn an_unreadable_file_is_kept_and_stops_every_write() {
         let dir = tempfile::tempdir().expect("temp dir");
         let path = dir.path().join(FILE);
         fs::write(&path, "not json").await.expect("write");
 
         assert!(due(dir.path(), u64::MAX).await.is_err());
-        assert!(watching(dir.path(), 0).await);
-        assert!(begin_placing(dir.path(), 500).await.is_err());
-        assert!(placed(dir.path(), Some(&order(1_000))).await.is_err());
+        assert!(watching(dir.path()).await);
+        assert!(add(dir.path(), &order(1_000)).await.is_err());
         assert_eq!(fs::read_to_string(&path).await.expect("read"), "not json");
     }
 }

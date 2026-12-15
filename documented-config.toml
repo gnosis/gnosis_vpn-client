@@ -392,7 +392,7 @@ path    = { hops = 1 }
 ## less the gas of its own three transactions (order, wrap, transfer to the Safe). It is a market
 ## order with no price limit: only CoW's solver competition bounds the price. Nothing but Blokli is
 ## contacted, so it runs with or without a VPN connection, and needs a Blokli that relays calls to
-## CoW's ETH-flow contract. A placed order is saved as buy_orders.json in the network's state
+## CoW's ETH-flow contract. An order is saved before it is sent, as buy_orders.json in the network's state
 ## directory until it fills, its xDAI is back or taking it back failed twice. An order that does not
 ## fill stops being fillable after order_validity; taking its xDAI back is then tried, and each
 ## failure is logged as an error. This also holds after a service restart, a node restart or a Safe

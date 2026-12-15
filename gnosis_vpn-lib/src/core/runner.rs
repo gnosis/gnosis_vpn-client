@@ -42,7 +42,6 @@ const OTHER_VPNS_INTERVAL: Duration = Duration::from_secs(5);
 /// Lets a transaction that took the wrap's nonce confirm before the purchase is finished again.
 const BUY_SETTLE_RETRY_DELAY: Duration = Duration::from_secs(15);
 /// How long past its validity an order that may have been sent is still looked for.
-const PLACING_MARGIN: Duration = Duration::from_secs(120);
 
 /// Results indicate events that arise from concurrent runners.
 /// These runners are usually spawned and want to report data or progress back to the core application loop.
@@ -439,7 +438,7 @@ pub(crate) async fn buy_wxhopr(
         &results_sender,
     )
     .await;
-    let watching = buy_orders::watching(&worker_params.network_data_dir(), unix_now()).await;
+    let watching = buy_orders::watching(&worker_params.network_data_dir()).await;
     let _ = results_sender.send(Results::BuyWxhopr { attempt, res, watching }).await;
 }
 
@@ -731,11 +730,7 @@ async fn run_buy_wxhopr(
     reclaim_expired_buy_orders(&dir, &endpoint, &chain_key).await?;
     let place = || async {
         // The fill of an order still stored would pass for the new one's, and the new one's record would go.
-        let cfg = if may_sell && !buy_orders::watching(&dir, unix_now()).await {
-            let lapses = unix_now() + cfg.order_validity.as_secs() + PLACING_MARGIN.as_secs();
-            buy_orders::begin_placing(&dir, lapses)
-                .await
-                .map_err(Error::BuyOrders)?;
+        let cfg = if may_sell && !buy_orders::watching(&dir).await {
             cfg.clone()
         } else {
             cowswap::BuyConfig {
@@ -743,8 +738,28 @@ async fn run_buy_wxhopr(
                 ..cfg.clone()
             }
         };
-        let placement = cowswap::place_wxhopr_order(&endpoint, &chain_key, safe_address, &cfg).await?;
-        Ok::<_, Error>(store_placed_buy_order(&dir, placement, attempt, results_sender).await)
+        let unsent = match cowswap::prepare_wxhopr_order(&endpoint, &chain_key, safe_address, &cfg).await? {
+            cowswap::Preparation::NothingToSwap => return Ok(None),
+            cowswap::Preparation::Leftover(pending) => return Ok(Some((None, pending))),
+            cowswap::Preparation::Order(unsent) => unsent,
+        };
+        let order = unsent.order();
+        // Saved first: a send cut short may still reach the chain, and only this record can take its xDAI back.
+        buy_orders::add(&dir, &order).await.map_err(Error::BuyOrders)?;
+        match unsent.send().await {
+            Ok(pending) => {
+                let _ = results_sender.send(Results::BuyPlaced { attempt, order }).await;
+                Ok::<_, Error>(Some((Some(order), pending)))
+            }
+            Err(err) => {
+                if !err.may_have_landed()
+                    && let Err(error) = buy_orders::remove(&dir, &order).await
+                {
+                    tracing::warn!(%error, "cannot update the stored wxHOPR orders");
+                }
+                Err(err.into())
+            }
+        }
     };
     let Some((placed, pending)) = place().await? else {
         return Ok(cowswap::BuyOutcome::NothingToSwap);
@@ -761,30 +776,6 @@ async fn run_buy_wxhopr(
         }
         res => Ok(res?),
     }
-}
-
-/// `None` when there is nothing to swap.
-async fn store_placed_buy_order(
-    dir: &Path,
-    placement: cowswap::Placement,
-    attempt: u64,
-    results_sender: &mpsc::Sender<Results>,
-) -> Option<(Option<cowswap::PlacedOrder>, cowswap::Pending)> {
-    let (order, pending) = match placement {
-        cowswap::Placement::NothingToSwap => (None, None),
-        cowswap::Placement::Leftover(pending) => (None, Some(pending)),
-        cowswap::Placement::Placed(order, pending) => (Some(order), Some(pending)),
-    };
-    let dir = dir.to_path_buf();
-    // Spawned so a cancelled attempt cannot stop the write half way: only this record outlives it.
-    let stored = tokio::spawn(async move { buy_orders::placed(&dir, order.as_ref()).await }).await;
-    if !matches!(stored, Ok(Ok(()))) {
-        tracing::error!(?stored, ?order, "placed wxHOPR order not saved - a restart loses it");
-    }
-    if let Some(order) = order {
-        let _ = results_sender.send(Results::BuyPlaced { attempt, order }).await;
-    }
-    Some((order, pending?))
 }
 
 /// Keeps the stored order only while its xDAI may still sit in the eth-flow contract.
