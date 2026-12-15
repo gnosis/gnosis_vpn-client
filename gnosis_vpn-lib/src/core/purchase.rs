@@ -205,9 +205,9 @@ impl Core {
         if !self.purchase.placed(attempt, order) {
             return;
         }
-        if matches!(self.phase, Phase::CheckingSafe { .. }) {
+        if let Phase::CheckingSafe { balance_stale, .. } = &mut self.phase {
             // The order took the xDAI: the deployment decides on what is left, read now.
-            self.presafe_balance_stale = true;
+            *balance_stale = true;
             self.presafe_epoch += 1;
             self.cancel_presafe_queries.cancel();
             self.cancel_presafe_queries = self.cancel_on_shutdown.child_token();

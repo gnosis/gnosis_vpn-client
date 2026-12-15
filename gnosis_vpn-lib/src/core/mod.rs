@@ -151,12 +151,6 @@ pub struct Core {
     purchase: Purchase,
     /// Bumped when the pre-Safe balance chain is replaced; older results are dropped.
     presafe_epoch: u64,
-    /// The order took xDAI after the stored balance was read; the deployment waits for a new one.
-    presafe_balance_stale: bool,
-    /// Node wxHOPR is on its way to the Safe; a purchase or the node start would race it.
-    pre_start_sweep: bool,
-    /// The wxHOPR for the first announce is there: status shows the start instead of the funding screen.
-    start_fee_in_hand: bool,
     incentive_operations: Option<Arc<dyn IncentiveOperations>>,
     /// Dropping it stops the watch task.
     ticket_params: Option<edgli::TicketParamsWatcher>,
@@ -268,6 +262,8 @@ enum Phase {
         node_balance: Querying<balance::PreSafe>,
         query_safe: Querying<Option<SafeModule>>,
         deploy_safe_issue: Option<ipc::StartupIssue>,
+        /// The order took xDAI after `node_balance` was read; the deployment waits for a new read.
+        balance_stale: bool,
     },
     /// enough funds and no deployed safe - run safe deployment
     DeployingSafe {
@@ -275,11 +271,17 @@ enum Phase {
         query_safe: Querying<Option<SafeModule>>,
         // Carried through the attempt so a repeated failure keeps its `since`.
         previous_issue: Option<ipc::StartupIssue>,
+        /// The wxHOPR for the first announce is there: status shows the deployment instead of the funding screen.
+        start_fee_in_hand: bool,
     },
     /// The Safe exists; the node start waits for the wxHOPR its first announce costs.
     FundingSafe {
         safe_module: SafeModule,
         balances: Querying<balance::PreStart>,
+        /// Node wxHOPR is on its way to the Safe; a purchase or the node start would race it.
+        sweeping: bool,
+        /// The wxHOPR for the first announce is there: status shows the start instead of the funding screen.
+        start_fee_in_hand: bool,
     },
     /// construct edge client
     Starting {
@@ -387,9 +389,6 @@ impl Core {
             refuel_attempt: 0,
             purchase: Purchase::new(cancel_on_shutdown.child_token()),
             presafe_epoch: 0,
-            presafe_balance_stale: false,
-            pre_start_sweep: false,
-            start_fee_in_hand: false,
             hopr: None,
             hopr_runner: None,
             incentive_operations: None,
@@ -981,7 +980,9 @@ impl Core {
                 if let Err(err) = res {
                     tracing::warn!(%err, "failed to move node wxHOPR to the safe - retrying");
                 }
-                self.pre_start_sweep = false;
+                if let Phase::FundingSafe { sweeping, .. } = &mut self.phase {
+                    *sweeping = false;
+                }
             }
 
             Results::PersistSafe { res, safe_module } => match res {
@@ -1647,14 +1648,15 @@ impl Core {
                     node_balance: _,
                     query_safe,
                     deploy_safe_issue,
+                    balance_stale: _,
                 },
             ) => {
                 tracing::info!(%presafe, "on presafe node balance");
-                self.presafe_balance_stale = false;
                 self.phase = Phase::CheckingSafe {
                     node_balance: Querying::Success(presafe.clone()),
                     query_safe,
                     deploy_safe_issue,
+                    balance_stale: false,
                 };
                 // trigger retry - will be canceled if safe deployment starts
                 self.spawn_node_balance_runner(results_sender, PRE_SAFE_BALANCE_INTERVAL);
@@ -1666,6 +1668,7 @@ impl Core {
                     node_balance: previous_balance,
                     query_safe,
                     deploy_safe_issue,
+                    balance_stale,
                 },
             ) => {
                 tracing::error!(?err, "failed to fetch presafe node balance - retrying");
@@ -1673,6 +1676,7 @@ impl Core {
                     node_balance: Querying::Error(startup_issue::failed(previous_balance.issue(), &err)),
                     query_safe,
                     deploy_safe_issue,
+                    balance_stale,
                 };
                 self.spawn_node_balance_runner(results_sender, PRE_SAFE_BALANCE_INTERVAL);
             }
@@ -1712,6 +1716,7 @@ impl Core {
                     node_balance,
                     query_safe: _,
                     deploy_safe_issue,
+                    balance_stale,
                 },
             ) => {
                 tracing::info!("found no deployed safe module");
@@ -1719,6 +1724,7 @@ impl Core {
                     node_balance,
                     query_safe: Querying::Success(None),
                     deploy_safe_issue,
+                    balance_stale,
                 };
                 // trigger retry - will be canceled if safe deployment starts
                 self.spawn_query_safe_runner(results_sender, Duration::from_secs(10));
@@ -1730,6 +1736,7 @@ impl Core {
                     node_balance,
                     query_safe: previous_query,
                     deploy_safe_issue,
+                    balance_stale,
                 },
             ) => {
                 tracing::error!(?err, "failed to query safe module - retrying");
@@ -1737,6 +1744,7 @@ impl Core {
                     node_balance,
                     query_safe: Querying::Error(startup_issue::failed(previous_query.issue(), &err)),
                     deploy_safe_issue,
+                    balance_stale,
                 };
                 self.spawn_query_safe_runner(results_sender, Duration::from_secs(10));
             }
@@ -1763,6 +1771,7 @@ impl Core {
                     node_balance,
                     query_safe,
                     previous_issue,
+                    ..
                 },
             ) => {
                 tracing::error!(?err, "failed to deploy safe module - retrying from balance check");
@@ -1770,6 +1779,8 @@ impl Core {
                     node_balance,
                     query_safe,
                     deploy_safe_issue: Some(startup_issue::failed(previous_issue.as_ref(), &err)),
+                    // The deployment only starts on a fresh read.
+                    balance_stale: false,
                 };
                 self.spawn_node_balance_runner(results_sender, Duration::from_secs(10));
                 self.spawn_query_safe_runner(results_sender, Duration::from_secs(10));
@@ -1790,13 +1801,22 @@ impl Core {
             return;
         };
         self.refuel_safe = Some(safe_address);
-        self.pre_start_sweep = false;
+        // Kept while the recommendation reset below is fetched again.
+        let start_fee_in_hand = matches!(
+            self.phase,
+            Phase::DeployingSafe {
+                start_fee_in_hand: true,
+                ..
+            }
+        );
         // Its fee is zero once the key is bound, which a start that failed after announcing has changed.
         self.minimum_balance_recommendation = None;
         self.spawn_minimum_balance_recommendation_runner(results_sender, Duration::ZERO);
         self.phase = Phase::FundingSafe {
             safe_module,
             balances: Querying::Init,
+            sweeping: false,
+            start_fee_in_hand,
         };
         self.spawn_pre_start_balances_runner(safe_address, results_sender, Duration::ZERO);
     }
@@ -1815,7 +1835,15 @@ impl Core {
         res: Result<balance::PreStart, runner::Error>,
         results_sender: &mpsc::Sender<Results>,
     ) {
-        let (Phase::FundingSafe { safe_module, balances }, Some(safe_address)) = (self.phase.clone(), self.refuel_safe)
+        let (
+            Phase::FundingSafe {
+                safe_module,
+                balances,
+                sweeping,
+                start_fee_in_hand,
+            },
+            Some(safe_address),
+        ) = (self.phase.clone(), self.refuel_safe)
         else {
             tracing::warn!(?res, phase = ?self.phase, "ignoring pre-start balances in unexpected phase");
             return;
@@ -1823,20 +1851,25 @@ impl Core {
         match res {
             Ok(pre_start) => {
                 tracing::info!(%pre_start, "on pre-start balances");
-                if let Some(recommendation) = self.minimum_balance_recommendation {
-                    self.start_fee_in_hand = pre_start.funded().node_wxhopr >= recommendation.fee_to_start;
-                }
+                let start_fee_in_hand = match self.minimum_balance_recommendation {
+                    Some(recommendation) => pre_start.funded().node_wxhopr >= recommendation.fee_to_start,
+                    None => start_fee_in_hand,
+                };
                 self.phase = Phase::FundingSafe {
                     safe_module: safe_module.clone(),
                     balances: Querying::Success(pre_start.clone()),
+                    sweeping,
+                    start_fee_in_hand,
                 };
-                self.fund_safe_or_start(safe_module, safe_address, &pre_start, results_sender);
+                self.fund_safe_or_start(safe_module, safe_address, sweeping, &pre_start, results_sender);
             }
             Err(err) => {
                 tracing::error!(?err, "failed to fetch pre-start balances - retrying");
                 self.phase = Phase::FundingSafe {
                     safe_module,
                     balances: Querying::Error(startup_issue::failed(balances.issue(), &err)),
+                    sweeping,
+                    start_fee_in_hand,
                 };
             }
         }
@@ -1849,6 +1882,7 @@ impl Core {
         &mut self,
         safe_module: SafeModule,
         safe_address: Address,
+        sweeping: bool,
         pre_start: &balance::PreStart,
         results_sender: &mpsc::Sender<Results>,
     ) {
@@ -1857,7 +1891,7 @@ impl Core {
             return;
         };
         // Both move the node's funds: their result decides, not a balance read from the middle of them.
-        if self.purchase.in_flight() || self.pre_start_sweep {
+        if self.purchase.in_flight() || sweeping {
             return;
         }
         if pre_start.safe_wxhopr >= recommendation.fee_to_start {
@@ -1865,7 +1899,9 @@ impl Core {
             self.start_node_on(safe_module, results_sender);
         } else if !pre_start.node.node_wxhopr.is_zero() {
             tracing::info!(amount = %pre_start.node.node_wxhopr, "moving node wxHOPR to the safe");
-            self.pre_start_sweep = true;
+            if let Phase::FundingSafe { sweeping, .. } = &mut self.phase {
+                *sweeping = true;
+            }
             self.spawn_pre_start_sweep_runner(safe_address, pre_start.node.node_wxhopr, results_sender);
         } else {
             self.trigger_buy(pre_start.node.node_xdai, results_sender);
@@ -1898,7 +1934,7 @@ impl Core {
         amount: balance::Balance<balance::WxHOPR>,
         results_sender: &mpsc::Sender<Results>,
     ) {
-        // Not under the pre-Safe token: its result has to arrive to clear `pre_start_sweep`.
+        // Not under the pre-Safe token: its result has to arrive to clear `FundingSafe::sweeping`.
         let cancel = self.cancel_on_shutdown.clone();
         let results_sender = results_sender.clone();
         if let Some(incentive_operations) = self.incentive_operations.clone() {
@@ -2089,13 +2125,11 @@ impl Core {
     }
 
     fn trigger_deploy_safe(&mut self, results_sender: &mpsc::Sender<Results>) {
-        if self.presafe_balance_stale {
-            return;
-        }
         if let Phase::CheckingSafe {
             node_balance: Querying::Success(presafe),
             query_safe: Querying::Success(None),
             deploy_safe_issue,
+            balance_stale: false,
         } = self.phase.clone()
         {
             let Some(recommendation) = self.minimum_balance_recommendation else {
@@ -2115,11 +2149,11 @@ impl Core {
                 // No Safe before a purchase is under way: the order comes first.
                 self.trigger_buy(presafe.node_xdai, results_sender);
             } else {
-                self.start_fee_in_hand = presafe.node_wxhopr >= recommendation.fee_to_start;
                 self.phase = Phase::DeployingSafe {
                     node_balance: Querying::Success(presafe.clone()),
                     query_safe: Querying::Success(None),
                     previous_issue: deploy_safe_issue,
+                    start_fee_in_hand: presafe.node_wxhopr >= recommendation.fee_to_start,
                 };
                 self.cancel_presafe_queries.cancel();
                 self.cancel_presafe_queries = self.cancel_on_shutdown.child_token();
@@ -2233,6 +2267,7 @@ impl Core {
             node_balance: Querying::Init,
             query_safe: Querying::Init,
             deploy_safe_issue: None,
+            balance_stale: false,
         };
         // Released once the node ran; its creation result comes back here via the persisted-safe check.
         if self.incentive_operations.is_none() {
@@ -3193,6 +3228,7 @@ impl Core {
                 node_balance,
                 query_safe,
                 deploy_safe_issue,
+                ..
             } => {
                 let balance = match node_balance {
                     Querying::Success(ref b) => Some(b.clone()),
@@ -3208,7 +3244,10 @@ impl Core {
                 ]);
                 command::preparing_safe(self.node_address, &balance, issue, self.minimum_balance_recommendation)
             }
-            Phase::DeployingSafe { .. } if self.start_fee_in_hand => command::deploying_safe(self.node_address),
+            Phase::DeployingSafe {
+                start_fee_in_hand: true,
+                ..
+            } => command::deploying_safe(self.node_address),
             // The fill is still due, so the funding screen stays through the deployment.
             Phase::DeployingSafe {
                 node_balance,
@@ -3222,7 +3261,11 @@ impl Core {
                 let issue = startup_issue::longest([previous_issue.as_ref(), self.purchase.issue()]);
                 command::preparing_safe(self.node_address, &balance, issue, self.minimum_balance_recommendation)
             }
-            Phase::FundingSafe { balances, .. } => {
+            Phase::FundingSafe {
+                balances,
+                start_fee_in_hand,
+                ..
+            } => {
                 let funded = match &balances {
                     Querying::Success(pre_start) => Some(pre_start.funded()),
                     _ => None,
@@ -3232,7 +3275,7 @@ impl Core {
                     self.purchase.issue(),
                     self.minimum_balance_recommendation_issue.as_ref(),
                 ]);
-                if self.start_fee_in_hand {
+                if start_fee_in_hand {
                     command::warmup(None, None, issue)
                 } else {
                     command::preparing_safe(self.node_address, &funded, issue, self.minimum_balance_recommendation)
@@ -4815,6 +4858,7 @@ mod tests {
             node_balance: Querying::Init,
             query_safe: Querying::Init,
             previous_issue: None,
+            start_fee_in_hand: false,
         };
         let attempt = core.purchase.fly();
         let nonce_lost = worker_params::Error::PassFileMissing { dir: "identity".into() };
@@ -4871,6 +4915,7 @@ mod tests {
             }),
             query_safe: Querying::Success(None),
             deploy_safe_issue: None,
+            balance_stale: false,
         }
     }
 
@@ -4980,7 +5025,7 @@ mod tests {
         core.minimum_balance_recommendation = Some(recommendation(10));
         core.on_results(pre_start("0.01 xDai", 10, 0), &results).await;
         core.cancel_on_shutdown.cancel();
-        assert!(core.pre_start_sweep);
+        assert!(matches!(core.phase, Phase::FundingSafe { sweeping: true, .. }));
         assert!(matches!(core.build_status().run_mode, RunMode::Warmup { .. }));
     }
 
@@ -5131,6 +5176,7 @@ mod tests {
             node_balance: Querying::Init,
             query_safe: Querying::Success(None),
             previous_issue: None,
+            start_fee_in_hand: false,
         };
         core.on_results(Results::DeploySafe { res: Ok(chain_safe()) }, &results)
             .await;
@@ -5203,7 +5249,7 @@ mod tests {
         } = core_funding_safe(10).await;
 
         core.on_results(pre_start("5 xDai", 4, 0), &results).await;
-        assert!(core.pre_start_sweep);
+        assert!(matches!(core.phase, Phase::FundingSafe { sweeping: true, .. }));
         assert!(!core.purchase.in_flight());
 
         // Until the move reports, a balance that looks sufficient decides nothing.
@@ -5212,7 +5258,7 @@ mod tests {
 
         core.on_results(Results::PreStartSweep { res: Ok(()) }, &results).await;
         core.cancel_on_shutdown.cancel();
-        assert!(!core.pre_start_sweep);
+        assert!(matches!(core.phase, Phase::FundingSafe { sweeping: false, .. }));
     }
 
     #[tokio::test]
