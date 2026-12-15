@@ -757,7 +757,6 @@ pub(super) struct ExitQuality {
     pub(super) free_slots_share: Option<CurveOverride>,
     pub(super) load_per_core: Option<CurveOverride>,
     pub(super) exit_channels: Option<CurveOverride>,
-    pub(super) last_session_stall_secs: Option<CurveOverride>,
     #[serde(default, with = "humantime_serde::option")]
     pub(super) quick_probe_max_age: Option<Duration>,
     #[serde(default, with = "humantime_serde::option")]
@@ -772,14 +771,13 @@ pub(super) struct CurveOverride {
     pub(super) missing: Option<f64>,
 }
 
-const EXIT_QUALITY_CURVES: [&str; 7] = [
+const EXIT_QUALITY_CURVES: [&str; 6] = [
     "path_value",
     "status_rtt_ms",
     "last_session_mib_per_sec",
     "free_slots_share",
     "load_per_core",
     "exit_channels",
-    "last_session_stall_secs",
 ];
 
 fn apply_curve(curve: &mut Curve, value: Option<CurveOverride>) {
@@ -804,7 +802,6 @@ impl TryFrom<Option<ExitQuality>> for ExitQualityConfig {
         apply_curve(&mut config.free_slots_share, value.free_slots_share);
         apply_curve(&mut config.load_per_core, value.load_per_core);
         apply_curve(&mut config.exit_channels, value.exit_channels);
-        apply_curve(&mut config.last_session_stall_secs, value.last_session_stall_secs);
         config.quick_probe_max_age = value.quick_probe_max_age.unwrap_or(config.quick_probe_max_age);
         config.last_session_half_life = value.last_session_half_life.unwrap_or(config.last_session_half_life);
         config.validate()?;

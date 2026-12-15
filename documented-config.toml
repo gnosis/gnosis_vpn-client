@@ -384,21 +384,19 @@ path    = { hops = 1 }
 ## Every key is optional and overrides one default.
 
 # [exit_quality]
-# quick-probe inputs (status_rtt_ms, free_slots_share, load_per_core) older than this count as missing; default: 5m
-# quick_probe_max_age = "5m"
-# last-session inputs count half after this long and fade toward their missing value; default: 17h
-# last_session_half_life = "17h"
+# quick-probe inputs (status_rtt_ms, free_slots_share, load_per_core) older than this count as missing; default: 30m
+# quick_probe_max_age = "30m"
+# last-session inputs count half after this long and fade toward their missing value; default: 48h
+# last_session_half_life = "48h"
 # the weaker of the forward and return path values; default below
 # path_value = { weight = 0.36, zero_at = 0.1, full_at = 0.5, missing = 0.0 }
 # quick-probe round trip to the exit's status endpoint
 # status_rtt_ms = { weight = 0.24, zero_at = 300, full_at = 150, missing = 0.25 }
 # the 90th percentile of the last session's 4 s receive rates, busy intervals only
-# last_session_mib_per_sec = { weight = 0.40, zero_at = 0.5, full_at = 1.1, missing = 0.75 }
+# last_session_mib_per_sec = { weight = 0.40, zero_at = 0.1, full_at = 0.5, missing = 0.75 }
 # free slots as a share of the exit's total
 # free_slots_share = { weight = 0.0, zero_at = 0.0, full_at = 0.5, missing = 0.5 }
 # the exit's one-minute load average per core
 # load_per_core = { weight = 0.0, zero_at = 1.0, full_at = 0.25, missing = 0.5 }
-# the exit's open incoming channels on chain
+# the exit's open incoming channels on chain, read at quick probe
 # exit_channels = { weight = 0.0, zero_at = 5, full_at = 10, missing = 0.5 }
-# seconds the last session spent waiting for data during demand
-# last_session_stall_secs = { weight = 0.0, zero_at = 30, full_at = 0, missing = 0.5 }

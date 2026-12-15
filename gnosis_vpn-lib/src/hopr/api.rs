@@ -643,7 +643,6 @@ impl Hopr {
             tracing::debug!(%dest, "destination has no packet key on chain - not routable");
             return Ok(RouteWalk::NotAnnounced { walked_at: now });
         };
-        let exit_channels = self.exit_channels(dest)?;
         // hopr-lib resolves a 0-hop route directly, off the graph, so it needs no channel; the probe tests reachability.
         if routing.hop_count() == 0 {
             return Ok(RouteWalk::Paths {
@@ -655,7 +654,6 @@ impl Hopr {
                 return_count: 1,
                 return_best_relays: Vec::new(),
                 return_best_value: 1.0,
-                exit_channels,
             });
         }
         let graph = self.edgli.graph();
@@ -717,12 +715,11 @@ impl Hopr {
             return_count: wire_count(back.count),
             return_best_relays: back.best_relays.iter().map(wire::address).collect(),
             return_best_value: back.best_value,
-            exit_channels,
         })
     }
 
-    /// Blocks like [`Self::walk_route`], whose blocking thread it runs on.
-    fn exit_channels(&self, exit: Address) -> Result<u32, HoprError> {
+    /// The exit's open incoming channels; blocks, so run it on a blocking thread.
+    pub fn exit_channels(&self, exit: Address) -> Result<u32, HoprError> {
         let channels = self
             .edgli
             .chain_api()

@@ -31,8 +31,6 @@ pub enum RouteWalk {
         return_count: u32,
         return_best_relays: Vec<gnosis_vpn_ipc::Address>,
         return_best_value: f64,
-        /// The exit's open incoming channels on chain; logged for calibration, scored only if configured.
-        exit_channels: u32,
     },
 }
 
@@ -54,6 +52,8 @@ pub(crate) struct RouteHealth {
     last_error: Option<String>,
     last_walk: Option<RouteWalk>,
     quick_probe: Option<QuickProbeState>,
+    /// From the last quick probe that read it; logged for calibration, scored only if configured.
+    exit_channels: Option<u32>,
 }
 
 impl RouteHealth {
@@ -65,6 +65,7 @@ impl RouteHealth {
             last_error: None,
             last_walk: None,
             quick_probe: None,
+            exit_channels: None,
         }
     }
 
@@ -87,14 +88,10 @@ impl RouteHealth {
         now: SystemTime,
     ) -> Option<QualityInputs> {
         let path_value = self.path_value()?;
-        let exit_channels = match self.last_walk {
-            Some(RouteWalk::Paths { exit_channels, .. }) => Some(exit_channels),
-            _ => None,
-        };
         Some(QualityInputs::gather(
             config,
             path_value,
-            exit_channels,
+            self.exit_channels,
             self.quick_probe(),
             last_session,
             now,
@@ -157,6 +154,13 @@ impl RouteHealth {
     }
 
     pub(crate) fn apply_quick_probe(&mut self, outcome: &Result<QuickProbeOutcome, String>, now: SystemTime) {
+        if let Ok(QuickProbeOutcome {
+            exit_channels: Some(count),
+            ..
+        }) = outcome
+        {
+            self.exit_channels = Some(*count);
+        }
         self.quick_probe = Some(match outcome {
             Ok(found) => QuickProbeState::Checked(QuickProbeCheck {
                 checked_at: now,
@@ -268,6 +272,7 @@ mod tests {
                 },
             },
             status_rtt: Duration::from_millis(120),
+            exit_channels: Some(7),
         }
     }
 
@@ -281,7 +286,6 @@ mod tests {
             return_count: 2,
             return_best_relays: vec![gnosis_vpn_ipc::Address::new([3u8; 20])],
             return_best_value: 0.5,
-            exit_channels: 7,
         }
     }
 
@@ -493,13 +497,16 @@ mod tests {
     }
 
     #[test]
-    fn the_weaker_leg_sets_the_path_value_and_the_walk_brings_the_exit_channels() {
+    fn the_weaker_leg_sets_the_path_value_and_the_quick_probe_brings_the_exit_channels() {
         let now = SystemTime::now();
         let mut rh = RouteHealth::new(&destination(1), false, false);
         rh.apply_walk(walk_with_paths(now));
         let found = inputs(&rh, now).expect("a walked path");
         assert_eq!(found.path_value, 0.5);
-        assert_eq!(found.exit_channels, Some(7));
+        assert_eq!(found.exit_channels, None);
+        rh.apply_quick_probe(&Ok(outcome(&["v1"])), now);
+        rh.apply_quick_probe(&Err("boom".to_string()), now);
+        assert_eq!(inputs(&rh, now).expect("a walked path").exit_channels, Some(7));
     }
 
     #[test]
@@ -510,7 +517,7 @@ mod tests {
         rh.apply_quick_probe(&Ok(outcome(&["v1"])), now);
         assert_eq!(inputs(&rh, now).expect("walked").status_rtt_ms, Some(120.0));
         assert_eq!(inputs(&rh, now).expect("walked").free_slots_share, Some(0.9));
-        let later = now + Duration::from_secs(6 * 60);
+        let later = now + ExitQualityConfig::default().quick_probe_max_age + Duration::from_secs(1);
         assert_eq!(inputs(&rh, later).expect("walked").status_rtt_ms, None);
     }
 

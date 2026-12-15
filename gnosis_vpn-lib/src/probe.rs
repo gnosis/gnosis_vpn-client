@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
-use crate::connection::destination::{Destination, ExitKey};
+use crate::connection::destination::{Address, Destination, ExitKey};
 use crate::connection::options::{
     HealthCheckIntervals, Options, SessionPixOptions, SessionSurbOptions, SurbParams, surb_config_for,
 };
@@ -521,6 +521,8 @@ pub(crate) struct QuickProbeOutcome {
     pub(crate) health: Health,
     /// Round-trip of the status request, so it carries the exit's status-generation time too.
     pub(crate) status_rtt: Duration,
+    /// None when the chain read failed; the checks above decide the outcome alone.
+    pub(crate) exit_channels: Option<u32>,
 }
 
 /// Bounded version and health check over an unbalanced session; the session is handed back only when a probe could adopt it.
@@ -550,11 +552,15 @@ async fn run_quick_probe(
         max_surbs_per_data_packet: 1,
     };
     tracing::debug!(%destination, "opening quick probe session");
+    let chain = hopr.clone();
     let session = match ProbeSession::open(hopr, destination, options, one_shot_capabilities(), surb, false).await {
         Ok(session) => session,
         Err(err) => return (Err(format!("opening session failed: {err}")), None),
     };
-    let outcome = quick_checks(session.meta.bound_host).await;
+    let mut outcome = quick_checks(session.meta.bound_host).await;
+    if let Ok(found) = &mut outcome {
+        found.exit_channels = read_exit_channels(chain, destination.address).await;
+    }
     let adoptable = quick_session_matches_bridge(
         options.sessions.bridge.capabilities,
         &options.surb_balancing.bridge,
@@ -583,7 +589,24 @@ async fn quick_checks(bound_host: std::net::SocketAddr) -> Result<QuickProbeOutc
         versions,
         health,
         status_rtt,
+        exit_channels: None,
     })
+}
+
+/// Read once per quick probe, not per graph walk: walks run thousands of times an hour.
+async fn read_exit_channels(hopr: Arc<Hopr>, exit: Address) -> Option<u32> {
+    let read = tokio::task::spawn_blocking(move || hopr.exit_channels(exit)).await;
+    match read {
+        Ok(Ok(count)) => Some(count),
+        Ok(Err(error)) => {
+            tracing::debug!(%exit, %error, "reading exit channels failed");
+            None
+        }
+        Err(error) => {
+            tracing::debug!(%exit, %error, "exit channel read task failed");
+            None
+        }
+    }
 }
 
 /// Runs the checks over one session and reports each result.

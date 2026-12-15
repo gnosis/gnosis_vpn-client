@@ -5915,6 +5915,7 @@ mod tests {
                 },
             },
             status_rtt: Duration::from_millis(100),
+            exit_channels: None,
         })
     }
 
