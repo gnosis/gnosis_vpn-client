@@ -251,6 +251,8 @@ pub struct TunnelPing {
     pub last_error: Option<String>,
     /// WireGuard samples recorded since the previous ping result; they judge the next one.
     samples_since_result: usize,
+    /// WireGuard samples recorded since Connected; None while connecting.
+    samples_since_connected: Option<usize>,
     /// How long inbound has been flat while outbound grew, as of the latest sample.
     counter_stall: Duration,
 }
@@ -497,7 +499,12 @@ impl Up {
 
     /// Length of the inbound stall the newest samples are in; like the ping window, a single send keeps it running until rx grows.
     fn trailing_inbound_stall(&self) -> Duration {
-        let samples: Vec<&TunnelStatsSample> = self.wg_stats.iter().collect();
+        // The exit holds the handshake until paid, so silence while connecting is no stall; +1 keeps the pre-connect baseline.
+        let window_len = match self.tunnel_ping.samples_since_connected {
+            Some(since_connected) => (since_connected + 1).min(self.wg_stats.len()),
+            None => self.wg_stats.len(),
+        };
+        let samples: Vec<&TunnelStatsSample> = self.wg_stats.range(self.wg_stats.len() - window_len..).collect();
         let mut stall = Duration::ZERO;
         let mut awaiting_rx = false;
         for pair in samples.windows(2) {
@@ -545,6 +552,10 @@ impl Up {
         self.wg_stats.push_back(sample);
         self.tunnel_ping.samples_since_result =
             (self.tunnel_ping.samples_since_result + 1).min(wg_tunnel::HISTORY_CAPACITY);
+        self.tunnel_ping.samples_since_connected = self
+            .tunnel_ping
+            .samples_since_connected
+            .map(|since_connected| (since_connected + 1).min(wg_tunnel::HISTORY_CAPACITY));
         let stall = self.trailing_inbound_stall();
         let ended = self.tunnel_ping.counter_stall;
         if stall.is_zero() && ended >= INBOUND_STALL {
@@ -702,6 +713,7 @@ impl Up {
 
     pub fn connected(&mut self) {
         self.phase = (SystemTime::now(), Phase::ConnectionEstablished);
+        self.tunnel_ping.samples_since_connected = Some(0);
         if let Some((SessionKind::Ping, meta)) = self.ping_session.take() {
             self.ping_session = Some((SessionKind::Main, meta));
         }
@@ -1527,6 +1539,43 @@ mod tunnel_ping_tests {
         record_samples(&mut up, 1, true);
         record_samples(&mut up, 1, false);
         assert!(up.stall_since().is_none());
+    }
+
+    #[test]
+    fn stall_from_connecting_is_not_reported_once_connected() {
+        let mut up = up();
+        record_samples(&mut up, 1, true);
+        record_samples(&mut up, 5, false);
+        up.connected();
+        record_samples(&mut up, 1, false);
+        assert!(up.tunnel_ping.counter_stall < INBOUND_STALL);
+        assert!(up.stall_since().is_none());
+    }
+
+    #[test]
+    fn stall_starting_after_connected_is_still_reported() {
+        let mut up = up();
+        record_samples(&mut up, 1, true);
+        let connected_at = up.wg_stats.back().expect("sample").at;
+        up.connected();
+        record_samples(&mut up, 3, false);
+        assert_eq!(up.stall_since(), Some(connected_at));
+    }
+
+    #[test]
+    fn single_send_right_after_connect_is_a_stall() {
+        let mut up = up();
+        record_samples(&mut up, 1, true);
+        up.connected();
+        record_samples(&mut up, 1, false);
+        let sent = up.wg_stats.back().cloned().expect("sample");
+        for gap in 1..=2u32 {
+            up.record_wg_stats(TunnelStatsSample {
+                at: sent.at + SAMPLE_GAP * gap,
+                ..sent.clone()
+            });
+        }
+        assert!(up.stall_since().is_some());
     }
 
     #[test]
