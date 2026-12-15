@@ -72,6 +72,10 @@ impl Purchase {
         matches!(self.state, State::InFlight { placed: Some(_), .. })
     }
 
+    pub(super) fn watching(&self) -> bool {
+        self.watching
+    }
+
     pub(super) fn issue(&self) -> Option<&ipc::StartupIssue> {
         self.issue.as_ref()
     }
@@ -181,15 +185,13 @@ impl Core {
         results_sender: &mpsc::Sender<Results>,
     ) {
         let cfg = &self.config.cowswap.xdai2wxhopr;
-        if !cfg.enabled {
-            return;
-        }
         // A starting node's Safe is only cached until the chain confirms it, and its own transactions would race the reclaim's.
         let safe_known = self.refuel_safe.is_some() || matches!(self.phase, Phase::CheckingSafe { .. });
         if !safe_known {
             return;
         }
-        let at_line = node_xdai >= cfg.trigger_above;
+        // Switched off, what an earlier run stored is still looked for and taken back.
+        let at_line = cfg.enabled && node_xdai >= cfg.trigger_above;
         let Some(attempt) = self.purchase.start(at_line, cfg.cooldown, Instant::now()) else {
             return;
         };
@@ -272,6 +274,7 @@ impl Core {
         if let (None, Some(recommendation)) = (safe_address, self.minimum_balance_recommendation) {
             cfg.keep = cfg.keep.max(recommendation.xdai);
         }
+        let may_sell = self.config.cowswap.xdai2wxhopr.enabled;
         let results_sender = results_sender.clone();
         tokio::spawn(async move {
             attempt
@@ -280,6 +283,7 @@ impl Core {
                     worker_params,
                     blokli_timeout,
                     cfg,
+                    may_sell,
                     safe_address,
                     attempt.number,
                     results_sender,

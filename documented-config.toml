@@ -393,17 +393,22 @@ path    = { hops = 1 }
 ## order with no price limit: only CoW's solver competition bounds the price. Nothing but Blokli is
 ## contacted, so it runs with or without a VPN connection, and needs a Blokli that relays calls to
 ## CoW's ETH-flow contract. A placed order is saved as buy_orders.json in the network's state
-## directory until it fills or its xDAI is back. An order that does not fill stops being fillable
-## after order_validity; taking its xDAI back is then tried, twice at most, and a failure is logged
-## as an error. This also holds after a service restart, a node restart or a Safe that the chain
-## does not confirm, once the chain has confirmed the node's Safe. CoW's own refund service is not
-## relied on.
+## directory until it fills, its xDAI is back or taking it back failed twice. An order that does not
+## fill stops being fillable after order_validity; taking its xDAI back is then tried, and each
+## failure is logged as an error. This also holds after a service restart, a node restart or a Safe
+## that the chain does not confirm, once the chain has confirmed the node's Safe. After the second
+## failure the order is removed from the file and never retried, not after a restart either; the
+## xDAI then has to be taken back by hand with invalidateOrder on the ETH-flow contract, using the
+## amount and expiry from the error log. CoW's own refund service is not relied on.
+## While the file holds an order no new one is placed, and a file that cannot be read stops every
+## purchase until it is repaired or removed.
 ## It also onboards a node funded with xDAI alone: the order is placed first, the Safe is deployed
 ## while it fills if the xDAI left on the node still covers the deployment, and the node starts once
-## the bought wxHOPR in the Safe covers the key-binding fee.
+## the bought wxHOPR in the Safe covers the key-binding fee. Before a Safe exists the purchase leaves
+## the greater of xdai_target and the xDAI recommended for the deployment.
 
 # [cowswap.xdai2wxhopr]
-# set to false to never sell node xDAI; default: true
+# set to false to never sell node xDAI; an order already saved is still finished or taken back; default: true
 # enabled = true
 # node xDAI at or above which the excess is sold; default: 1 xDai
 # trigger_above = "1 xDai"
