@@ -1,3 +1,5 @@
+use std::io::Result;
+
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -29,7 +31,7 @@ pub enum NetworkEvent {
     RouteChanged,
 }
 
-pub fn start(tx: mpsc::Sender<NetworkEvent>) -> std::io::Result<(CancellationToken, tokio::task::JoinHandle<()>)> {
+pub fn start(tx: mpsc::UnboundedSender<NetworkEvent>) -> Result<(CancellationToken, tokio::task::JoinHandle<()>)> {
     #[cfg(target_os = "linux")]
     {
         linux::start(tx)
