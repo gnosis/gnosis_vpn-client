@@ -24,8 +24,8 @@ let
 
   # A hash lets crane fetchgit just that commit (cachix-substitutable) instead of fetching every ref (~10 min for hoprnet); keep in sync with Cargo.lock.
   outputHashes = {
-    "git+https://github.com/NordSecurity/neptun.git?tag=v3.0.6#ce185155e1639403cc40e01260d0830065a49555" =
-      "sha256-3Hjb/OdjLwy2N3QAF+e8XlZ2YPp+k53Xt17jtUUP1XQ=";
+    "git+https://github.com/NordSecurity/neptun.git?tag=v3.0.8#2a8f5bea15dfbcf789c45c18e93a8b650bf3e56f" =
+      "sha256-HTBWQn5pTPjlkEWg7njQzDv0Sa3T6HajyJKg0PnKt5c=";
     "git+https://github.com/hoprnet/edge-client.git?branch=main#e77d06226937bde0d42764d225464cfcec4578f3" =
       "sha256-9hF8Q0ICL+fZV52VtayY3YD8lfcoHQpzDgrlxicO8SE=";
     "git+https://github.com/hoprnet/hoprnet?branch=master#cbe6ff9b187f96b2b0e131bd6a3a93907bdf2040" =
