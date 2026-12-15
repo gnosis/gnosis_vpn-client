@@ -2520,13 +2520,20 @@ impl Core {
         let results_sender = results_sender.clone();
         let cfg = self.config.strategy.clone().into();
         let pix_pool = self.config.pix_strategy.pool_top_up();
+        let price_per_byte = self.config.pix_strategy.price_per_byte;
         if let Some(incentive_operations) = self.incentive_operations.clone() {
             tokio::spawn(async move {
                 cancel
                     .run_until_cancelled(async move {
                         time::sleep(delay).await;
-                        runner::minimum_balance_recommendation(incentive_operations, cfg, pix_pool, results_sender)
-                            .await;
+                        runner::minimum_balance_recommendation(
+                            incentive_operations,
+                            cfg,
+                            pix_pool,
+                            price_per_byte,
+                            results_sender,
+                        )
+                        .await;
                     })
                     .await
             });

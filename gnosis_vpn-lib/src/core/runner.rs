@@ -244,9 +244,12 @@ pub(crate) async fn minimum_balance_recommendation(
     incentive_operations: Arc<dyn IncentiveOperations>,
     cfg: edgli::strategy::IncentiveConfiguration,
     pix_pool: HoprBalance,
+    price_per_byte: HoprBalance,
     results_sender: mpsc::Sender<Results>,
 ) {
-    let res = run_minimum_balance_recommendation(incentive_operations, cfg, pix_pool).await;
+    let res = run_minimum_balance_recommendation(incentive_operations, cfg, pix_pool)
+        .await
+        .map(|rec| rec.starting_past_low(price_per_byte));
     let _ = results_sender.send(Results::MinimumBalanceRecommendation { res }).await;
 }
 
