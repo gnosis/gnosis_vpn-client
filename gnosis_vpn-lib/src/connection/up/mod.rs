@@ -497,7 +497,12 @@ impl Up {
 
     /// Length of the inbound stall the newest samples are in; like the ping window, a single send keeps it running until rx grows.
     fn trailing_inbound_stall(&self) -> Duration {
-        let samples: Vec<&TunnelStatsSample> = self.wg_stats.iter().collect();
+        // The exit holds the handshake until it is paid, so silence while connecting is no tunnel stall.
+        let counts_from = match self.phase {
+            (connected_at, Phase::ConnectionEstablished) => connected_at,
+            _ => SystemTime::UNIX_EPOCH,
+        };
+        let samples: Vec<&TunnelStatsSample> = self.wg_stats.iter().filter(|s| s.at >= counts_from).collect();
         let mut stall = Duration::ZERO;
         let mut awaiting_rx = false;
         for pair in samples.windows(2) {
@@ -1527,6 +1532,28 @@ mod tunnel_ping_tests {
         record_samples(&mut up, 1, true);
         record_samples(&mut up, 1, false);
         assert!(up.stall_since().is_none());
+    }
+
+    #[test]
+    fn stall_from_connecting_is_not_reported_once_connected() {
+        let mut up = up();
+        record_samples(&mut up, 1, true);
+        record_samples(&mut up, 5, false);
+        let connected_at = up.wg_stats.back().expect("sample").at;
+        up.phase = (connected_at, Phase::ConnectionEstablished);
+        record_samples(&mut up, 1, false);
+        assert!(up.tunnel_ping.counter_stall < INBOUND_STALL);
+        assert!(up.stall_since().is_none());
+    }
+
+    #[test]
+    fn stall_starting_after_connected_is_still_reported() {
+        let mut up = up();
+        record_samples(&mut up, 1, true);
+        let connected_at = up.wg_stats.back().expect("sample").at;
+        up.phase = (connected_at, Phase::ConnectionEstablished);
+        record_samples(&mut up, 3, false);
+        assert_eq!(up.stall_since(), Some(connected_at));
     }
 
     #[test]
