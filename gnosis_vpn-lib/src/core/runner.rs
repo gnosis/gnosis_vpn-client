@@ -41,7 +41,6 @@ const PEER_HOST_RESOLVE_CONCURRENCY: usize = 16;
 const OTHER_VPNS_INTERVAL: Duration = Duration::from_secs(5);
 /// Lets a transaction that took the wrap's nonce confirm before the purchase is finished again.
 const BUY_SETTLE_RETRY_DELAY: Duration = Duration::from_secs(15);
-/// How long past its validity an order that may have been sent is still looked for.
 
 /// Results indicate events that arise from concurrent runners.
 /// These runners are usually spawned and want to report data or progress back to the core application loop.
