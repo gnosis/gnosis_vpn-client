@@ -739,6 +739,8 @@ impl Hopr {
             .resolve::<PacketPayload>(ticket_price, win_prob.as_f64());
         Ok(balance::BalanceRecommendation {
             channel_max_balance: balance::channel_max_balance(&funding),
+            channel_opening_stake: funding.initial_balance,
+            min_open_channels: cfg.min_open_channels,
             ..rec.into()
         })
     }

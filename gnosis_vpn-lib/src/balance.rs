@@ -459,6 +459,10 @@ pub struct BalanceRecommendation {
     pub pix_min_available: Balance<WxHOPR>,
     /// The most wxHOPR the strategy leaves in one channel; zero leaves the funding levels uncountable.
     pub channel_max_balance: Balance<WxHOPR>,
+    /// wxHOPR the strategy stakes to open one channel; zero when unknown.
+    pub channel_opening_stake: Balance<WxHOPR>,
+    /// Open channels the strategy needs to run undegraded; zero when unknown.
+    pub min_open_channels: usize,
 }
 
 impl From<edgli::strategy::BalanceRecommendation> for BalanceRecommendation {
@@ -475,6 +479,8 @@ impl From<edgli::strategy::BalanceRecommendation> for BalanceRecommendation {
             pix_top_up: Balance::zero(),
             pix_min_available: Balance::zero(),
             channel_max_balance: Balance::zero(),
+            channel_opening_stake: Balance::zero(),
+            min_open_channels: 0,
         }
     }
 }
@@ -560,7 +566,18 @@ fn unusable_funds(ideal: &BalanceRecommendation) -> Result<Balance<WxHOPR>, Unkn
     Ok(ideal.channel_max_balance * RECLAIM_KEEPS_CHANNELS + ideal.pix_top_up)
 }
 
-/// Traffic follows all wxHOPR against the funds that end up unusable; there is no level without the channel sizes.
+/// Fewer open channels than the strategy needs, and a Safe that can't stake another; `-` saturates.
+fn cannot_reach_channel_minimum(
+    ideal: &BalanceRecommendation,
+    capacity_allocations: &CapacityAllocations,
+    spendable_safe: Balance<WxHOPR>,
+) -> bool {
+    capacity_allocations.peer_allocations.len() < ideal.min_open_channels
+        && spendable_safe < ideal.channel_opening_stake
+}
+
+/// Traffic follows all wxHOPR against the funds that end up unusable, and is Low at best below the
+/// channel minimum; there is no level without the channel sizes.
 pub fn to_funding_status(
     ideal: BalanceRecommendation,
     capacity_allocations: &CapacityAllocations,
@@ -571,9 +588,11 @@ pub fn to_funding_status(
     let empty_max = unusable_funds(&ideal)?;
     let low_max = empty_max * LOW_FACTOR;
     let total = SnapshotTotals::of(capacity_allocations).stake;
+    let spendable_safe = safe_wxhopr - pix_reserved;
+    let short_of_channels = cannot_reach_channel_minimum(&ideal, capacity_allocations, spendable_safe);
     let traffic = if total <= empty_max {
         FundingLevel::Empty
-    } else if total <= low_max {
+    } else if total <= low_max || short_of_channels {
         FundingLevel::Low
     } else {
         FundingLevel::Good
@@ -588,8 +607,16 @@ pub fn to_funding_status(
 
     // No target without a PIX price (`pix-test`), so just past Low; `-` saturates.
     let data_target = capacity_allocations.exit_traffic.price_per_byte * DATA_TARGET_BYTES;
-    let wxhopr_deficit = (traffic != FundingLevel::Good)
-        .then(|| (data_target - total).max(low_max - total + Balance::<WxHOPR>::from(1u64)));
+    let opening_stake_missing = if short_of_channels {
+        ideal.channel_opening_stake - spendable_safe
+    } else {
+        Balance::zero()
+    };
+    let wxhopr_deficit = (traffic != FundingLevel::Good).then(|| {
+        (data_target - total)
+            .max(low_max - total + Balance::<WxHOPR>::from(1u64))
+            .max(opening_stake_missing)
+    });
     // Floored at xdai_low_below so this can't go None while gas isn't Good, even if `ideal` dips below it.
     let xdai_deficit = (gas != FundingLevel::Good)
         .then(|| ideal.xdai.max(xdai_low_below) - node_xdai)
@@ -685,6 +712,8 @@ mod tests {
             pix_min_available: Balance::<WxHOPR>::zero(),
             // One wei, so any more funds than two wei are Good.
             channel_max_balance: Balance::<WxHOPR>::from(1u64),
+            channel_opening_stake: Balance::<WxHOPR>::zero(),
+            min_open_channels: 0,
         }
     }
 
@@ -766,6 +795,60 @@ mod tests {
             Balance::<WxHOPR>::zero(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn below_the_channel_minimum_without_an_opening_stake_is_low_at_best() {
+        let ideal = BalanceRecommendation {
+            channel_opening_stake: Balance::<WxHOPR>::from(15 * W),
+            min_open_channels: 5,
+            ..ideal_sizes(35, 22)
+        };
+        // 125 W in all, above the 114 W that is Low by the total alone.
+        let with_channels = |open: u8| CapacityAllocations {
+            peer_allocations: (0..open)
+                .map(|i| (Address::from([i; 20]), capacity(60 * W / u64::from(open), 0)))
+                .collect(),
+            ..funded(1, 64, 0)
+        };
+        let traffic = |open: u8, safe: u64, reserved: u64| {
+            to_funding_status(
+                ideal,
+                &with_channels(open),
+                Balance::<XDai>::zero(),
+                Balance::<WxHOPR>::from(safe * W),
+                Balance::<WxHOPR>::from(reserved * W),
+            )
+            .unwrap()
+            .traffic
+        };
+        assert_eq!(traffic(4, 1, 0), FundingLevel::Low);
+        let status = to_funding_status(
+            ideal,
+            &with_channels(4),
+            Balance::<XDai>::zero(),
+            Balance::<WxHOPR>::from(W),
+            Balance::<WxHOPR>::zero(),
+        )
+        .unwrap();
+        assert_eq!(status.wxhopr_deficit, Some(Balance::<WxHOPR>::from(14 * W)));
+        assert_eq!(traffic(4, 15, 0), FundingLevel::Good, "can open the fifth");
+        assert_eq!(traffic(4, 46, 35), FundingLevel::Low, "the reserve is not for channels");
+        assert_eq!(traffic(5, 1, 0), FundingLevel::Good, "at the minimum");
+
+        let unknown = BalanceRecommendation {
+            min_open_channels: 0,
+            ..ideal
+        };
+        let status = to_funding_status(
+            unknown,
+            &with_channels(4),
+            Balance::<XDai>::zero(),
+            Balance::<WxHOPR>::from(W),
+            Balance::<WxHOPR>::zero(),
+        )
+        .unwrap();
+        assert_eq!(status.traffic, FundingLevel::Good);
     }
 
     #[test]
