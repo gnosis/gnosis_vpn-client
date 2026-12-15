@@ -626,7 +626,8 @@ pub fn to_funding_status(
     // No target without a PIX price (`pix-test`), so just past Low; `-` saturates.
     let data_target = capacity_allocations.exit_traffic.price_per_byte * DATA_TARGET_BYTES;
     let opening_stake_missing = if short_of_channels {
-        ideal.channel_opening_stake - spendable_safe
+        // Counts the reserve the Safe doesn't cover: funds fill that first.
+        pix_reserved + ideal.channel_opening_stake - safe_wxhopr
     } else {
         Balance::zero()
     };
@@ -850,6 +851,15 @@ mod tests {
         )
         .unwrap();
         assert_eq!(status.wxhopr_deficit, Some(Balance::<WxHOPR>::from(14 * W)));
+        let status = to_funding_status(
+            ideal,
+            &with_channels(4),
+            Balance::<XDai>::zero(),
+            Balance::<WxHOPR>::from(W),
+            Balance::<WxHOPR>::from(35 * W),
+        )
+        .unwrap();
+        assert_eq!(status.wxhopr_deficit, Some(Balance::<WxHOPR>::from(49 * W)));
         assert_eq!(traffic(4, 15, 0), FundingLevel::Good, "can open the fifth");
         assert_eq!(traffic(4, 46, 35), FundingLevel::Low, "the reserve is not for channels");
         assert_eq!(traffic(5, 1, 0), FundingLevel::Good, "at the minimum");
