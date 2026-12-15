@@ -31,7 +31,7 @@ use crate::worker_params::{self, WorkerParams};
 use crate::{balance, connection, event, foreign_vpn, peer, ping, remote_data, wireguard};
 use gnosis_vpn_ipc::StartupIssueKind;
 
-use super::startup_issue;
+use super::{buy_orders, startup_issue};
 
 /// Announced peers only feed killswitch exemptions, which tolerate a slow refresh.
 const ANNOUNCED_PEERS_INTERVAL: Duration = Duration::from_secs(90);
@@ -41,6 +41,8 @@ const PEER_HOST_RESOLVE_CONCURRENCY: usize = 16;
 const OTHER_VPNS_INTERVAL: Duration = Duration::from_secs(5);
 /// Lets a transaction that took the wrap's nonce confirm before the purchase is finished again.
 const BUY_SETTLE_RETRY_DELAY: Duration = Duration::from_secs(15);
+/// How long past its validity an order that may have been sent is still looked for.
+const PLACING_MARGIN: Duration = Duration::from_secs(120);
 
 /// Results indicate events that arise from concurrent runners.
 /// These runners are usually spawned and want to report data or progress back to the core application loop.
@@ -116,6 +118,8 @@ pub(crate) enum Results {
     BuyWxhopr {
         attempt: u64,
         res: Result<cowswap::BuyOutcome, Error>,
+        /// The order store still holds something for a later look to finish.
+        watching: bool,
     },
     /// The attempt's order is on chain; its fill is still awaited.
     BuyPlaced {
@@ -420,7 +424,6 @@ pub(crate) async fn buy_wxhopr(
     cfg: cowswap::BuyConfig,
     safe_address: Option<Address>,
     attempt: u64,
-    unreclaimed: Option<cowswap::PlacedOrder>,
     results_sender: mpsc::Sender<Results>,
 ) {
     let res = run_buy_wxhopr(
@@ -428,12 +431,42 @@ pub(crate) async fn buy_wxhopr(
         blokli_timeout,
         &cfg,
         safe_address,
-        unreclaimed,
         attempt,
         &results_sender,
     )
     .await;
-    let _ = results_sender.send(Results::BuyWxhopr { attempt, res }).await;
+    let watching = buy_orders::watching(&worker_params.network_data_dir(), unix_now()).await;
+    let _ = results_sender.send(Results::BuyWxhopr { attempt, res, watching }).await;
+}
+
+/// Takes back stored orders where no purchase may run; a failed reclaim gets its second try here.
+pub(crate) async fn reclaim_buy_orders(
+    worker_params: WorkerParams,
+    blokli_timeout: Duration,
+    attempt: u64,
+    results_sender: mpsc::Sender<Results>,
+) {
+    for retry in [false, true] {
+        if buy_orders::due(&worker_params.network_data_dir(), unix_now())
+            .await
+            .is_empty()
+        {
+            break;
+        }
+        if retry {
+            time::sleep(BUY_SETTLE_RETRY_DELAY).await;
+        }
+        match worker_params.calc_keys().await {
+            Ok(keys) => {
+                let endpoint = worker_params.blokli_endpoint(blokli_timeout);
+                reclaim_expired_buy_orders(&worker_params, &endpoint, &keys.chain_key).await;
+            }
+            Err(err) => tracing::warn!(%err, "cannot read the identity to reclaim expired wxHOPR orders"),
+        }
+    }
+    let watching = buy_orders::watching(&worker_params.network_data_dir(), unix_now()).await;
+    let res = Ok(cowswap::BuyOutcome::NothingToSwap);
+    let _ = results_sender.send(Results::BuyWxhopr { attempt, res, watching }).await;
 }
 
 /// The watcher seeds itself with a chain read, so it is built off the core loop.
@@ -714,38 +747,119 @@ async fn run_buy_wxhopr(
     blokli_timeout: Duration,
     cfg: &cowswap::BuyConfig,
     safe_address: Option<Address>,
-    unreclaimed: Option<cowswap::PlacedOrder>,
     attempt: u64,
     results_sender: &mpsc::Sender<Results>,
 ) -> Result<cowswap::BuyOutcome, Error> {
     let chain_key = worker_params.calc_keys().await?.chain_key;
     let endpoint = worker_params.blokli_endpoint(blokli_timeout);
-    if let Some(order) = unreclaimed {
-        // One more try only: a reclaim that keeps failing must not hold up every later purchase.
-        match cowswap::reclaim(&endpoint, &chain_key, &order).await {
-            Ok(()) => tracing::info!(?order, "reclaimed the xDAI of an expired wxHOPR order"),
-            Err(err) => {
-                tracing::error!(%err, ?order, "expired wxHOPR order not reclaimed - its xDAI stays in the eth-flow contract")
-            }
+    reclaim_expired_buy_orders(worker_params, &endpoint, &chain_key).await;
+    let place = || async {
+        let lapses = unix_now() + cfg.order_validity.as_secs() + PLACING_MARGIN.as_secs();
+        if let Err(error) = buy_orders::begin_placing(&worker_params.network_data_dir(), lapses).await {
+            tracing::error!(%error, "wxHOPR purchase not noted before its order - a restart may miss its fill");
         }
-    }
-    let pending = match cowswap::place_wxhopr_order(&endpoint, &chain_key, safe_address, cfg).await? {
-        cowswap::Placement::NothingToSwap => return Ok(cowswap::BuyOutcome::NothingToSwap),
-        cowswap::Placement::Leftover(pending) => pending,
-        cowswap::Placement::Placed(order, pending) => {
-            let _ = results_sender.send(Results::BuyPlaced { attempt, order }).await;
-            pending
-        }
+        let placement = cowswap::place_wxhopr_order(&endpoint, &chain_key, safe_address, cfg).await?;
+        Ok::<_, Error>(store_placed_buy_order(worker_params, placement, attempt, results_sender).await)
     };
-    match pending.settle().await {
+    let Some((placed, pending)) = place().await? else {
+        return Ok(cowswap::BuyOutcome::NothingToSwap);
+    };
+    match settle_buy_order(worker_params, placed, pending).await {
         Err(err) if !matches!(err, cowswap::Error::Unfilled { .. }) => {
             // The Safe deployment or the node shares the nonce; what was bought is still on the node.
             tracing::warn!(%err, "finishing the wxHOPR purchase failed - trying once more");
             time::sleep(BUY_SETTLE_RETRY_DELAY).await;
-            Ok(cowswap::buy_wxhopr(&endpoint, &chain_key, safe_address, cfg).await?)
+            let Some((placed, pending)) = place().await? else {
+                return Ok(cowswap::BuyOutcome::NothingToSwap);
+            };
+            Ok(settle_buy_order(worker_params, placed, pending).await?)
         }
         res => Ok(res?),
     }
+}
+
+/// `None` when there is nothing to swap.
+async fn store_placed_buy_order(
+    worker_params: &WorkerParams,
+    placement: cowswap::Placement,
+    attempt: u64,
+    results_sender: &mpsc::Sender<Results>,
+) -> Option<(Option<cowswap::PlacedOrder>, cowswap::Pending)> {
+    let (order, pending) = match placement {
+        cowswap::Placement::NothingToSwap => (None, None),
+        cowswap::Placement::Leftover(pending) => (None, Some(pending)),
+        cowswap::Placement::Placed(order, pending) => (Some(order), Some(pending)),
+    };
+    let dir = worker_params.network_data_dir();
+    // Spawned so a cancelled attempt cannot stop the write half way: only this record outlives it.
+    let stored = tokio::spawn(async move { buy_orders::placed(&dir, order.as_ref()).await }).await;
+    if !matches!(stored, Ok(Ok(()))) {
+        tracing::error!(?stored, ?order, "placed wxHOPR order not saved - a restart loses it");
+    }
+    if let Some(order) = order {
+        let _ = results_sender.send(Results::BuyPlaced { attempt, order }).await;
+    }
+    Some((order, pending?))
+}
+
+/// Keeps the stored order only while its xDAI may still sit in the eth-flow contract.
+async fn settle_buy_order(
+    worker_params: &WorkerParams,
+    placed: Option<cowswap::PlacedOrder>,
+    pending: cowswap::Pending,
+) -> Result<cowswap::BuyOutcome, cowswap::Error> {
+    let res = pending.settle().await;
+    let dir = worker_params.network_data_dir();
+    let stored = match (&res, placed) {
+        (Ok(_), Some(order)) => buy_orders::remove(&dir, &order).await,
+        (Err(cowswap::Error::Unfilled { order, reclaimed: true }), _) => buy_orders::remove(&dir, order).await,
+        (
+            Err(cowswap::Error::Unfilled {
+                order,
+                reclaimed: false,
+            }),
+            _,
+        ) => buy_orders::note_failed_reclaim(&dir, order).await.map(|_| ()),
+        // Failed after the fill, or nothing of its own placed: an order left stored is taken back as expired.
+        _ => Ok(()),
+    };
+    if let Err(error) = stored {
+        tracing::warn!(%error, "cannot update the stored wxHOPR orders");
+    }
+    res
+}
+
+/// Two tries per order at most: a reclaim that keeps failing must not cost gas on every later purchase.
+async fn reclaim_expired_buy_orders(
+    worker_params: &WorkerParams,
+    endpoint: &edgli::BlokliEndpoint,
+    chain_key: &edgli::blokli::ChainKeypair,
+) {
+    let dir = worker_params.network_data_dir();
+    for order in buy_orders::due(&dir, unix_now()).await {
+        let stored = match cowswap::reclaim(endpoint, chain_key, &order).await {
+            Ok(()) => {
+                tracing::info!(?order, "reclaimed the xDAI of an expired wxHOPR order");
+                buy_orders::remove(&dir, &order).await
+            }
+            Err(err) => {
+                let noted = buy_orders::note_failed_reclaim(&dir, &order).await;
+                let given_up = matches!(noted, Ok(true));
+                tracing::error!(%err, ?order, given_up, "expired wxHOPR order not reclaimed - its xDAI stays in the eth-flow contract unless CoW refunded it");
+                noted.map(|_| ())
+            }
+        };
+        if let Err(error) = stored {
+            tracing::warn!(%error, "cannot update the stored wxHOPR orders");
+        }
+    }
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
 }
 
 async fn run_query_safe(incentive_operations: Arc<dyn IncentiveOperations>) -> Result<Option<SafeModule>, Error> {
