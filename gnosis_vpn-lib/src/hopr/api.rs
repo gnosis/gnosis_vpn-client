@@ -6,10 +6,7 @@ use edgli::{
     hopr_lib::{
         HopRouting, HoprSessionClientConfig,
         api::{
-            chain::{
-                AccountSelector, ChainKeyOperations, ChainPathResolver, ChainReadAccountOperations,
-                ChainReadChannelOperations, ChainValues, ChannelSelector,
-            },
+            chain::{AccountSelector, ChainKeyOperations, ChainPathResolver, ChainReadAccountOperations, ChainValues},
             graph::NetworkGraphView,
             node::{HasChainApi, PacketTransport},
             types::{
@@ -23,7 +20,7 @@ use edgli::{
             network::types::types::{IpOrHost, IpProtocol, SealedHost},
             transport::{
                 PACKET_PAYLOAD_SIZE, SESSION_MTU, SURB_SIZE, SessionTarget,
-                path::{HoprGraphPathSelector, PathSelector, PathWithMetrics},
+                path::{HoprGraphPathSelector, PathSelector},
             },
         },
     },
@@ -44,7 +41,7 @@ use std::{
 };
 
 use crate::peer::Peer;
-use crate::route_health::{ExitChannels, Leg, RouteWalk};
+use crate::route_health::RouteWalk;
 use crate::{
     balance::{self, Balances},
     hopr::{
@@ -643,24 +640,17 @@ impl Hopr {
             tracing::debug!(%dest, "destination has no packet key on chain - not routable");
             return Ok(RouteWalk::NotAnnounced { walked_at: now });
         };
-        let exit_channels = self.exit_channels(dest)?;
         // hopr-lib resolves a 0-hop route directly, off the graph, so it needs no channel; the probe tests reachability.
         if routing.hop_count() == 0 {
-            let direct = Leg {
+            return Ok(RouteWalk::Paths {
+                walked_at: now,
                 count: 1,
                 distinct_first_relays: 0,
                 best_relays: Vec::new(),
                 best_value: 1.0,
-                best_latency_ms: None,
-                best_ack_rate: None,
-                best_probe_success_rate: None,
-                best_fundable_tickets: None,
-            };
-            return Ok(RouteWalk::Paths {
-                walked_at: now,
-                forward: Box::new(direct.clone()),
-                back: Box::new(direct),
-                exit_channels,
+                return_count: 1,
+                return_best_relays: Vec::new(),
+                return_best_value: 1.0,
             });
         }
         let graph = self.edgli.graph();
@@ -686,11 +676,8 @@ impl Hopr {
             candidates
                 .into_iter()
                 .filter_map(|candidate| {
-                    let validated = runtime.block_on(ValidatedPath::new(
-                        NodeId::Offchain(*src),
-                        candidate.path.clone(),
-                        &resolver,
-                    ));
+                    let validated =
+                        runtime.block_on(ValidatedPath::new(NodeId::Offchain(*src), candidate.path, &resolver));
                     let mut chain = match validated {
                         Ok(validated) => validated.chain_path().to_vec(),
                         Err(error) => {
@@ -700,7 +687,7 @@ impl Hopr {
                     };
                     // Relays only: the selector's paths end at the leg destination.
                     chain.pop();
-                    Some((chain, candidate))
+                    Some((chain, candidate.cost))
                 })
                 .collect::<Vec<_>>()
         };
@@ -708,41 +695,23 @@ impl Hopr {
         // One arbitrary survivor per leg would give neither a path count nor a comparable value.
         let forward = summarize_paths(plan_leg(me, &dest_key));
         let back = summarize_paths(plan_leg(&dest_key, me));
-        let (forward, back) = match (forward, back) {
-            (Some(forward), Some(back)) => (forward, back),
-            (forward, back) => {
-                return Ok(RouteWalk::NoPath {
-                    walked_at: now,
-                    forward_count: forward.map_or(0, |f| f.count),
-                    return_count: back.map_or(0, |b| b.count),
-                });
-            }
+        let (Some(forward), Some(back)) = (&forward, &back) else {
+            return Ok(RouteWalk::NoPath {
+                walked_at: now,
+                forward_count: wire_count(forward.as_ref().map_or(0, |f| f.count)),
+                return_count: wire_count(back.as_ref().map_or(0, |b| b.count)),
+            });
         };
 
         Ok(RouteWalk::Paths {
             walked_at: now,
-            forward: Box::new(forward),
-            back: Box::new(back),
-            exit_channels,
-        })
-    }
-
-    /// Blocks like [`Self::walk_route`], whose blocking thread it runs on.
-    fn exit_channels(&self, exit: Address) -> Result<ExitChannels, HoprError> {
-        let chain_api = self.edgli.chain_api();
-        let channels = chain_api
-            .stream_channels(ChannelSelector::default().with_destination(exit))
-            .map_err(|e| HoprError::HoprLib(HoprLibError::GeneralError(e.to_string())))?;
-        let channels: Vec<_> = tokio::runtime::Handle::current().block_on(channels.collect());
-        let open: Vec<HoprBalance> = channels
-            .into_iter()
-            .filter(|ch| ch.status == ChannelStatus::Open)
-            .map(|ch| ch.balance)
-            .collect();
-        let stake = open.iter().fold(HoprBalance::zero(), |sum, balance| sum + *balance);
-        Ok(ExitChannels {
-            open: wire_count(open.len()),
-            stake: wire::wxhopr(stake),
+            count: wire_count(forward.count),
+            distinct_first_relays: wire_count(forward.distinct_first_relays),
+            best_relays: forward.best_relays.iter().map(wire::address).collect(),
+            best_value: forward.best_value,
+            return_count: wire_count(back.count),
+            return_best_relays: back.best_relays.iter().map(wire::address).collect(),
+            return_best_value: back.best_value,
         })
     }
 
@@ -819,30 +788,34 @@ impl Hopr {
     }
 }
 
+/// One leg of a graph walk, reduced to what [`RouteWalk::Paths`] reports.
+struct PathSummary {
+    count: usize,
+    distinct_first_relays: usize,
+    best_relays: Vec<Address>,
+    best_value: f64,
+}
+
 /// None when no path is left.
-fn summarize_paths(paths: Vec<(Vec<Address>, PathWithMetrics)>) -> Option<Leg> {
+fn summarize_paths(paths: Vec<(Vec<Address>, f64)>) -> Option<PathSummary> {
     let mut count = 0;
     let mut first_relays = HashSet::new();
-    let mut best: Option<(Vec<Address>, PathWithMetrics)> = None;
-    for (relays, metrics) in paths {
+    let mut best: Option<(Vec<Address>, f64)> = None;
+    for (relays, value) in paths {
         count += 1;
         if let Some(first) = relays.first() {
             first_relays.insert(*first);
         }
-        if best.as_ref().is_none_or(|(_, best)| metrics.cost > best.cost) {
-            best = Some((relays, metrics));
+        if best.as_ref().is_none_or(|(_, best_value)| value > *best_value) {
+            best = Some((relays, value));
         }
     }
-    let (best_relays, best) = best?;
-    Some(Leg {
-        count: wire_count(count),
-        distinct_first_relays: wire_count(first_relays.len()),
-        best_relays: best_relays.iter().map(wire::address).collect(),
-        best_value: best.cost,
-        best_latency_ms: best.total_latency_ms,
-        best_ack_rate: best.min_ack_rate,
-        best_probe_success_rate: best.min_probe_success_rate,
-        best_fundable_tickets: best.fundable_tickets_floor,
+    let (best_relays, best_value) = best?;
+    Some(PathSummary {
+        count,
+        distinct_first_relays: first_relays.len(),
+        best_relays,
+        best_value,
     })
 }
 

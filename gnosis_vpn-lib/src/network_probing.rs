@@ -272,7 +272,6 @@ fn walk_is_ready(walk: &RouteWalk, now: SystemTime) -> bool {
 mod tests {
     use super::*;
     use crate::connection::destination::{Address, default_path};
-    use crate::route_health::{ExitChannels, Leg};
 
     fn key(byte: u8) -> ExitKey {
         ExitKey {
@@ -572,24 +571,15 @@ mod tests {
     #[test]
     fn only_fresh_walks_with_paths_are_ready() {
         let now = SystemTime::now();
-        let leg = |best_value: f64| Leg {
+        let walk = |age: Duration, best_value: f64| RouteWalk::Paths {
+            walked_at: now - age,
             count: 3,
             distinct_first_relays: 2,
             best_relays: Vec::new(),
             best_value,
-            best_latency_ms: None,
-            best_ack_rate: None,
-            best_probe_success_rate: None,
-            best_fundable_tickets: None,
-        };
-        let walk = |age: Duration, best_value: f64| RouteWalk::Paths {
-            walked_at: now - age,
-            forward: Box::new(leg(best_value)),
-            back: Box::new(leg(1.0)),
-            exit_channels: ExitChannels {
-                open: 1,
-                stake: gnosis_vpn_ipc::Balance::zero(),
-            },
+            return_count: 3,
+            return_best_relays: Vec::new(),
+            return_best_value: 1.0,
         };
         assert!(walk_is_ready(&walk(secs(10), 0.95), now));
         assert!(
