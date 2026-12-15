@@ -464,8 +464,8 @@ pub struct BalanceRecommendation {
     pub pix_top_up: Balance<WxHOPR>,
     /// PIX pool balance below which a refill is shielded; zero without a pool.
     pub pix_min_available: Balance<WxHOPR>,
-    /// wxHOPR that buys no data: one PIX pool top-up and every target channel's opening stake; zero when unknown.
-    pub kept_from_data: Balance<WxHOPR>,
+    /// wxHOPR that buys no data: one PIX pool top-up and every target channel's opening stake; None when unknown.
+    pub kept_from_data: Option<Balance<WxHOPR>>,
     /// wxHOPR the strategy stakes to open one channel; zero when unknown.
     pub channel_opening_stake: Balance<WxHOPR>,
     /// Open channels the strategy needs to run undegraded; zero when unknown.
@@ -485,7 +485,7 @@ impl From<edgli::strategy::BalanceRecommendation> for BalanceRecommendation {
             topup_headroom: rec.topup_headroom,
             pix_top_up: Balance::zero(),
             pix_min_available: Balance::zero(),
-            kept_from_data: Balance::zero(),
+            kept_from_data: None,
             channel_opening_stake: Balance::zero(),
             min_open_channels: 0,
         }
@@ -580,10 +580,10 @@ impl BalanceRecommendation {
     /// and `LOW_MAX_BYTES` of data, up to the next `MINIMUM_STEP_BYTES` at `price_per_byte`.
     /// Unchanged without a price or the kept share.
     pub fn starting_past_low(self, price_per_byte: Balance<WxHOPR>) -> Self {
-        if price_per_byte.is_zero() || self.kept_from_data.is_zero() {
+        let (Some(kept_from_data), false) = (self.kept_from_data, price_per_byte.is_zero()) else {
             return self;
-        }
-        let past_low = self.kept_from_data + self.fee_to_start + price_per_byte * LOW_MAX_BYTES;
+        };
+        let past_low = kept_from_data + self.fee_to_start + price_per_byte * LOW_MAX_BYTES;
         let bytes = edgli::strategy::bytes_at_pix_price(past_low.max(self.wxhopr), price_per_byte);
         let steps = bytes / MINIMUM_STEP_BYTES + 1;
         Self {
@@ -594,10 +594,7 @@ impl BalanceRecommendation {
 
     /// [`Self::kept_from_data`], which is unknown until the channel sizes are.
     pub fn kept_from_data(&self) -> Result<Balance<WxHOPR>, UnknownChannelSize> {
-        if self.kept_from_data.is_zero() {
-            return Err(UnknownChannelSize);
-        }
-        Ok(self.kept_from_data)
+        self.kept_from_data.ok_or(UnknownChannelSize)
     }
 }
 
@@ -734,7 +731,7 @@ impl From<&BalanceRecommendation> for gnosis_vpn_ipc::BalanceRecommendation {
             topup_headroom: wire::wxhopr(rec.topup_headroom),
             pix_top_up: wire::wxhopr(rec.pix_top_up),
             pix_min_available: wire::wxhopr(rec.pix_min_available),
-            kept_from_data: wire::wxhopr(rec.kept_from_data),
+            kept_from_data: wire::wxhopr(rec.kept_from_data.unwrap_or_default()),
         }
     }
 }
@@ -756,7 +753,7 @@ mod tests {
             pix_top_up: Balance::<WxHOPR>::zero(),
             pix_min_available: Balance::<WxHOPR>::zero(),
             // One wei, so without a PIX price any more funds are Good.
-            kept_from_data: Balance::<WxHOPR>::from(1u64),
+            kept_from_data: Some(Balance::<WxHOPR>::from(1u64)),
             channel_opening_stake: Balance::<WxHOPR>::zero(),
             min_open_channels: 0,
         }
@@ -805,7 +802,7 @@ mod tests {
     fn ideal_sizes(pix: u64, channels: u64) -> BalanceRecommendation {
         BalanceRecommendation {
             pix_top_up: Balance::<WxHOPR>::from(pix * W),
-            kept_from_data: Balance::<WxHOPR>::from((pix + channels) * W),
+            kept_from_data: Some(Balance::<WxHOPR>::from((pix + channels) * W)),
             ..ideal(0, 0)
         }
     }
@@ -926,7 +923,7 @@ mod tests {
     #[test]
     fn no_funding_status_without_the_channel_sizes() {
         let no_size = BalanceRecommendation {
-            kept_from_data: Balance::zero(),
+            kept_from_data: None,
             ..ideal_sizes(35, 22)
         };
         let status = to_funding_status(
@@ -937,6 +934,19 @@ mod tests {
             Balance::<WxHOPR>::zero(),
         );
         assert!(status.is_err());
+    }
+
+    #[test]
+    fn nothing_kept_from_data_is_not_an_unknown_size() {
+        // No PIX pool and no target channels.
+        let nothing_kept = BalanceRecommendation {
+            kept_from_data: Some(Balance::zero()),
+            ..ideal_sizes(0, 0)
+        };
+        assert_eq!(
+            level_status(nothing_kept, &with_data(11 * GB)).traffic,
+            FundingLevel::Good
+        );
     }
 
     #[test]
@@ -1484,7 +1494,7 @@ mod tests {
     #[test]
     fn closing_channels_count_toward_the_total_and_the_level() {
         let sized = BalanceRecommendation {
-            kept_from_data: Balance::<WxHOPR>::from(100u64),
+            kept_from_data: Some(Balance::<WxHOPR>::from(100u64)),
             ..ideal(0, 0)
         };
         let open = with_channel(Some(30), None, 0);

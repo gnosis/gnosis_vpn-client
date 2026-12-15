@@ -168,8 +168,10 @@ pub struct Core {
     /// Holds back balances until a started node's channel list has loaded.
     channel_settle: balance::ChannelSettle,
     balances: Option<balance::Balances>,
-    /// PIX pool read between balance polls, so a payment shows within seconds.
-    pix_pool_read: Option<balance::Balance<balance::WxHOPR>>,
+    /// PIX pool read after the last capacity snapshot, so a payment shows within seconds.
+    pix_pool_since_capacity: Option<balance::Balance<balance::WxHOPR>>,
+    /// PIX pool read after the last balances.
+    pix_pool_since_balances: Option<balance::Balance<balance::WxHOPR>>,
     strategy_handle: Option<AbortHandle>,
     /// Read handle to the strategy reactor's health, paired with `strategy_handle`.
     strategy_state: Option<edgli::StrategyStateHandle>,
@@ -405,7 +407,8 @@ impl Core {
             capacity_reconciler: balance::CapacityReconciler::default(),
             channel_settle: balance::ChannelSettle::new(Instant::now()),
             balances: None,
-            pix_pool_read: None,
+            pix_pool_since_capacity: None,
+            pix_pool_since_balances: None,
             strategy_handle: None,
             strategy_state: None,
             pix_pool: None,
@@ -928,6 +931,8 @@ impl Core {
                     let caps = self.capacity_reconciler.reconcile(caps);
                     tracing::info!(%caps, "received capacity allocations");
                     self.capacity_allocations = Some(caps);
+                    // An older pool read would take back a top-up this snapshot already shows.
+                    self.pix_pool_since_capacity = None;
                     self.sync_pix_deposit_hold();
                     let next_read = if settled {
                         Duration::from_secs(60)
@@ -947,6 +952,7 @@ impl Core {
                     self.trigger_refuel(balances.node_xdai, results_sender);
                     self.trigger_buy(balances.node_xdai, results_sender);
                     self.balances = Some(balances);
+                    self.pix_pool_since_balances = None;
                     // Re-read while the channel list loads, so the first released balances see it.
                     let next_read = if self.channel_settle.is_settled(Instant::now()) {
                         Duration::from_secs(60)
@@ -962,7 +968,10 @@ impl Core {
             },
             Results::PixPoolFunds { res } => {
                 match res {
-                    Ok(funds) => self.pix_pool_read = Some(funds),
+                    Ok(funds) => {
+                        self.pix_pool_since_capacity = Some(funds);
+                        self.pix_pool_since_balances = Some(funds);
+                    }
                     Err(err) => tracing::debug!(%err, "failed to read the PIX pool between balance polls"),
                 }
                 self.sync_pix_deposit_hold();
@@ -2634,7 +2643,7 @@ impl Core {
             };
         }
         let mut balances = balances.clone();
-        if let Some(funds) = self.pix_pool_read {
+        if let Some(funds) = self.pix_pool_since_balances {
             // Only drops: a top-up raises the pool before the Safe read shows it leaving.
             balances.pix_pool_wxhopr = balances
                 .pix_pool_wxhopr
@@ -2666,7 +2675,7 @@ impl Core {
     /// The last capacity snapshot with a later PIX pool drop applied.
     fn fresh_capacity_allocations(&self) -> Option<balance::CapacityAllocations> {
         let allocs = self.capacity_allocations.as_ref()?;
-        Some(match self.pix_pool_read {
+        Some(match self.pix_pool_since_capacity {
             Some(funds) => self.capacity_reconciler.with_pix_pool(allocs, funds),
             None => allocs.clone(),
         })
@@ -6508,6 +6517,36 @@ mod tests {
             true
         ));
         assert!(pix_deposits_held(&Phase::HoprRunning, false, true));
+    }
+
+    #[tokio::test]
+    async fn a_pool_read_older_than_the_capacity_snapshot_is_not_applied() {
+        let TestCore {
+            mut core,
+            results,
+            _state_home,
+            ..
+        } = fresh_core().await;
+        let wxhopr = balance::Balance::<balance::WxHOPR>::from;
+        let pool = |core: &Core| {
+            let allocs = core.fresh_capacity_allocations().expect("a capacity snapshot");
+            allocs.exit_traffic.capacity.stake
+        };
+        // Read before a top-up of 100 that the snapshot already shows.
+        core.on_results(Results::PixPoolFunds { res: Ok(wxhopr(0)) }, &results)
+            .await;
+        let topped_up = balance::CapacityAllocations {
+            exit_traffic: balance::ExitTrafficFunds::new(wxhopr(100), wxhopr(1)),
+            ..Default::default()
+        };
+        core.on_results(Results::CapacityAllocations { res: Ok(topped_up) }, &results)
+            .await;
+        assert_eq!(pool(&core), wxhopr(100));
+
+        core.on_results(Results::PixPoolFunds { res: Ok(wxhopr(90)) }, &results)
+            .await;
+        assert_eq!(pool(&core), wxhopr(90), "a later read still shows a payment");
+        core.cancel_on_shutdown.cancel();
     }
 
     #[test]
