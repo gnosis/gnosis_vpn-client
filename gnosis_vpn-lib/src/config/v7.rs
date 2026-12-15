@@ -761,7 +761,7 @@ pub(super) struct ExitQuality {
     #[serde(default, with = "humantime_serde::option")]
     pub(super) quick_probe_max_age: Option<Duration>,
     #[serde(default, with = "humantime_serde::option")]
-    pub(super) last_session_max_age: Option<Duration>,
+    pub(super) last_session_half_life: Option<Duration>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -806,7 +806,7 @@ impl TryFrom<Option<ExitQuality>> for ExitQualityConfig {
         apply_curve(&mut config.exit_channels, value.exit_channels);
         apply_curve(&mut config.last_session_stall_secs, value.last_session_stall_secs);
         config.quick_probe_max_age = value.quick_probe_max_age.unwrap_or(config.quick_probe_max_age);
-        config.last_session_max_age = value.last_session_max_age.unwrap_or(config.last_session_max_age);
+        config.last_session_half_life = value.last_session_half_life.unwrap_or(config.last_session_half_life);
         config.validate()?;
         Ok(config)
     }
@@ -1184,7 +1184,7 @@ pub fn wrong_keys(table: &toml::Table) -> Vec<String> {
         if key == "exit_quality" {
             if let Some(exit_quality) = value.as_table() {
                 for (k, v) in exit_quality.iter() {
-                    if matches!(k.as_str(), "quick_probe_max_age" | "last_session_max_age") {
+                    if matches!(k.as_str(), "quick_probe_max_age" | "last_session_half_life") {
                         continue;
                     }
                     if !EXIT_QUALITY_CURVES.contains(&k.as_str()) {
@@ -2364,7 +2364,7 @@ pric_per_byte = "5 wxHOPR"
 version = 7
 
 [exit_quality]
-last_session_max_age = "1d"
+last_session_half_life = "1d"
 status_rtt_ms = { weight = 0.5 }
 exit_channels = { weight = 0.1, full_at = 12 }
 "#####,
@@ -2372,7 +2372,7 @@ exit_channels = { weight = 0.1, full_at = 12 }
         let result: crate::config::Config = cfg.try_into().expect("should succeed");
         let defaults = crate::exit_quality::ExitQualityConfig::default();
         let quality = result.exit_quality;
-        assert_eq!(quality.last_session_max_age, Duration::from_secs(24 * 60 * 60));
+        assert_eq!(quality.last_session_half_life, Duration::from_secs(24 * 60 * 60));
         assert_eq!(quality.status_rtt_ms.weight, 0.5);
         assert_eq!(quality.status_rtt_ms.zero_at, defaults.status_rtt_ms.zero_at);
         assert_eq!(quality.exit_channels.weight, 0.1);

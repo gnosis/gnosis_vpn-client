@@ -10,9 +10,11 @@ use crate::connection::destination::ExitKey;
 /// The length of the app's former recent list.
 const MAX_ENTRIES: usize = 6;
 const FILE: &str = "recent_exits.json";
-/// Per 4 s sample interval; below it a tunnel carries pings and keepalives, not a download.
-const BUSY_FLOOR_BYTES: u64 = 64 * 1024;
-const MIN_BUSY: Duration = Duration::from_secs(60);
+/// Per 4 s sample interval; field pings and keepalives stay below both (round 3: at most 4.8 KiB).
+const FLOWING_RX_BYTES: u64 = 16 * 1024;
+const STALLED_TX_BYTES: u64 = 8 * 1024;
+/// Ten intervals; browsing on a good exit stays busy for under a minute, so a longer minimum keeps mostly slow exits.
+const MIN_BUSY: Duration = Duration::from_secs(40);
 
 /// Newest first; saved by the core loop whenever it changed.
 #[derive(Debug, Default)]
@@ -32,8 +34,8 @@ struct RecentExit {
 pub(crate) struct SessionSummary {
     #[serde(with = "unix_ms")]
     pub ended_at: SystemTime,
-    /// Over busy intervals only, since idle time measures the user, not the exit.
-    pub busy_rx_bytes_per_sec: u64,
+    /// 90th percentile of the busy intervals' rates: short fetches never reach full speed, so a mean measures the user.
+    pub p90_rx_bytes_per_sec: u64,
     pub stall_secs: u32,
 }
 
@@ -57,23 +59,21 @@ impl SessionSummary {
         let samples: Vec<&TunnelStatsSample> = samples.into_iter().collect();
         let mut busy = Duration::ZERO;
         let mut stalled = Duration::ZERO;
-        let mut busy_rx: u64 = 0;
-        let mut in_demand = false;
+        let mut rates: Vec<f64> = Vec::new();
         for pair in samples.windows(2) {
             let (before, after) = (pair[0], pair[1]);
             let elapsed = after.at.duration_since(before.at).unwrap_or(Duration::ZERO);
             // A reconnect resets the counters, so a drop reads as no traffic.
             let received = after.rx_bytes.saturating_sub(before.rx_bytes);
-            let sent = after.tx_bytes > before.tx_bytes;
-            let is_flowing = received >= BUSY_FLOOR_BYTES;
-            // Sending into silence only counts while demand was already on, so keepalives on an idle tunnel stay idle.
-            let is_stalled = received == 0 && sent && in_demand;
-            in_demand = is_flowing || is_stalled;
-            if !in_demand {
+            let sent = after.tx_bytes.saturating_sub(before.tx_bytes);
+            let is_flowing = received >= FLOWING_RX_BYTES;
+            let is_stalled = !is_flowing && sent >= STALLED_TX_BYTES;
+            let is_busy = is_flowing || is_stalled;
+            if !is_busy || elapsed.is_zero() {
                 continue;
             }
             busy += elapsed;
-            busy_rx += received;
+            rates.push(received as f64 / elapsed.as_secs_f64());
             if is_stalled {
                 stalled += elapsed;
             }
@@ -81,9 +81,11 @@ impl SessionSummary {
         if busy < MIN_BUSY {
             return None;
         }
+        rates.sort_by(f64::total_cmp);
+        let p90_index = (rates.len() * 9).div_ceil(10) - 1;
         Some(Self {
             ended_at,
-            busy_rx_bytes_per_sec: (busy_rx as f64 / busy.as_secs_f64()) as u64,
+            p90_rx_bytes_per_sec: rates[p90_index] as u64,
             stall_secs: stalled.as_secs() as u32,
         })
     }
@@ -116,7 +118,7 @@ impl RecentExits {
         };
         tracing::info!(
             exit = %key,
-            busy_rx_bytes_per_sec = summary.busy_rx_bytes_per_sec,
+            p90_rx_bytes_per_sec = summary.p90_rx_bytes_per_sec,
             stall_secs = summary.stall_secs,
             "session summary recorded"
         );
@@ -206,14 +208,14 @@ mod tests {
         }
     }
 
-    /// Samples 4 s apart with `rx_steps[i]` bytes received and `tx_grew[i]` in interval i.
-    fn samples(steps: &[(u64, bool)]) -> Vec<TunnelStatsSample> {
+    /// Samples 4 s apart with `steps[i]` = (rx bytes, tx bytes) in interval i.
+    fn samples(steps: &[(u64, u64)]) -> Vec<TunnelStatsSample> {
         let mut rx = 0;
         let mut tx = 0;
         let mut out = vec![TunnelStatsSample::default()];
         for (n, (received, sent)) in steps.iter().enumerate() {
             rx += received;
-            tx += u64::from(*sent) * 100;
+            tx += sent;
             out.push(TunnelStatsSample {
                 at: SystemTime::UNIX_EPOCH + Duration::from_secs(4 * (n as u64 + 1)),
                 rx_bytes: rx,
@@ -227,14 +229,16 @@ mod tests {
     fn summary() -> SessionSummary {
         SessionSummary {
             ended_at: SystemTime::UNIX_EPOCH + Duration::from_secs(60),
-            busy_rx_bytes_per_sec: 1_000_000,
+            p90_rx_bytes_per_sec: 1_000_000,
             stall_secs: 4,
         }
     }
 
-    const BUSY: (u64, bool) = (4 * 256 * 1024, true);
-    const IDLE: (u64, bool) = (200, true);
-    const STALL: (u64, bool) = (0, true);
+    const BUSY: (u64, u64) = (4 * 256 * 1024, 64 * 1024);
+    const SLOW: (u64, u64) = (64 * 1024, 4 * 1024);
+    const FAST: (u64, u64) = (4 * 1024 * 1024, 64 * 1024);
+    const IDLE: (u64, u64) = (148, 4800);
+    const STALL: (u64, u64) = (0, 16 * 1024);
 
     #[test]
     fn idle_time_is_left_out_of_the_rate() {
@@ -242,25 +246,32 @@ mod tests {
         steps.extend([BUSY; 15]);
         steps.extend([IDLE; 50]);
         let summary = SessionSummary::from_samples(&samples(&steps), SystemTime::UNIX_EPOCH).expect("busy for 60 s");
-        assert_eq!(summary.busy_rx_bytes_per_sec, 256 * 1024);
+        assert_eq!(summary.p90_rx_bytes_per_sec, 256 * 1024);
         assert_eq!(summary.stall_secs, 0);
     }
 
     #[test]
-    fn a_stall_during_demand_lowers_the_rate_and_counts() {
+    fn short_fetches_do_not_drag_the_rate_down() {
+        let mut steps = vec![SLOW; 9];
+        steps.extend([FAST; 2]);
+        let summary = SessionSummary::from_samples(&samples(&steps), SystemTime::UNIX_EPOCH).expect("busy for 44 s");
+        assert_eq!(summary.p90_rx_bytes_per_sec, 1024 * 1024);
+    }
+
+    #[test]
+    fn sending_into_silence_is_a_stall() {
         let mut steps = vec![BUSY; 15];
         steps.extend([STALL; 5]);
         steps.extend([BUSY; 5]);
         let summary = SessionSummary::from_samples(&samples(&steps), SystemTime::UNIX_EPOCH).expect("busy");
         assert_eq!(summary.stall_secs, 20);
-        assert_eq!(summary.busy_rx_bytes_per_sec, 256 * 1024 * 20 / 25);
+        assert_eq!(summary.p90_rx_bytes_per_sec, 256 * 1024);
     }
 
     #[test]
-    fn keepalives_on_an_idle_tunnel_are_no_stall() {
+    fn pings_and_keepalives_are_no_stall() {
         let mut steps = vec![BUSY; 15];
-        steps.extend([IDLE; 3]);
-        steps.extend([STALL; 20]);
+        steps.extend([IDLE; 20]);
         let summary = SessionSummary::from_samples(&samples(&steps), SystemTime::UNIX_EPOCH).expect("busy");
         assert_eq!(summary.stall_secs, 0);
     }
@@ -272,13 +283,13 @@ mod tests {
         for sample in &mut list[10..] {
             sample.rx_bytes -= at_reset;
         }
-        let summary = SessionSummary::from_samples(&list, SystemTime::UNIX_EPOCH);
-        assert!(summary.is_some_and(|s| s.busy_rx_bytes_per_sec < 256 * 1024));
+        let summary = SessionSummary::from_samples(&list, SystemTime::UNIX_EPOCH).expect("busy");
+        assert_eq!(summary.stall_secs, 4);
     }
 
     #[test]
-    fn a_session_busy_for_under_a_minute_gives_no_summary() {
-        let mut steps = vec![BUSY; 14];
+    fn a_session_busy_for_under_40_s_gives_no_summary() {
+        let mut steps = vec![BUSY; 9];
         steps.extend([IDLE; 100]);
         assert_eq!(
             SessionSummary::from_samples(&samples(&steps), SystemTime::UNIX_EPOCH),

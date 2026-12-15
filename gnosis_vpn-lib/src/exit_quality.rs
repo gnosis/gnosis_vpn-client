@@ -46,8 +46,8 @@ pub struct ExitQualityConfig {
     pub last_session_stall_secs: Curve,
     /// Older quick-probe inputs count as missing.
     pub quick_probe_max_age: Duration,
-    /// Older last-session inputs count as missing.
-    pub last_session_max_age: Duration,
+    /// A last-session input counts half after this long and fades toward its missing value, since exits drift within a day.
+    pub last_session_half_life: Duration,
 }
 
 impl Default for ExitQualityConfig {
@@ -61,7 +61,7 @@ impl Default for ExitQualityConfig {
             exit_channels: Curve::new(0.0, 5.0, 10.0, 0.5),
             last_session_stall_secs: Curve::new(0.0, 30.0, 0.0, 0.5),
             quick_probe_max_age: Duration::from_secs(5 * 60),
-            last_session_max_age: Duration::from_secs(7 * 24 * 60 * 60),
+            last_session_half_life: Duration::from_secs(17 * 60 * 60),
         }
     }
 }
@@ -76,6 +76,8 @@ pub enum ConfigError {
     InvalidMissing { curve: &'static str },
     #[error("exit_quality: at least one weight must be above 0")]
     NoWeight,
+    #[error("exit_quality.last_session_half_life must be above 0")]
+    ZeroHalfLife,
 }
 
 impl ExitQualityConfig {
@@ -109,6 +111,9 @@ impl ExitQualityConfig {
         if total <= 0.0 {
             return Err(ConfigError::NoWeight);
         }
+        if self.last_session_half_life.is_zero() {
+            return Err(ConfigError::ZeroHalfLife);
+        }
         Ok(())
     }
 
@@ -127,13 +132,13 @@ impl ExitQualityConfig {
         tracing::info!(
             curves = %curves.join(" "),
             quick_probe_max_age = ?self.quick_probe_max_age,
-            last_session_max_age = ?self.last_session_max_age,
+            last_session_half_life = ?self.last_session_half_life,
             "exit quality config"
         );
     }
 }
 
-/// The raw inputs after staleness: None is missing.
+/// The raw inputs after quick-probe staleness: None is missing.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct QualityInputs {
     pub path_value: f64,
@@ -157,7 +162,6 @@ impl QualityInputs {
     ) -> Self {
         let age_of = |at: SystemTime| now.duration_since(at).unwrap_or(Duration::ZERO);
         let check = latest_check(quick_probe).filter(|c| age_of(c.checked_at) <= config.quick_probe_max_age);
-        let session = last_session.filter(|s| age_of(s.ended_at) <= config.last_session_max_age);
         Self {
             path_value,
             status_rtt_ms: check.map(|c| c.status_rtt.as_secs_f64() * 1000.0),
@@ -170,9 +174,9 @@ impl QualityInputs {
                 (load.nproc > 0).then(|| f64::from(load.one) / f64::from(load.nproc))
             }),
             exit_channels,
-            last_session_mib_per_sec: session.map(|s| s.busy_rx_bytes_per_sec as f64 / MIB),
-            last_session_stall_secs: session.map(|s| s.stall_secs),
-            last_session_age: session.map(|s| age_of(s.ended_at)),
+            last_session_mib_per_sec: last_session.map(|s| s.p90_rx_bytes_per_sec as f64 / MIB),
+            last_session_stall_secs: last_session.map(|s| s.stall_secs),
+            last_session_age: last_session.map(|s| age_of(s.ended_at)),
         }
     }
 }
@@ -187,27 +191,40 @@ fn latest_check(state: Option<&QuickProbeState>) -> Option<&QuickProbeCheck> {
 }
 
 pub(crate) fn score(config: &ExitQualityConfig, inputs: &QualityInputs) -> ExitQuality {
-    let curve_inputs: [(&Curve, Option<f64>); 7] = [
-        (&config.path_value, Some(inputs.path_value)),
-        (&config.status_rtt_ms, inputs.status_rtt_ms),
-        (&config.last_session_mib_per_sec, inputs.last_session_mib_per_sec),
-        (&config.free_slots_share, inputs.free_slots_share),
-        (&config.load_per_core, inputs.load_per_core),
-        (&config.exit_channels, inputs.exit_channels.map(f64::from)),
+    let history = inputs.last_session_age.map_or(0.0, |age| {
+        let half_lives = age.as_secs_f64() / config.last_session_half_life.as_secs_f64();
+        0.5_f64.powf(half_lives)
+    });
+    // (curve, input, share of the measurement still trusted)
+    let curve_inputs: [(&Curve, Option<f64>, f64); 7] = [
+        (&config.path_value, Some(inputs.path_value), 1.0),
+        (&config.status_rtt_ms, inputs.status_rtt_ms, 1.0),
+        (
+            &config.last_session_mib_per_sec,
+            inputs.last_session_mib_per_sec,
+            history,
+        ),
+        (&config.free_slots_share, inputs.free_slots_share, 1.0),
+        (&config.load_per_core, inputs.load_per_core, 1.0),
+        (&config.exit_channels, inputs.exit_channels.map(f64::from), 1.0),
         (
             &config.last_session_stall_secs,
             inputs.last_session_stall_secs.map(f64::from),
+            history,
         ),
     ];
     let mut total = 0.0;
     let mut weighted = 0.0;
     let mut measured = 0.0;
-    for (curve, input) in curve_inputs {
+    for (curve, input, trusted) in curve_inputs {
         total += curve.weight;
-        weighted += curve.weight * input.map_or(curve.missing, |i| curve.value(i));
-        if input.is_some() {
-            measured += curve.weight;
-        }
+        let Some(input) = input else {
+            weighted += curve.weight * curve.missing;
+            continue;
+        };
+        let value = curve.missing + trusted * (curve.value(input) - curve.missing);
+        weighted += curve.weight * value;
+        measured += curve.weight * trusted;
     }
     let percent = |share: f64| (share * 100.0).round() as u8;
     let component = |curve: &Curve, input: Option<f64>| input.map(|i| percent(curve.value(i)));
@@ -305,6 +322,7 @@ mod tests {
         let inputs = QualityInputs {
             status_rtt_ms: Some(150.0),
             last_session_mib_per_sec: Some(0.5),
+            last_session_age: Some(Duration::ZERO),
             ..walk_only(0.5)
         };
         let quality = score(&config, &inputs);
@@ -325,23 +343,27 @@ mod tests {
     }
 
     #[test]
-    fn stale_quick_probe_and_session_count_as_missing() {
+    fn an_old_session_fades_toward_the_prior() {
         let config = ExitQualityConfig::default();
         let now = SystemTime::UNIX_EPOCH + Duration::from_secs(30 * 24 * 60 * 60);
         let session = SessionSummary {
-            ended_at: now - Duration::from_secs(8 * 24 * 60 * 60),
-            busy_rx_bytes_per_sec: 1 << 20,
+            ended_at: now - config.last_session_half_life,
+            p90_rx_bytes_per_sec: 2 << 20,
             stall_secs: 0,
         };
         let inputs = QualityInputs::gather(&config, 0.5, Some(9), None, Some(&session), now);
-        assert_eq!(inputs.last_session_mib_per_sec, None);
-        assert_eq!(inputs.exit_channels, Some(9));
-        let fresh = SessionSummary {
-            ended_at: now - Duration::from_secs(60),
+        assert_eq!(inputs.last_session_mib_per_sec, Some(2.0));
+        let quality = score(&config, &inputs);
+        // 0.36 * 1.0 + 0.24 * 0.25 + 0.40 * (0.75 + 0.5 * 0.25)
+        assert_eq!(quality.score, 77);
+        assert_eq!(quality.confidence, 56);
+        let week_old = SessionSummary {
+            ended_at: now - Duration::from_secs(7 * 24 * 60 * 60),
             ..session
         };
-        let inputs = QualityInputs::gather(&config, 0.5, None, None, Some(&fresh), now);
-        assert_eq!(inputs.last_session_mib_per_sec, Some(1.0));
+        let inputs = QualityInputs::gather(&config, 0.5, None, None, Some(&week_old), now);
+        let quality = score(&config, &inputs);
+        assert_eq!((quality.score, quality.confidence), (72, 36));
     }
 
     #[test]
@@ -365,5 +387,10 @@ mod tests {
             curve.weight = 0.0;
         }
         assert_eq!(config.validate(), Err(ConfigError::NoWeight));
+        let config = ExitQualityConfig {
+            last_session_half_life: Duration::ZERO,
+            ..ExitQualityConfig::default()
+        };
+        assert_eq!(config.validate(), Err(ConfigError::ZeroHalfLife));
     }
 }

@@ -386,13 +386,13 @@ path    = { hops = 1 }
 # [exit_quality]
 # quick-probe inputs (status_rtt_ms, free_slots_share, load_per_core) older than this count as missing; default: 5m
 # quick_probe_max_age = "5m"
-# last-session inputs older than this count as missing; default: 7d
-# last_session_max_age = "7d"
+# last-session inputs count half after this long and fade toward their missing value; default: 17h
+# last_session_half_life = "17h"
 # the weaker of the forward and return path values; default below
 # path_value = { weight = 0.36, zero_at = 0.1, full_at = 0.5, missing = 0.0 }
 # quick-probe round trip to the exit's status endpoint
 # status_rtt_ms = { weight = 0.24, zero_at = 300, full_at = 150, missing = 0.25 }
-# the last session's throughput over its busy intervals only
+# the 90th percentile of the last session's 4 s receive rates, busy intervals only
 # last_session_mib_per_sec = { weight = 0.40, zero_at = 0.5, full_at = 1.1, missing = 0.75 }
 # free slots as a share of the exit's total
 # free_slots_share = { weight = 0.0, zero_at = 0.0, full_at = 0.5, missing = 0.5 }
