@@ -716,6 +716,7 @@ impl From<&BalanceRecommendation> for gnosis_vpn_ipc::BalanceRecommendation {
             topup_headroom: wire::wxhopr(rec.topup_headroom),
             pix_top_up: wire::wxhopr(rec.pix_top_up),
             pix_min_available: wire::wxhopr(rec.pix_min_available),
+            kept_from_data: wire::wxhopr(rec.kept_from_data),
         }
     }
 }

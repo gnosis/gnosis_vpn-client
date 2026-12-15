@@ -987,6 +987,9 @@ pub struct BalanceRecommendation {
     pub pix_top_up: Balance<WxHopr>,
     /// PIX pool balance below which a top-up is shielded; zero without a pool.
     pub pix_min_available: Balance<WxHopr>,
+    /// wxHOPR that buys no data: one PIX pool top-up and every target channel's opening stake; zero when unknown.
+    #[serde(default)]
+    pub kept_from_data: Balance<WxHopr>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

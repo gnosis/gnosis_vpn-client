@@ -929,7 +929,18 @@ async fn run_minimum_balance_recommendation(
             let rec = edgli::strategy::minimum_balance_recommendation(&*ops, &cfg, pix_pool)
                 .await
                 .map_err(Error::Chain)?;
-            Ok(rec.into())
+            let stats = ops.ticket_stats().await.map_err(Error::Chain)?;
+            let funding = edgli::strategy::compute_funding_config(&cfg).map_err(Error::Chain)?;
+            Ok(balance::BalanceRecommendation {
+                kept_from_data: edgli::strategy::funds_kept_from_data(
+                    &funding,
+                    cfg.target_open_channels,
+                    stats.ticket_price,
+                    stats.winning_probability.as_f64(),
+                    pix_pool,
+                ),
+                ..rec.into()
+            })
         }
     })
     .retry(remote_data::backoff_expo_long_delay())

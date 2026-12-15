@@ -604,6 +604,7 @@ mod tests {
                 topup_headroom: Balance::zero(),
                 pix_top_up: "0.0001".parse().unwrap(),
                 pix_min_available: "0.00002".parse().unwrap(),
+                kept_from_data: Balance::zero(),
             }),
             funding_status: Some(FundingStatus {
                 traffic: FundingLevel::Good,
