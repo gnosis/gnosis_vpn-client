@@ -46,7 +46,7 @@ fn a_request_travels_in_a_versioned_envelope() {
     };
     round_trips(
         &envelope,
-        json!({"protocol": 10, "request": {"type": "connect", "destination": "berlin"}}),
+        json!({"protocol": 11, "request": {"type": "connect", "destination": "berlin"}}),
     );
 }
 
@@ -391,20 +391,32 @@ fn an_incompatible_exit_names_its_api_labels() {
 }
 
 #[test]
-fn route_health_reports_a_share_of_the_best_exit() {
+fn route_health_reports_the_exit_quality() {
     round_trips(
         &RouteHealthView {
             state: RouteHealthState::Routable,
             last_error: None,
             walked_at: Some(at(5_000)),
-            percent_of_best: Some(72),
+            quality: Some(ExitQuality {
+                score: 72,
+                confidence: 36,
+                components: QualityComponents {
+                    path: 100,
+                    status_rtt: None,
+                    last_session: Some(40),
+                },
+            }),
             quick_probe: None,
         },
         json!({
             "state": {"type": "routable"},
             "last_error": null,
             "walked_at": 5_000,
-            "percent_of_best": 72,
+            "quality": {
+                "score": 72,
+                "confidence": 36,
+                "components": {"path": 100, "status_rtt": null, "last_session": 40}
+            },
             "quick_probe": null
         }),
     );

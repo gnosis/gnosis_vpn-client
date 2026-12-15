@@ -28,6 +28,7 @@ use crate::connection::destination::{
     configured_overrides,
 };
 use crate::connection::options;
+use crate::exit_quality::{ConfigError as ExitQualityConfigError, Curve, ExitQualityConfig};
 use crate::hopr::blokli_config::BlokliConfig as HoprBlokliConfig;
 use crate::hopr::pix_config::PixConfig;
 use crate::hopr::refuel_config::RefuelConfig;
@@ -744,6 +745,71 @@ pub struct Config {
     pub(super) refuel: Option<Refuel>,
     pub(super) curvy_zk_dir: Option<PathBuf>,
     pub(super) bootstrap: Option<Bootstrap>,
+    pub(super) exit_quality: Option<ExitQuality>,
+}
+
+/// Every key overrides one calibrated default; the rest keep theirs.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub(super) struct ExitQuality {
+    pub(super) path_value: Option<CurveOverride>,
+    pub(super) status_rtt_ms: Option<CurveOverride>,
+    pub(super) last_session_mib_per_sec: Option<CurveOverride>,
+    pub(super) free_slots_share: Option<CurveOverride>,
+    pub(super) load_per_core: Option<CurveOverride>,
+    pub(super) exit_channels: Option<CurveOverride>,
+    pub(super) last_session_stall_secs: Option<CurveOverride>,
+    #[serde(default, with = "humantime_serde::option")]
+    pub(super) quick_probe_max_age: Option<Duration>,
+    #[serde(default, with = "humantime_serde::option")]
+    pub(super) last_session_max_age: Option<Duration>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub(super) struct CurveOverride {
+    pub(super) weight: Option<f64>,
+    pub(super) zero_at: Option<f64>,
+    pub(super) full_at: Option<f64>,
+    pub(super) missing: Option<f64>,
+}
+
+const EXIT_QUALITY_CURVES: [&str; 7] = [
+    "path_value",
+    "status_rtt_ms",
+    "last_session_mib_per_sec",
+    "free_slots_share",
+    "load_per_core",
+    "exit_channels",
+    "last_session_stall_secs",
+];
+
+fn apply_curve(curve: &mut Curve, value: Option<CurveOverride>) {
+    let Some(value) = value else {
+        return;
+    };
+    curve.weight = value.weight.unwrap_or(curve.weight);
+    curve.zero_at = value.zero_at.unwrap_or(curve.zero_at);
+    curve.full_at = value.full_at.unwrap_or(curve.full_at);
+    curve.missing = value.missing.unwrap_or(curve.missing);
+}
+
+impl TryFrom<Option<ExitQuality>> for ExitQualityConfig {
+    type Error = ExitQualityConfigError;
+
+    fn try_from(value: Option<ExitQuality>) -> Result<Self, Self::Error> {
+        let value = value.unwrap_or_default();
+        let mut config = ExitQualityConfig::default();
+        apply_curve(&mut config.path_value, value.path_value);
+        apply_curve(&mut config.status_rtt_ms, value.status_rtt_ms);
+        apply_curve(&mut config.last_session_mib_per_sec, value.last_session_mib_per_sec);
+        apply_curve(&mut config.free_slots_share, value.free_slots_share);
+        apply_curve(&mut config.load_per_core, value.load_per_core);
+        apply_curve(&mut config.exit_channels, value.exit_channels);
+        apply_curve(&mut config.last_session_stall_secs, value.last_session_stall_secs);
+        config.quick_probe_max_age = value.quick_probe_max_age.unwrap_or(config.quick_probe_max_age);
+        config.last_session_max_age = value.last_session_max_age.unwrap_or(config.last_session_max_age);
+        config.validate()?;
+        Ok(config)
+    }
 }
 
 /// Bootstrap mode's fixed node set; none of it comes from discovery.
@@ -1115,6 +1181,26 @@ pub fn wrong_keys(table: &toml::Table) -> Vec<String> {
             }
             continue;
         }
+        if key == "exit_quality" {
+            if let Some(exit_quality) = value.as_table() {
+                for (k, v) in exit_quality.iter() {
+                    if matches!(k.as_str(), "quick_probe_max_age" | "last_session_max_age") {
+                        continue;
+                    }
+                    if !EXIT_QUALITY_CURVES.contains(&k.as_str()) {
+                        wrong.push(format!("exit_quality.{k}"));
+                        continue;
+                    }
+                    for (field, _) in v.as_table().into_iter().flatten() {
+                        if matches!(field.as_str(), "weight" | "zero_at" | "full_at" | "missing") {
+                            continue;
+                        }
+                        wrong.push(format!("exit_quality.{k}.{field}"));
+                    }
+                }
+            }
+            continue;
+        }
         if key == "probing" {
             if let Some(probing) = value.as_table() {
                 for (k, _) in probing.iter() {
@@ -1179,6 +1265,7 @@ impl TryFrom<Config> for config::Config {
         let blokli = value.blokli.into();
         let strategy = value.strategy.into();
         let pix_strategy = value.pix_strategy.into();
+        let exit_quality = ExitQualityConfig::try_from(value.exit_quality)?;
         let refuel: RefuelConfig = value.refuel.into();
         if crate::balance::gas_level(refuel.target) == crate::balance::FundingLevel::Empty {
             return Err(config::Error::RefuelTargetTooLow);
@@ -1202,6 +1289,7 @@ impl TryFrom<Config> for config::Config {
                 .unwrap_or_else(|| crate::hopr::pix_config::DEFAULT_CURVY_ZK_DIR.into()),
             bootstrap,
             mode: gnosis_vpn_ipc::Mode::Normal,
+            exit_quality,
         })
     }
 }
@@ -2267,6 +2355,69 @@ pric_per_byte = "5 wxHOPR"
             .expect("valid TOML");
 
         assert_eq!(wrong_keys(&table), vec!["pix_strategy.pric_per_byte".to_string()]);
+    }
+
+    #[test]
+    fn exit_quality_keys_override_single_defaults() {
+        let cfg = parse(
+            r#####"
+version = 7
+
+[exit_quality]
+last_session_max_age = "1d"
+status_rtt_ms = { weight = 0.5 }
+exit_channels = { weight = 0.1, full_at = 12 }
+"#####,
+        );
+        let result: crate::config::Config = cfg.try_into().expect("should succeed");
+        let defaults = crate::exit_quality::ExitQualityConfig::default();
+        let quality = result.exit_quality;
+        assert_eq!(quality.last_session_max_age, Duration::from_secs(24 * 60 * 60));
+        assert_eq!(quality.status_rtt_ms.weight, 0.5);
+        assert_eq!(quality.status_rtt_ms.zero_at, defaults.status_rtt_ms.zero_at);
+        assert_eq!(quality.exit_channels.weight, 0.1);
+        assert_eq!(quality.exit_channels.full_at, 12.0);
+        assert_eq!(quality.path_value, defaults.path_value);
+    }
+
+    #[test]
+    fn exit_quality_with_a_flat_curve_fails_the_load() {
+        let cfg = parse(
+            r#####"
+version = 7
+
+[exit_quality]
+path_value = { zero_at = 0.5 }
+"#####,
+        );
+        let result: Result<crate::config::Config, _> = cfg.try_into();
+        assert!(
+            matches!(result, Err(crate::config::Error::InvalidExitQuality(_))),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn exit_quality_typos_are_reported() {
+        let table = r#####"
+version = 7
+
+[exit_quality]
+status_rtt = { weight = 0.5 }
+path_value = { wieght = 0.5 }
+"#####
+            .parse::<toml::Table>()
+            .expect("valid TOML");
+
+        let mut wrong = wrong_keys(&table);
+        wrong.sort();
+        assert_eq!(
+            wrong,
+            vec![
+                "exit_quality.path_value.wieght".to_string(),
+                "exit_quality.status_rtt".to_string()
+            ]
+        );
     }
 
     #[test]

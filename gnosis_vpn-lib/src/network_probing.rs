@@ -580,6 +580,7 @@ mod tests {
             return_count: 3,
             return_best_relays: Vec::new(),
             return_best_value: 1.0,
+            exit_channels: 0,
         };
         assert!(walk_is_ready(&walk(secs(10), 0.95), now));
         assert!(

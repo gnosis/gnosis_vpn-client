@@ -2,7 +2,7 @@
 use bytesize::ByteSize;
 use gnosis_vpn_ipc as ipc;
 
-const LEGEND: &str = "Destinations (marker: * connection, + probed, - check failed; path: % of the best exit)";
+const LEGEND: &str = "Destinations, best first (marker: * connection, + probed, - check failed; quality: 0-100)";
 /// The longest source word plus its comma, so the columns after it line up.
 const SOURCE_COLUMN: usize = "overwritten,".len();
 
@@ -143,15 +143,15 @@ fn destination_line(
         .unwrap_or("--".to_string());
     let source = format!("{},", source_word(dest.source));
     let route = format!("{},", route_word(rh));
-    let path = rh
-        .and_then(|rh| rh.percent_of_best)
-        .map(|p| format!("{p}%"))
+    let quality = rh
+        .and_then(|rh| rh.quality.as_ref())
+        .map(|q| q.score.to_string())
         .unwrap_or("--".to_string());
     let version = exit_version(probe, quick);
-    // The comma rides on the route word so the padding lines up the path after it.
+    // The comma rides on the route word so the padding lines up the quality after it.
     let route_column = route_width + 1;
     format!(
-        "{marker} {id:<id_width$} {source:<SOURCE_COLUMN$} country: {country}, {route:<route_column$} {path:>4} path, {version}",
+        "{marker} {id:<id_width$} {source:<SOURCE_COLUMN$} country: {country}, {route:<route_column$} {quality:>3} quality, {version}",
         id = dest.id.as_str(),
     )
 }
@@ -211,8 +211,8 @@ pub fn destination_details(status: &ipc::Status, dest_state: &ipc::DestinationSt
     match &dest_state.route_health {
         Some(rh) => {
             out.push_str(&format!("Route health: {rh}\n"));
-            if let Some(percent) = rh.percent_of_best {
-                out.push_str(&format!("Path: {percent}% of the best exit\n"));
+            if let Some(quality) = &rh.quality {
+                out.push_str(&format!("Quality: {quality}\n"));
             }
             if let Some(quick) = &rh.quick_probe {
                 out.push_str(&format!("Quick check: {quick}\n"));
@@ -281,7 +281,15 @@ mod tests {
                 },
                 last_error: None,
                 walked_at: None,
-                percent_of_best: Some(100),
+                quality: Some(ipc::ExitQuality {
+                    score: 72,
+                    confidence: 36,
+                    components: ipc::QualityComponents {
+                        path: 100,
+                        status_rtt: None,
+                        last_session: None,
+                    },
+                }),
                 quick_probe: None,
             }),
         }
@@ -364,11 +372,11 @@ mod tests {
             .collect();
         assert_eq!(lines.len(), 2, "{out}");
         assert!(
-            lines[0].starts_with("* berlin            discovered,  country: DE, routable, 100% path, v0.9.2 ("),
+            lines[0].starts_with("* berlin            discovered,  country: DE, routable,  72 quality, v0.9.2 ("),
             "{out}"
         );
         assert!(
-            lines[1].starts_with("- frankfurt-long-id discovered,  country: DE, routable, 100% path, failed ("),
+            lines[1].starts_with("- frankfurt-long-id discovered,  country: DE, routable,  72 quality, failed ("),
             "{out}"
         );
         assert!(lines.iter().all(|l| l.ends_with(" ago)")), "{out}");

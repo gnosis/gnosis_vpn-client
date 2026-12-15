@@ -373,3 +373,32 @@ path    = { hops = 1 }
 # order_validity = "30m"
 # bound on a single request to api.cow.fi (Blokli requests use blokli.request_timeout); default: 20s
 # request_timeout = "20s"
+
+###
+## exit_quality section - how each exit's 0-100 quality score is computed
+##
+## score = weighted mean of the curves below; weights are normalised by their sum.
+## Each curve maps its input linearly from 0 at zero_at to 1 at full_at (zero_at above full_at means
+## lower is better). A missing or stale input counts as `missing`. Only exits that can still connect
+## (routable, probing, ready) get a score. A weight of 0 keeps the input in the logs only.
+## Every key is optional and overrides one default.
+
+# [exit_quality]
+# quick-probe inputs (status_rtt_ms, free_slots_share, load_per_core) older than this count as missing; default: 5m
+# quick_probe_max_age = "5m"
+# last-session inputs older than this count as missing; default: 7d
+# last_session_max_age = "7d"
+# the weaker of the forward and return path values; default below
+# path_value = { weight = 0.36, zero_at = 0.1, full_at = 0.5, missing = 0.0 }
+# quick-probe round trip to the exit's status endpoint
+# status_rtt_ms = { weight = 0.24, zero_at = 300, full_at = 150, missing = 0.25 }
+# the last session's throughput over its busy intervals only
+# last_session_mib_per_sec = { weight = 0.40, zero_at = 0.5, full_at = 1.1, missing = 0.75 }
+# free slots as a share of the exit's total
+# free_slots_share = { weight = 0.0, zero_at = 0.0, full_at = 0.5, missing = 0.5 }
+# the exit's one-minute load average per core
+# load_per_core = { weight = 0.0, zero_at = 1.0, full_at = 0.25, missing = 0.5 }
+# the exit's open incoming channels on chain
+# exit_channels = { weight = 0.0, zero_at = 5, full_at = 10, missing = 0.5 }
+# seconds the last session spent waiting for data during demand
+# last_session_stall_secs = { weight = 0.0, zero_at = 30, full_at = 0, missing = 0.5 }

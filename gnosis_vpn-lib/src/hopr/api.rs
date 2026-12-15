@@ -6,7 +6,10 @@ use edgli::{
     hopr_lib::{
         HopRouting, HoprSessionClientConfig,
         api::{
-            chain::{AccountSelector, ChainKeyOperations, ChainPathResolver, ChainReadAccountOperations, ChainValues},
+            chain::{
+                AccountSelector, ChainKeyOperations, ChainPathResolver, ChainReadAccountOperations,
+                ChainReadChannelOperations, ChainValues, ChannelSelector,
+            },
             graph::NetworkGraphView,
             node::{HasChainApi, PacketTransport},
             types::{
@@ -640,6 +643,7 @@ impl Hopr {
             tracing::debug!(%dest, "destination has no packet key on chain - not routable");
             return Ok(RouteWalk::NotAnnounced { walked_at: now });
         };
+        let exit_channels = self.exit_channels(dest)?;
         // hopr-lib resolves a 0-hop route directly, off the graph, so it needs no channel; the probe tests reachability.
         if routing.hop_count() == 0 {
             return Ok(RouteWalk::Paths {
@@ -651,6 +655,7 @@ impl Hopr {
                 return_count: 1,
                 return_best_relays: Vec::new(),
                 return_best_value: 1.0,
+                exit_channels,
             });
         }
         let graph = self.edgli.graph();
@@ -712,7 +717,20 @@ impl Hopr {
             return_count: wire_count(back.count),
             return_best_relays: back.best_relays.iter().map(wire::address).collect(),
             return_best_value: back.best_value,
+            exit_channels,
         })
+    }
+
+    /// Blocks like [`Self::walk_route`], whose blocking thread it runs on.
+    fn exit_channels(&self, exit: Address) -> Result<u32, HoprError> {
+        let channels = self
+            .edgli
+            .chain_api()
+            .stream_channels(ChannelSelector::default().with_destination(exit))
+            .map_err(|e| HoprError::HoprLib(HoprLibError::GeneralError(e.to_string())))?;
+        let channels: Vec<_> = tokio::runtime::Handle::current().block_on(channels.collect());
+        let open = channels.iter().filter(|ch| ch.status == ChannelStatus::Open).count();
+        Ok(wire_count(open))
     }
 
     #[tracing::instrument(skip(self), level = "debug", ret, err)]

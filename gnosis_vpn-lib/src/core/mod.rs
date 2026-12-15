@@ -26,6 +26,7 @@ use crate::connection;
 use crate::connection::destination::{self, Address, Destination, ExitKey, HopRouting};
 use crate::connection::up::StallVerdict;
 use crate::event::{CoreToWorker, RequestToRoot, ResponseFromRoot, RunnerToRoot, WorkerToCore};
+use crate::exit_quality::{self, QualityInputs};
 use crate::geoip::{self, GeoIp};
 use crate::hopr::types::SessionClientMetadata;
 use crate::hopr::{self, Hopr, HoprError, config as hopr_config, identity};
@@ -33,7 +34,7 @@ use crate::network_probing::{self, Activity, NetworkProbing, Plan};
 use crate::peer::Peer;
 use crate::probe::{self, OpenRetries, Probe};
 use crate::recent_exits::{RecentExits, SessionSummary};
-use crate::route_health::{self, RouteHealth};
+use crate::route_health::RouteHealth;
 use crate::worker_params::{self, WorkerParams};
 use crate::{balance, foreign_vpn, log_output, wire, wireguard};
 
@@ -122,6 +123,8 @@ pub struct Core {
     root_idle_hold: bool,
     network_probing: NetworkProbing,
     recent_exits: RecentExits,
+    /// The last logged score per exit, to log only changes.
+    logged_qualities: HashMap<ExitKey, ipc::ExitQuality>,
     /// The last plan, for status and to log only changes.
     probing_plan: Option<Plan>,
 
@@ -314,6 +317,7 @@ impl Core {
         let geoip = GeoIp::open(&config.geoip_db)?;
         let cancel_on_shutdown = CancellationToken::new();
         let recent_exits = RecentExits::load(&worker_params.network_data_dir()).await;
+        config.exit_quality.log();
         let mut route_healths = HashMap::new();
         for (key, dest) in config.destinations.iter() {
             route_healths.insert(
@@ -354,6 +358,7 @@ impl Core {
             root_idle_hold: false,
             network_probing: NetworkProbing::new(),
             recent_exits,
+            logged_qualities: HashMap::new(),
             probing_plan: None,
 
             // user provided data
@@ -484,6 +489,7 @@ impl Core {
                     self.sync_discovery_holds(&results_sender);
                     self.sync_root_idle_hold().await;
                     self.sync_recent_exits().await;
+                    self.sync_exit_quality_log();
                     self.sync_network_probing();
                     self.sync_pix_deposit_hold();
                     self.sync_refuel_reach();
@@ -498,6 +504,7 @@ impl Core {
                     self.sync_discovery_holds(&results_sender);
                     self.sync_root_idle_hold().await;
                     self.sync_recent_exits().await;
+                    self.sync_exit_quality_log();
                     self.sync_network_probing();
                     self.sync_pix_deposit_hold();
                     self.sync_refuel_reach();
@@ -689,6 +696,7 @@ impl Core {
                                             route_health: phase,
                                         }));
                                     } else {
+                                        self.log_quality_at_connect(&dest);
                                         self.reset_connect_attempt(results_sender).await;
                                         let reply = match phase {
                                             ipc::RouteHealthState::Ready => ipc::ConnectResponse::Connecting {
@@ -3081,19 +3089,26 @@ impl Core {
                 phase: d.phase.1.clone(),
             })
             .collect();
+        let mut qualities: HashMap<ExitKey, ipc::ExitQuality> = self
+            .exit_qualities(SystemTime::now())
+            .into_iter()
+            .map(|(key, _, quality)| (key, quality))
+            .collect();
+        // One ranking for every reader: scored exits best first, then the rest by id.
         let mut vals = self.config.destinations.values().collect::<Vec<&Destination>>();
-        vals.sort_unstable_by(|a, b| a.connect_id.cmp(&b.connect_id));
-        // A connection keeps its tracker past discovery dropping the exit; it must not set the best.
-        let reported = vals.iter().filter_map(|v| self.route_healths.get(&v.key()));
-        let percents_of_best = route_health::percents_of_best(reported);
+        vals.sort_by(|a, b| {
+            let score_a = qualities.get(&a.key()).map(|q| q.score);
+            let score_b = qualities.get(&b.key()).map(|q| q.score);
+            score_b.cmp(&score_a).then_with(|| a.connect_id.cmp(&b.connect_id))
+        });
         let destinations = vals
             .into_iter()
             .map(|v| ipc::DestinationStatus {
                 destination: v.into(),
                 route_health: self.route_healths.get(&v.key()).map(|rh| {
                     rh.view(
-                        percents_of_best.get(&v.key()).copied(),
                         self.probes().find(|p| probe_is_current(p, v)),
+                        qualities.remove(&v.key()),
                     )
                 }),
             })
@@ -3233,6 +3248,55 @@ impl Core {
                 .map(Probe::key),
             recent: self.recent_exits.keys(),
         }
+    }
+
+    /// Scores of the configured exits in a phase that can still connect, best first.
+    fn exit_qualities(&self, now: SystemTime) -> Vec<(ExitKey, QualityInputs, ipc::ExitQuality)> {
+        let mut scored: Vec<_> = self
+            .config
+            .destinations
+            .values()
+            .filter_map(|dest| {
+                let rh = self.route_healths.get(&dest.key())?;
+                let phase = rh.phase(self.probes().find(|p| probe_is_current(p, dest)));
+                if !phase.has_quality() {
+                    return None;
+                }
+                let last_session = self.recent_exits.last_session(dest.key());
+                let inputs = rh.quality_inputs(&self.config.exit_quality, last_session, now)?;
+                let quality = exit_quality::score(&self.config.exit_quality, &inputs);
+                Some((dest.key(), inputs, quality))
+            })
+            .collect();
+        scored.sort_by_key(|(_, _, quality)| std::cmp::Reverse(quality.score));
+        scored
+    }
+
+    /// Debug lines only on change, so a field log shows each score's inputs without one line per status.
+    fn sync_exit_quality_log(&mut self) {
+        let scored = self.exit_qualities(SystemTime::now());
+        let mut logged = HashMap::with_capacity(scored.len());
+        for (key, inputs, quality) in scored {
+            if self.logged_qualities.get(&key) != Some(&quality) {
+                exit_quality::log_changed(&key, &inputs, &quality);
+            }
+            logged.insert(key, quality);
+        }
+        self.logged_qualities = logged;
+    }
+
+    fn log_quality_at_connect(&self, dest: &Destination) {
+        let scored = self.exit_qualities(SystemTime::now());
+        let Some(rank) = scored.iter().position(|(key, _, _)| *key == dest.key()) else {
+            tracing::info!(exit = %dest.key(), "exit quality at connect - not scored in its current phase");
+            return;
+        };
+        let (key, inputs, quality) = &scored[rank];
+        let best_other = scored
+            .iter()
+            .find(|(other, _, _)| other != key)
+            .map(|(_, _, q)| q.score);
+        exit_quality::log_at_connect(key, inputs, quality, rank + 1, scored.len(), best_other);
     }
 
     /// Saved after the event that changed it; a connect is recorded on Connected, so failed attempts stay out.

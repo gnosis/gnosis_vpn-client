@@ -96,19 +96,19 @@ impl SystemTestWorkflow {
             "destinations ready to be used",
         );
 
-        let mut readiness_report = ReportTable::new("destination", &["% of best"]);
+        let mut readiness_report = ReportTable::new("destination", &["quality"]);
         for ranked in readiness.ready() {
             readiness_report.add_row(
                 ranked.destination.id.to_string(),
                 RowStatus::Ready,
-                vec![ranked.percent_of_best.to_string()],
+                vec![ranked.quality.to_string()],
             );
         }
         for destination in readiness.not_ready() {
             readiness_report.add_row(destination.id.to_string(), RowStatus::NotReady, vec!["-".to_string()]);
         }
         info!("\n\n{}", readiness_report.render());
-        summary.add_section("Exit ranking (path value, % of best)", readiness_report.render());
+        summary.add_section("Exit ranking (quality 0-100)", readiness_report.render());
 
         summary.begin(Step::ProbeExits);
         let destination = self.select_best_probed(readiness.ready(), summary).await?;

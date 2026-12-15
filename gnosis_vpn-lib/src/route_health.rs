@@ -1,11 +1,12 @@
 //! Per-destination routability from Core's graph walks; exit health lives in [`crate::probe`].
-use std::collections::HashMap;
 use std::time::SystemTime;
 
-pub use gnosis_vpn_ipc::{QuickProbeCheck, QuickProbeState, RouteHealthState, RouteHealthView};
+pub use gnosis_vpn_ipc::{ExitQuality, QuickProbeCheck, QuickProbeState, RouteHealthState, RouteHealthView};
 
 use crate::connection::destination::{Destination, ExitKey, HopRouting};
+use crate::exit_quality::{ExitQualityConfig, QualityInputs};
 use crate::probe::{Probe, QuickProbeOutcome};
+use crate::recent_exits::SessionSummary;
 
 /// The last graph walk for an exit; planner internals, kept off the wire.
 #[derive(Clone, Debug, PartialEq)]
@@ -30,6 +31,8 @@ pub enum RouteWalk {
         return_count: u32,
         return_best_relays: Vec<gnosis_vpn_ipc::Address>,
         return_best_value: f64,
+        /// The exit's open incoming channels on chain; logged for calibration, scored only if configured.
+        exit_channels: u32,
     },
 }
 
@@ -65,14 +68,37 @@ impl RouteHealth {
         }
     }
 
-    pub(crate) fn view(&self, percent_of_best: Option<u8>, probe: Option<&Probe>) -> RouteHealthView {
+    pub(crate) fn view(&self, probe: Option<&Probe>, quality: Option<ExitQuality>) -> RouteHealthView {
+        let state = self.phase(probe);
         RouteHealthView {
-            state: self.phase(probe),
+            quality: quality.filter(|_| state.has_quality()),
+            state,
             last_error: self.last_error().map(str::to_owned),
             walked_at: self.last_walk.as_ref().map(RouteWalk::walked_at),
-            percent_of_best,
             quick_probe: self.quick_probe().cloned(),
         }
+    }
+
+    /// None without a walked path, which every score starts from.
+    pub(crate) fn quality_inputs(
+        &self,
+        config: &ExitQualityConfig,
+        last_session: Option<&SessionSummary>,
+        now: SystemTime,
+    ) -> Option<QualityInputs> {
+        let path_value = self.path_value()?;
+        let exit_channels = match self.last_walk {
+            Some(RouteWalk::Paths { exit_channels, .. }) => Some(exit_channels),
+            _ => None,
+        };
+        Some(QualityInputs::gather(
+            config,
+            path_value,
+            exit_channels,
+            self.quick_probe(),
+            last_session,
+            now,
+        ))
     }
 
     /// The first phase the exit fails decides; `probe` is this exit's probe session, if any.
@@ -194,22 +220,6 @@ impl RouteHealth {
     }
 }
 
-/// Share of the best exit's value: path values multiply over edges, so a shared first link cancels out.
-pub(crate) fn percents_of_best<'a>(healths: impl IntoIterator<Item = &'a RouteHealth>) -> HashMap<ExitKey, u8> {
-    let values = healths
-        .into_iter()
-        .filter_map(|health| health.path_value().map(|value| (health.key, value)))
-        .collect::<Vec<_>>();
-    let best = values.iter().map(|(_, value)| *value).fold(0.0, f64::max);
-    if best <= 0.0 {
-        return HashMap::new();
-    }
-    values
-        .into_iter()
-        .map(|(key, value)| (key, (value / best * 100.0).round() as u8))
-        .collect()
-}
-
 fn is_allowed(routing: &HopRouting, allow_insecure: bool, allow_experimental: bool) -> bool {
     let hops = routing.hop_count();
     let insecure_without_optin = hops == 0 && !allow_insecure;
@@ -271,6 +281,7 @@ mod tests {
             return_count: 2,
             return_best_relays: vec![gnosis_vpn_ipc::Address::new([3u8; 20])],
             return_best_value: 0.5,
+            exit_channels: 7,
         }
     }
 
@@ -477,83 +488,49 @@ mod tests {
         assert!(matches!(back, QuickProbeState::Checked(check) if check.api_version == Some(ApiVersion::new(1))));
     }
 
-    fn graded(values: &[(u8, f64, f64)]) -> HashMap<ExitKey, RouteHealth> {
-        values
-            .iter()
-            .map(|(id, forward, back)| {
-                let mut rh = RouteHealth::new(&destination(1), false, false);
-                rh.key.address = Address::from([*id; 20]);
-                rh.apply_walk(RouteWalk::Paths {
-                    walked_at: SystemTime::now(),
-                    count: 1,
-                    distinct_first_relays: 1,
-                    best_relays: Vec::new(),
-                    best_value: *forward,
-                    return_count: 1,
-                    return_best_relays: Vec::new(),
-                    return_best_value: *back,
-                });
-                (rh.key, rh)
-            })
-            .collect()
-    }
-
-    fn percent_of(healths: &HashMap<ExitKey, RouteHealth>, id: u8) -> Option<u8> {
-        let key = healths.keys().find(|key| key.address == Address::from([id; 20]))?;
-        percents_of_best(healths.values()).get(key).copied()
+    fn inputs(rh: &RouteHealth, now: SystemTime) -> Option<QualityInputs> {
+        rh.quality_inputs(&ExitQualityConfig::default(), None, now)
     }
 
     #[test]
-    fn the_top_exit_is_100_however_weak_the_network() {
-        let healths = graded(&[(1, 0.05, 0.05), (2, 0.04, 0.9)]);
-        assert_eq!(percent_of(&healths, 1), Some(100));
-        assert_eq!(percent_of(&healths, 2), Some(80), "the weaker leg decides");
+    fn the_weaker_leg_sets_the_path_value_and_the_walk_brings_the_exit_channels() {
+        let now = SystemTime::now();
+        let mut rh = RouteHealth::new(&destination(1), false, false);
+        rh.apply_walk(walk_with_paths(now));
+        let found = inputs(&rh, now).expect("a walked path");
+        assert_eq!(found.path_value, 0.5);
+        assert_eq!(found.exit_channels, Some(7));
     }
 
     #[test]
-    fn percents_are_shares_of_the_best_value() {
-        let healths = graded(&[(1, 0.8, 0.9), (2, 0.6, 1.0), (3, 0.004, 1.0)]);
-        assert_eq!(percent_of(&healths, 1), Some(100));
-        assert_eq!(percent_of(&healths, 2), Some(75));
-        assert_eq!(percent_of(&healths, 3), Some(1));
+    fn a_quick_probe_feeds_the_score_until_it_is_stale() {
+        let now = SystemTime::now();
+        let mut rh = RouteHealth::new(&destination(1), false, false);
+        rh.apply_walk(walk_with_paths(now));
+        rh.apply_quick_probe(&Ok(outcome(&["v1"])), now);
+        assert_eq!(inputs(&rh, now).expect("walked").status_rtt_ms, Some(120.0));
+        assert_eq!(inputs(&rh, now).expect("walked").free_slots_share, Some(0.9));
+        let later = now + Duration::from_secs(6 * 60);
+        assert_eq!(inputs(&rh, later).expect("walked").status_rtt_ms, None);
     }
 
     #[test]
-    fn a_shared_link_moving_changes_no_percent() {
-        let values = [(1, 0.9, 0.8), (2, 0.6, 0.7), (3, 0.35, 0.9), (4, 0.1, 0.5)];
-        let before = graded(&values);
-        let scaled = values.map(|(id, forward, back)| (id, forward * 0.3, back * 0.3));
-        let after = graded(&scaled);
-        for id in 1..=4 {
-            assert_eq!(percent_of(&before, id), percent_of(&after, id), "exit {id}");
-        }
+    fn exits_without_a_path_have_no_inputs() {
+        let mut rh = RouteHealth::new(&destination(1), false, false);
+        assert_eq!(inputs(&rh, SystemTime::now()), None);
+        rh.apply_walk(no_path(3, 0));
+        assert_eq!(inputs(&rh, SystemTime::now()), None);
     }
 
     #[test]
-    fn exits_without_paths_get_no_percent() {
-        let mut healths = graded(&[(1, 0.8, 0.8)]);
-        let mut no_route = RouteHealth::new(&destination(1), false, false);
-        no_route.key.address = Address::from([2u8; 20]);
-        no_route.apply_walk(no_path(3, 0));
-        healths.insert(no_route.key, no_route);
-        let mut unwalked = RouteHealth::new(&destination(1), false, false);
-        unwalked.key.address = Address::from([3u8; 20]);
-        healths.insert(unwalked.key, unwalked);
-
-        assert_eq!(percent_of(&healths, 1), Some(100));
-        assert_eq!(percent_of(&healths, 2), None);
-        assert_eq!(percent_of(&healths, 3), None);
-    }
-
-    #[test]
-    fn a_not_allowed_exit_neither_gets_a_percent_nor_sets_the_best() {
-        let mut healths = graded(&[(1, 0.5, 0.5)]);
+    fn only_phases_that_can_connect_carry_a_quality() {
+        let now = SystemTime::now();
         let mut not_allowed = RouteHealth::new(&destination(0), false, false);
-        not_allowed.key.address = Address::from([2u8; 20]);
-        not_allowed.apply_walk(walk_with_paths(SystemTime::now()));
-        healths.insert(not_allowed.key, not_allowed);
-
-        assert_eq!(percent_of(&healths, 1), Some(100));
-        assert_eq!(percent_of(&healths, 2), None);
+        not_allowed.apply_walk(walk_with_paths(now));
+        let quality = crate::exit_quality::score(&ExitQualityConfig::default(), &QualityInputs::default());
+        assert_eq!(not_allowed.view(None, Some(quality.clone())).quality, None);
+        let mut routable = RouteHealth::new(&destination(1), false, false);
+        routable.apply_walk(walk_with_paths(now));
+        assert_eq!(routable.view(None, Some(quality.clone())).quality, Some(quality));
     }
 }

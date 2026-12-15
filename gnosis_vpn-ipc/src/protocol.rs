@@ -13,7 +13,7 @@ use crate::values::{
 };
 
 /// Bumped on every incompatible wire change; the service refuses requests of any other version.
-pub const PROTOCOL_VERSION: u32 = 10;
+pub const PROTOCOL_VERSION: u32 = 11;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Envelope {
@@ -556,8 +556,8 @@ pub struct RouteHealthView {
     /// None before the first graph walk, which tells "checking" apart from "no route".
     #[serde(with = "unix_ms::option")]
     pub walked_at: Option<SystemTime>,
-    /// This exit's path value as a share of the best exit's right now, 0–100; None while it has no route.
-    pub percent_of_best: Option<u8>,
+    /// Some exactly while `state` can still lead to a connect; see [`RouteHealthState::has_quality`].
+    pub quality: Option<ExitQuality>,
     /// Informational only; connecting needs a probe session.
     pub quick_probe: Option<QuickProbeState>,
 }
@@ -589,6 +589,32 @@ impl RouteHealthState {
     pub fn has_route(&self) -> bool {
         !matches!(self, RouteHealthState::NotAllowed | RouteHealthState::NoRoute)
     }
+
+    /// The phases that can still lead to a connect; every other phase is a gate and gets no score.
+    pub fn has_quality(&self) -> bool {
+        matches!(
+            self,
+            RouteHealthState::Routable | RouteHealthState::Probing | RouteHealthState::Ready
+        )
+    }
+}
+
+/// How well a session through this exit is expected to go, on an absolute scale.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ExitQuality {
+    /// 0–100; missing components count as a fixed prior, so scores compare across exits.
+    pub score: u8,
+    /// 0–100: the share of the score's weight that was measured rather than assumed.
+    pub confidence: u8,
+    pub components: QualityComponents,
+}
+
+/// Each component on its own 0–100 curve; None means not measured.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct QualityComponents {
+    pub path: u8,
+    pub status_rtt: Option<u8>,
+    pub last_session: Option<u8>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

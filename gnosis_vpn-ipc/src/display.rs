@@ -530,6 +530,22 @@ impl Display for RouteHealthView {
     }
 }
 
+/// Unmeasured components show as "--", since the score used their prior.
+impl Display for ExitQuality {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        let part = |value: Option<u8>| value.map_or("--".to_string(), |v| v.to_string());
+        write!(
+            f,
+            "{} ({}% measured; path {}, status rtt {}, last session {})",
+            self.score,
+            self.confidence,
+            self.components.path,
+            part(self.components.status_rtt),
+            part(self.components.last_session)
+        )
+    }
+}
+
 impl Display for RouteHealthState {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {

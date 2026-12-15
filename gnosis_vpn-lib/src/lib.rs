@@ -8,6 +8,7 @@ pub mod connection;
 pub mod core;
 pub mod dirs;
 pub mod event;
+pub mod exit_quality;
 pub mod foreign_vpn;
 pub mod geoip;
 pub mod hopr;
