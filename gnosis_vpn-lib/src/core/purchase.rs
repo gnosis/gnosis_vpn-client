@@ -29,6 +29,8 @@ enum State {
     /// Set after a failed or expired attempt; a fill does not wait.
     CoolingDown {
         since: Instant,
+        /// Failed while the Safe deployment ran, most likely by losing the nonce to it.
+        beside_deployment: bool,
     },
 }
 
@@ -48,8 +50,6 @@ pub(super) struct Purchase {
 pub(super) struct Attempt {
     pub(super) number: u64,
     pub(super) cancel: CancellationToken,
-    /// No purchase may run, but what the store holds is still taken back.
-    pub(super) reclaim_only: bool,
 }
 
 impl Purchase {
@@ -77,17 +77,17 @@ impl Purchase {
     }
 
     /// An attempt starts at the xDAI line, or for a look at what the store holds.
-    fn start(&mut self, at_line: bool, may_buy: bool, cooldown: Duration, now: Instant) -> Option<Attempt> {
+    fn start(&mut self, at_line: bool, cooldown: Duration, now: Instant) -> Option<Attempt> {
         let look_due = self.watching
             && self
                 .last_look
                 .is_none_or(|at| now.saturating_duration_since(at) >= LOOK_INTERVAL);
         match self.state {
             State::InFlight { .. } => return None,
-            State::CoolingDown { since } if now.saturating_duration_since(since) < cooldown => return None,
+            State::CoolingDown { since, .. } if now.saturating_duration_since(since) < cooldown => return None,
             State::Idle | State::CoolingDown { .. } => {}
         }
-        if !look_due && !(may_buy && at_line) {
+        if !look_due && !at_line {
             return None;
         }
         self.attempts += 1;
@@ -99,7 +99,6 @@ impl Purchase {
         Some(Attempt {
             number: self.attempts,
             cancel: self.cancel.clone(),
-            reclaim_only: !may_buy,
         })
     }
 
@@ -123,6 +122,7 @@ impl Purchase {
         attempt: u64,
         res: &Result<cowswap::BuyOutcome, runner::Error>,
         watching: bool,
+        beside_deployment: bool,
         now: Instant,
     ) -> bool {
         if !matches!(self.state, State::InFlight { attempt: running, .. } if running == attempt) {
@@ -137,7 +137,10 @@ impl Purchase {
             }
             Err(err) => {
                 self.issue = Some(startup_issue::failed(self.issue.as_ref(), err));
-                State::CoolingDown { since: now }
+                State::CoolingDown {
+                    since: now,
+                    beside_deployment,
+                }
             }
         };
         true
@@ -156,8 +159,15 @@ impl Purchase {
         true
     }
 
-    fn end_cooldown(&mut self) {
-        if matches!(self.state, State::CoolingDown { .. }) {
+    /// Only a failure beside the deployment is cut short; any other keeps its full cooldown.
+    fn end_cooldown_beside_deployment(&mut self) {
+        if matches!(
+            self.state,
+            State::CoolingDown {
+                beside_deployment: true,
+                ..
+            }
+        ) {
             self.state = State::Idle;
             self.last_look = None;
         }
@@ -174,19 +184,17 @@ impl Core {
         if !cfg.enabled {
             return;
         }
-        // A starting node's Safe is only cached until the chain confirms it; the wxHOPR waits for that.
-        let may_buy = self.refuel_safe.is_some() || matches!(self.phase, Phase::CheckingSafe { .. });
+        // A starting node's Safe is only cached until the chain confirms it, and its own transactions would race the reclaim's.
+        let safe_known = self.refuel_safe.is_some() || matches!(self.phase, Phase::CheckingSafe { .. });
+        if !safe_known {
+            return;
+        }
         let at_line = node_xdai >= cfg.trigger_above;
-        let Some(attempt) = self.purchase.start(at_line, may_buy, cfg.cooldown, Instant::now()) else {
+        let Some(attempt) = self.purchase.start(at_line, cfg.cooldown, Instant::now()) else {
             return;
         };
         // An attempt's transactions would race the sweep for the same nonce, and its forward for the same wxHOPR.
         self.stop_node_wxhopr_sweep();
-        if attempt.reclaim_only {
-            tracing::info!("checking for an expired wxHOPR order to take back");
-            self.spawn_reclaim_buy_orders_runner(attempt, results_sender);
-            return;
-        }
         if at_line {
             tracing::info!(%node_xdai, "buying wxHOPR with the node's spare xDAI");
         } else {
@@ -223,7 +231,11 @@ impl Core {
         watching: bool,
         results_sender: &mpsc::Sender<Results>,
     ) {
-        if !self.purchase.finished(attempt, &res, watching, Instant::now()) {
+        let beside_deployment = matches!(self.phase, Phase::DeployingSafe { .. });
+        if !self
+            .purchase
+            .finished(attempt, &res, watching, beside_deployment, Instant::now())
+        {
             tracing::debug!(?res, "ignoring result of a cancelled wxHOPR purchase");
             return;
         }
@@ -244,7 +256,7 @@ impl Core {
 
     /// A finish that lost the nonce to the Safe deployment is retried now, not after the cooldown.
     pub(super) fn retry_buy_after_deployment(&mut self) {
-        self.purchase.end_cooldown();
+        self.purchase.end_cooldown_beside_deployment();
     }
 
     fn spawn_buy_runner(
@@ -269,23 +281,6 @@ impl Core {
                     blokli_timeout,
                     cfg,
                     safe_address,
-                    attempt.number,
-                    results_sender,
-                ))
-                .await
-        });
-    }
-
-    fn spawn_reclaim_buy_orders_runner(&self, attempt: Attempt, results_sender: &mpsc::Sender<Results>) {
-        let worker_params = self.worker_params.clone();
-        let blokli_timeout = self.config.blokli.request_timeout;
-        let results_sender = results_sender.clone();
-        tokio::spawn(async move {
-            attempt
-                .cancel
-                .run_until_cancelled(runner::reclaim_buy_orders(
-                    worker_params,
-                    blokli_timeout,
                     attempt.number,
                     results_sender,
                 ))
@@ -352,16 +347,13 @@ mod tests {
     }
 
     #[test]
-    fn a_purchase_starts_at_the_line_and_only_where_one_may_run() {
+    fn a_purchase_starts_at_the_line_and_one_at_a_time() {
         let now = Instant::now();
         let mut purchase = settled();
 
-        assert!(purchase.start(false, true, COOLDOWN, now).is_none());
-        assert!(purchase.start(true, false, COOLDOWN, now).is_none());
-
-        let attempt = purchase.start(true, true, COOLDOWN, now).expect("starts at the line");
-        assert!(!attempt.reclaim_only);
-        assert!(purchase.start(true, true, COOLDOWN, now).is_none());
+        assert!(purchase.start(false, COOLDOWN, now).is_none());
+        purchase.start(true, COOLDOWN, now).expect("starts at the line");
+        assert!(purchase.start(true, COOLDOWN, now).is_none());
     }
 
     #[test]
@@ -369,67 +361,79 @@ mod tests {
         let now = Instant::now();
         let mut purchase = Purchase::new(CancellationToken::new());
 
-        let attempt = purchase.start(false, true, COOLDOWN, now).expect("first look");
-        assert!(purchase.finished(attempt.number, &Ok(cowswap::BuyOutcome::NothingToSwap), false, now));
-        assert!(purchase.start(false, true, COOLDOWN, now + LOOK_INTERVAL).is_none());
+        let attempt = purchase.start(false, COOLDOWN, now).expect("first look");
+        assert!(purchase.finished(
+            attempt.number,
+            &Ok(cowswap::BuyOutcome::NothingToSwap),
+            false,
+            false,
+            now
+        ));
+        assert!(purchase.start(false, COOLDOWN, now + LOOK_INTERVAL).is_none());
     }
 
     #[test]
     fn a_stored_order_is_looked_at_every_interval_until_the_store_is_empty() {
         let now = Instant::now();
         let mut purchase = settled();
-        let attempt = purchase.start(true, true, COOLDOWN, now).expect("starts");
-        assert!(purchase.finished(attempt.number, &Ok(cowswap::BuyOutcome::NothingToSwap), true, now));
+        let attempt = purchase.start(true, COOLDOWN, now).expect("starts");
+        assert!(purchase.finished(
+            attempt.number,
+            &Ok(cowswap::BuyOutcome::NothingToSwap),
+            true,
+            false,
+            now
+        ));
 
-        assert!(purchase.start(false, true, COOLDOWN, now + LOOK_INTERVAL / 2).is_none());
-        let look = purchase
-            .start(false, true, COOLDOWN, now + LOOK_INTERVAL)
-            .expect("look");
-        assert!(purchase.finished(look.number, &Ok(cowswap::BuyOutcome::NothingToSwap), false, now));
-        assert!(purchase.start(false, true, COOLDOWN, now + LOOK_INTERVAL * 3).is_none());
-    }
-
-    #[test]
-    fn a_stored_order_is_taken_back_where_no_purchase_may_run() {
-        let now = Instant::now();
-        let mut purchase = Purchase::new(CancellationToken::new());
-
-        let attempt = purchase.start(true, false, COOLDOWN, now).expect("look");
-        assert!(attempt.reclaim_only);
+        assert!(purchase.start(false, COOLDOWN, now + LOOK_INTERVAL / 2).is_none());
+        let look = purchase.start(false, COOLDOWN, now + LOOK_INTERVAL).expect("look");
+        assert!(purchase.finished(look.number, &Ok(cowswap::BuyOutcome::NothingToSwap), false, false, now));
+        assert!(purchase.start(false, COOLDOWN, now + LOOK_INTERVAL * 3).is_none());
     }
 
     #[test]
     fn a_failed_attempt_cools_down_and_keeps_its_issue_until_one_succeeds() {
         let now = Instant::now();
         let mut purchase = settled();
-        let attempt = purchase.start(true, true, COOLDOWN, now).expect("starts");
+        let attempt = purchase.start(true, COOLDOWN, now).expect("starts");
 
-        assert!(purchase.finished(attempt.number, &failure(), true, now));
+        assert!(purchase.finished(attempt.number, &failure(), true, false, now));
         assert!(purchase.issue().is_some());
-        assert!(purchase.start(true, true, COOLDOWN, now + COOLDOWN / 2).is_none());
+        assert!(purchase.start(true, COOLDOWN, now + COOLDOWN / 2).is_none());
 
-        let retry = purchase.start(false, true, COOLDOWN, now + COOLDOWN).expect("retries");
+        let retry = purchase.start(false, COOLDOWN, now + COOLDOWN).expect("retries");
         assert!(purchase.issue().is_some());
-        assert!(purchase.finished(retry.number, &Ok(cowswap::BuyOutcome::NothingToSwap), false, now));
+        assert!(purchase.finished(retry.number, &Ok(cowswap::BuyOutcome::NothingToSwap), false, false, now));
         assert!(purchase.issue().is_none());
     }
 
     #[test]
-    fn an_ended_cooldown_looks_again_at_once() {
+    fn a_cooldown_beside_the_deployment_ends_with_it_and_looks_again_at_once() {
         let now = Instant::now();
         let mut purchase = settled();
-        let attempt = purchase.start(true, true, COOLDOWN, now).expect("starts");
-        assert!(purchase.finished(attempt.number, &failure(), true, now));
+        let attempt = purchase.start(true, COOLDOWN, now).expect("starts");
+        assert!(purchase.finished(attempt.number, &failure(), true, true, now));
 
-        purchase.end_cooldown();
-        assert!(purchase.start(false, true, COOLDOWN, now).is_some());
+        purchase.end_cooldown_beside_deployment();
+        assert!(purchase.start(false, COOLDOWN, now).is_some());
+    }
+
+    #[test]
+    fn a_failure_away_from_the_deployment_keeps_its_full_cooldown() {
+        let now = Instant::now();
+        let mut purchase = settled();
+        let attempt = purchase.start(true, COOLDOWN, now).expect("starts");
+        assert!(purchase.finished(attempt.number, &failure(), true, false, now));
+
+        purchase.end_cooldown_beside_deployment();
+        assert!(purchase.start(true, COOLDOWN, now).is_none());
     }
 
     #[test]
     fn a_cancelled_attempt_decides_nothing_and_is_looked_for_at_once() {
         let now = Instant::now();
         let mut purchase = settled();
-        let attempt = purchase.start(true, true, COOLDOWN, now).expect("starts");
+        let attempt = purchase.start(true, COOLDOWN, now).expect("starts");
         assert!(purchase.placed(attempt.number, order()));
         assert!(purchase.order_placed());
 
@@ -437,10 +441,10 @@ mod tests {
         assert!(attempt.cancel.is_cancelled());
         assert!(!purchase.order_placed());
         assert!(!purchase.placed(attempt.number, order()));
-        assert!(!purchase.finished(attempt.number, &failure(), false, now));
+        assert!(!purchase.finished(attempt.number, &failure(), false, false, now));
         assert!(purchase.issue().is_none());
 
-        let look = purchase.start(false, true, COOLDOWN, now).expect("look");
+        let look = purchase.start(false, COOLDOWN, now).expect("look");
         assert!(look.number > attempt.number);
         assert!(!look.cancel.is_cancelled());
     }

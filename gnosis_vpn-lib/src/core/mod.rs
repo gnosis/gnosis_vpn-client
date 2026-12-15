@@ -4730,6 +4730,11 @@ mod tests {
         core.trigger_buy(xdai("5 xDai"), &results);
         assert!(!core.purchase.in_flight());
 
+        // Not even a look at stored orders: their reclaim would race the starting node for its nonce.
+        core.purchase = Purchase::new(core.cancel_on_shutdown.child_token());
+        core.trigger_buy(xdai("0.01 xDai"), &results);
+        assert!(!core.purchase.in_flight());
+
         core.refuel_safe = Some(safe_address(&chain_safe()));
         core.config.cowswap.xdai2wxhopr.enabled = false;
         core.trigger_buy(xdai("5 xDai"), &results);
@@ -4796,6 +4801,10 @@ mod tests {
         // The cancelled attempt may have placed an order: its claim that nothing is stored does not count.
         core.on_results_buy(attempt, Ok(cowswap::BuyOutcome::NothingToSwap), false, &results);
         core.trigger_buy(xdai("0.01 xDai"), &results);
+        assert!(!core.purchase.in_flight());
+
+        core.refuel_safe = Some(safe_address(&chain_safe()));
+        core.trigger_buy(xdai("0.01 xDai"), &results);
         core.cancel_on_shutdown.cancel();
         assert!(core.purchase.in_flight());
     }
@@ -4808,7 +4817,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn what_the_store_holds_is_taken_back_without_a_safe_but_nothing_is_bought() {
+    async fn what_the_store_holds_waits_for_a_confirmed_safe() {
         let TestCore {
             mut core,
             results,
@@ -4817,16 +4826,16 @@ mod tests {
         } = fresh_core().await;
 
         core.trigger_buy(xdai("0.01 xDai"), &results);
-        let attempt = core.purchase.running_attempt().expect("a look at the store");
-
-        core.on_results_buy(attempt, Ok(cowswap::BuyOutcome::NothingToSwap), false, &results);
-        core.trigger_buy(xdai("5 xDai"), &results);
-        core.cancel_on_shutdown.cancel();
         assert!(!core.purchase.in_flight());
+
+        core.refuel_safe = Some(safe_address(&chain_safe()));
+        core.trigger_buy(xdai("0.01 xDai"), &results);
+        core.cancel_on_shutdown.cancel();
+        assert!(core.purchase.running_attempt().is_some());
     }
 
     #[tokio::test]
-    async fn a_safe_denied_after_the_order_was_placed_still_gets_a_look_at_the_store() {
+    async fn a_safe_denied_after_the_order_was_placed_gets_a_look_once_the_chain_safe_is_known() {
         let TestCore {
             mut core,
             results,
@@ -4841,6 +4850,10 @@ mod tests {
         assert!(!core.purchase.in_flight());
         assert!(!core.purchase.order_placed());
 
+        core.trigger_buy(xdai("0.01 xDai"), &results);
+        assert!(!core.purchase.in_flight());
+
+        core.refuel_safe = Some(safe_address(&chain_safe()));
         core.trigger_buy(xdai("0.01 xDai"), &results);
         core.cancel_on_shutdown.cancel();
         assert!(core.purchase.in_flight());
@@ -4869,6 +4882,33 @@ mod tests {
             .await;
         core.cancel_on_shutdown.cancel();
         assert!(!core.purchase.cooling_down());
+    }
+
+    #[tokio::test]
+    async fn a_deployed_safe_keeps_the_cooldown_of_a_purchase_that_failed_before_it() {
+        let TestCore {
+            mut core,
+            results,
+            _state_home,
+            ..
+        } = core_without_safe(10).await;
+        core.phase = checking_safe("5 xDai");
+        let attempt = core.purchase.fly();
+        let order = placed_order();
+        let expired = Err(cowswap::Error::Unfilled { order, reclaimed: true }.into());
+        core.on_results_buy(attempt, expired, false, &results);
+        assert!(core.purchase.cooling_down());
+
+        core.phase = Phase::DeployingSafe {
+            node_balance: Querying::Init,
+            query_safe: Querying::Init,
+            previous_issue: None,
+            start_fee_in_hand: false,
+        };
+        core.on_results(Results::DeploySafe { res: Ok(chain_safe()) }, &results)
+            .await;
+        core.cancel_on_shutdown.cancel();
+        assert!(core.purchase.cooling_down());
     }
 
     fn wxhopr(wei: u64) -> balance::Balance<balance::WxHOPR> {

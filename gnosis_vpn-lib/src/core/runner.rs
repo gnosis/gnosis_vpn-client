@@ -439,36 +439,6 @@ pub(crate) async fn buy_wxhopr(
     let _ = results_sender.send(Results::BuyWxhopr { attempt, res, watching }).await;
 }
 
-/// Takes back stored orders where no purchase may run; a failed reclaim gets its second try here.
-pub(crate) async fn reclaim_buy_orders(
-    worker_params: WorkerParams,
-    blokli_timeout: Duration,
-    attempt: u64,
-    results_sender: mpsc::Sender<Results>,
-) {
-    for retry in [false, true] {
-        if buy_orders::due(&worker_params.network_data_dir(), unix_now())
-            .await
-            .is_empty()
-        {
-            break;
-        }
-        if retry {
-            time::sleep(BUY_SETTLE_RETRY_DELAY).await;
-        }
-        match worker_params.calc_keys().await {
-            Ok(keys) => {
-                let endpoint = worker_params.blokli_endpoint(blokli_timeout);
-                reclaim_expired_buy_orders(&worker_params, &endpoint, &keys.chain_key).await;
-            }
-            Err(err) => tracing::warn!(%err, "cannot read the identity to reclaim expired wxHOPR orders"),
-        }
-    }
-    let watching = buy_orders::watching(&worker_params.network_data_dir(), unix_now()).await;
-    let res = Ok(cowswap::BuyOutcome::NothingToSwap);
-    let _ = results_sender.send(Results::BuyWxhopr { attempt, res, watching }).await;
-}
-
 /// The watcher seeds itself with a chain read, so it is built off the core loop.
 pub(crate) async fn watch_ticket_params(hopr: Arc<Hopr>, results_sender: mpsc::Sender<Results>) {
     let res = hopr.watch_ticket_params().await.map_err(Error::from);
