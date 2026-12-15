@@ -1,3 +1,5 @@
+use std::io::Result;
+
 use futures::StreamExt;
 use rtnetlink::{
     constants::{RTMGRP_IPV4_IFADDR, RTMGRP_IPV4_ROUTE, RTMGRP_IPV6_ROUTE, RTMGRP_LINK, RTMGRP_NOTIFY},
@@ -10,7 +12,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::device_monitor::NetworkEvent;
 
-pub fn start(tx: mpsc::Sender<NetworkEvent>) -> std::io::Result<(CancellationToken, tokio::task::JoinHandle<()>)> {
+pub fn start(tx: mpsc::UnboundedSender<NetworkEvent>) -> Result<(CancellationToken, tokio::task::JoinHandle<()>)> {
     let (mut conn, _handle, messages) = rtnetlink::new_connection()?;
 
     // Match Mullvad's subscription: route + link + notify.
@@ -32,7 +34,7 @@ async fn run(
         rtnetlink::packet_core::NetlinkMessage<RouteNetlinkMessage>,
         rtnetlink::sys::SocketAddr,
     )>,
-    tx: mpsc::Sender<NetworkEvent>,
+    tx: mpsc::UnboundedSender<NetworkEvent>,
     cancel: CancellationToken,
 ) {
     tracing::debug!("device monitor started (rtnetlink)");
@@ -51,9 +53,11 @@ async fn run(
                     if let NetlinkPayload::InnerMessage(inner) = msg.payload {
                         tracing::debug!(kind = %msg_kind(&inner), "device monitor: rtnetlink event");
                         if let Some(event) = to_network_event(inner) {
-                            // try_send drops the event if the channel is full rather than
-                            // applying backpressure that would stall netlink message processing.
-                            let _ = tx.try_send(event);
+                            // Unbounded: the actor skips reads during routing setup, and a dropped link/address event loses a reconnect.
+                            if tx.send(event).is_err() {
+                                tracing::debug!("device monitor: routing actor gone, stopping");
+                                return;
+                            }
                         }
                     }
                 }
