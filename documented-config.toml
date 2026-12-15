@@ -364,6 +364,7 @@ path    = { hops = 1 }
 ## transaction. By default it runs only while the VPN is connected, so api.cow.fi is reached through
 ## the tunnel. A node that is out of gas before its first connection cannot start, so it is never
 ## refuelled on its own: run `gnosis_vpn-ctl refuel --force`, or set only_when_connected = false.
+## Both need the node's Safe: a node that has none yet is funded with xDAI instead.
 ## `gnosis_vpn-ctl refuel` starts one attempt by hand, trading whenever the node is below
 ## xdai_target; `--force` also runs it without a VPN connection.
 ## The orderbook URL comes from --cow-api-url / GNOSISVPN_COW_API_URL.
@@ -381,7 +382,7 @@ path    = { hops = 1 }
 # slippage = 0.02
 # wait after a failed or expired attempt before trying again (a fill re-arms immediately); default: 30m
 # cooldown = "30m"
-# how long a placed order stays fillable, at least 2m; default: 30m
+# how long a placed order stays fillable, from 2m to 1d; default: 30m
 # order_validity = "30m"
 # bound on a single request to api.cow.fi (Blokli requests use blokli.request_timeout); default: 20s
 # request_timeout = "20s"
@@ -393,6 +394,7 @@ path    = { hops = 1 }
 ## contacted, so it runs with or without a VPN connection, and needs a Blokli that relays calls to
 ## CoW's ETH-flow contract. An order that does not fill stops being fillable after order_validity;
 ## taking its xDAI back is then tried, twice at most, and a failure is logged as an error.
+## An order whose attempt a node restart cut short is taken back once, after it can no longer fill.
 ## If the service stops while an order waits and CoW neither fills nor refunds it, the order is only
 ## in the log line `placed cow eth-flow order`.
 ## It also onboards a node funded with xDAI alone: the order is placed first, the Safe is deployed
@@ -406,5 +408,5 @@ path    = { hops = 1 }
 # trigger_above = "1 xDai"
 # wait after a failed or expired attempt before trying again (a fill re-arms immediately); default: 30m
 # cooldown = "30m"
-# how long a placed order stays fillable, at least 2m; default: 30m
+# how long a placed order stays fillable, from 2m to 1d; default: 30m
 # order_validity = "30m"

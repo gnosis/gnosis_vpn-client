@@ -150,7 +150,9 @@ pub struct Core {
     cancel_buy: CancellationToken,
     buy_attempt: u64,
     /// The running purchase has its order on chain, so the Safe deployment need not wait for the fill.
-    buy_placed: bool,
+    buy_placed: Option<cowswap::PlacedOrder>,
+    /// The order of a cancelled attempt: nothing waits for it, so its xDAI is taken back once it cannot fill.
+    buy_abandoned: Option<cowswap::PlacedOrder>,
     /// An interrupted purchase leaves xHOPR on the node, not xDAI, so the xDAI line alone would never finish it.
     buy_recheck: bool,
     /// An order placed before a restart or by a cancelled attempt may fill until then, below the xDAI line too.
@@ -402,7 +404,8 @@ impl Core {
             buy: BuyState::Idle,
             cancel_buy: cancel_on_shutdown.child_token(),
             buy_attempt: 0,
-            buy_placed: false,
+            buy_placed: None,
+            buy_abandoned: None,
             buy_recheck: true,
             buy_late_fill_until: Instant::now() + late_fill_window,
             buy_final_look_owed: true,
@@ -996,7 +999,7 @@ impl Core {
             Results::DeploySafe { res } => self.on_results_deploy_safe(res, results_sender).await,
             Results::Refuel { safe, attempt, res } => self.on_results_refuel(safe, attempt, res),
             Results::BuyWxhopr { attempt, res } => self.on_results_buy(attempt, res, results_sender),
-            Results::BuyPlaced { attempt } => self.on_buy_placed(attempt, results_sender),
+            Results::BuyPlaced { attempt, order } => self.on_buy_placed(attempt, order, results_sender),
             Results::PreStartBalances { res } => self.on_results_pre_start_balances(res, results_sender),
             Results::PreStartSweep { res } => {
                 if let Err(err) = res {
@@ -1775,6 +1778,10 @@ impl Core {
         match (res, self.phase.clone()) {
             (Ok(safe_module), Phase::DeployingSafe { .. }) => {
                 tracing::info!(?safe_module, "deployed safe module");
+                // A finish that lost the nonce to the deployment is retried now, not after the cooldown.
+                if self.buy_recheck && matches!(self.buy, BuyState::CoolingDown(_)) {
+                    self.buy = BuyState::Idle;
+                }
                 self.await_start_funds(safe_module, results_sender);
             }
             (
@@ -2119,9 +2126,12 @@ impl Core {
         }
         self.buy = BuyState::InFlight;
         self.buy_attempt += 1;
-        self.buy_placed = false;
+        self.buy_placed = None;
         self.buy_last_look = now;
         self.buy_final_look_owed &= may_still_fill;
+        if !may_still_fill && self.buy_unreclaimed.is_none() {
+            self.buy_unreclaimed = self.buy_abandoned.take();
+        }
         if node_xdai < cfg.trigger_above {
             tracing::info!(%node_xdai, "checking the node for an unfinished wxHOPR purchase");
         } else {
@@ -2133,11 +2143,11 @@ impl Core {
         self.spawn_buy_runner(self.refuel_safe, results_sender);
     }
 
-    fn on_buy_placed(&mut self, attempt: u64, results_sender: &mpsc::Sender<Results>) {
+    fn on_buy_placed(&mut self, attempt: u64, order: cowswap::PlacedOrder, results_sender: &mpsc::Sender<Results>) {
         if attempt != self.buy_attempt || !matches!(self.buy, BuyState::InFlight) {
             return;
         }
-        self.buy_placed = true;
+        self.buy_placed = Some(order);
         if matches!(self.phase, Phase::CheckingSafe { .. }) {
             // The order took the xDAI: the deployment decides on what is left, read now.
             self.presafe_balance_stale = true;
@@ -2159,7 +2169,7 @@ impl Core {
             tracing::debug!(?res, "ignoring result of a cancelled wxHOPR purchase");
             return;
         }
-        self.buy_placed = false;
+        let resumed = self.buy_placed.take().is_none();
         // The attempt had its one further try at the order it was handed, unless it failed before reaching it.
         if !matches!(res, Err(runner::Error::WorkerParams(_))) {
             self.buy_unreclaimed = None;
@@ -2167,6 +2177,10 @@ impl Core {
         self.buy = match res {
             Ok(outcome) => {
                 tracing::info!(%outcome, "wxHOPR purchase attempt done");
+                // xHOPR found without a new order is the abandoned one's fill.
+                if resumed && matches!(outcome, cowswap::BuyOutcome::Filled { .. }) {
+                    self.buy_abandoned = None;
+                }
                 self.buy_recheck = false;
                 self.buy_issue = None;
                 // More xDAI arriving is a new purchase, not a retry; the cooldown only throttles failures.
@@ -2196,7 +2210,9 @@ impl Core {
             self.cancel_buy.cancel();
             self.cancel_buy = self.cancel_on_shutdown.child_token();
             self.buy_attempt += 1;
-            self.buy_placed = false;
+            if let Some(order) = self.buy_placed.take() {
+                self.buy_abandoned = Some(order);
+            }
             self.buy_recheck = true;
             self.buy_late_fill_until = Instant::now() + self.late_fill_window();
             self.buy_final_look_owed = true;
@@ -2267,10 +2283,10 @@ impl Core {
                     required_xdai = %recommendation.xdai,
                     "insufficient xDAI to start safe deployment - waiting for funding"
                 );
-            } else if matches!(self.buy, BuyState::InFlight) && !self.buy_placed {
+            } else if matches!(self.buy, BuyState::InFlight) && self.buy_placed.is_none() {
                 // The order shares the node's nonce.
                 tracing::debug!(balance = %presafe, "safe deployment waits for the order of the wxHOPR purchase");
-            } else if !self.buy_placed && presafe.node_wxhopr < recommendation.fee_to_start {
+            } else if self.buy_placed.is_none() && presafe.node_wxhopr < recommendation.fee_to_start {
                 // No Safe before a purchase is under way: the order comes first.
                 self.trigger_buy(presafe.node_xdai, results_sender);
             } else {
@@ -5003,6 +5019,76 @@ mod tests {
         assert!(core.buy_recheck);
     }
 
+    fn placed_order() -> cowswap::PlacedOrder {
+        cowswap::PlacedOrder {
+            sell: Default::default(),
+            valid_to: 1_900_000_000,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_attempts_order_is_reclaimed_once_it_cannot_fill() {
+        let TestCore {
+            mut core,
+            results,
+            _state_home,
+            ..
+        } = core_ready_to_buy().await;
+        let (safe, below) = (core.refuel_safe, xdai("0.01 xDai"));
+        let due = Instant::now().checked_sub(LATE_FILL_LOOK_INTERVAL).unwrap();
+        let cancel_placed = |core: &mut Core| {
+            core.buy = BuyState::InFlight;
+            core.buy_placed = Some(placed_order());
+            core.start_hopr_runner(chain_safe(), &results);
+            core.refuel_safe = safe;
+            assert_eq!(core.buy_abandoned, Some(placed_order()));
+        };
+
+        cancel_placed(&mut core);
+        core.trigger_buy(below, &results);
+        assert_eq!(core.buy_unreclaimed, None);
+        core.on_results_buy(core.buy_attempt, Ok(cowswap::BuyOutcome::NothingToSwap), &results);
+
+        core.buy_last_look = due;
+        core.buy_late_fill_until = Instant::now();
+        core.trigger_buy(below, &results);
+        assert_eq!(core.buy_unreclaimed, Some(placed_order()));
+        assert_eq!(core.buy_abandoned, None);
+        core.on_results_buy(core.buy_attempt, Ok(cowswap::BuyOutcome::NothingToSwap), &results);
+
+        // Its fill turned up first: nothing is left to take back.
+        cancel_placed(&mut core);
+        core.trigger_buy(below, &results);
+        core.on_results_buy(core.buy_attempt, bought(), &results);
+        core.cancel_on_shutdown.cancel();
+        assert_eq!(core.buy_abandoned, None);
+    }
+
+    #[tokio::test]
+    async fn a_deployed_safe_ends_the_cooldown_of_a_purchase_that_failed_beside_it() {
+        let TestCore {
+            mut core,
+            results,
+            _state_home,
+            ..
+        } = core_without_safe(10).await;
+        core.phase = Phase::DeployingSafe {
+            node_balance: Querying::Init,
+            query_safe: Querying::Init,
+            previous_issue: None,
+        };
+        core.buy = BuyState::InFlight;
+        let nonce_lost = worker_params::Error::PassFileMissing { dir: "identity".into() };
+        core.on_results_buy(core.buy_attempt, Err(nonce_lost.into()), &results);
+        assert!(matches!(core.buy, BuyState::CoolingDown(_)));
+
+        core.on_results(Results::DeploySafe { res: Ok(chain_safe()) }, &results)
+            .await;
+        core.cancel_on_shutdown.cancel();
+        assert!(matches!(core.buy, BuyState::Idle));
+        assert!(core.buy_recheck);
+    }
+
     fn wxhopr(wei: u64) -> balance::Balance<balance::WxHOPR> {
         balance::Balance::<balance::WxHOPR>::from(wei)
     }
@@ -5101,11 +5187,21 @@ mod tests {
         assert!(matches!(core.build_status().run_mode, RunMode::PreparingSafe { .. }));
 
         let attempt = core.buy_attempt;
-        let stale = Results::BuyPlaced { attempt: attempt - 1 };
+        let stale = Results::BuyPlaced {
+            attempt: attempt - 1,
+            order: placed_order(),
+        };
         core.on_results(stale, &results).await;
-        assert!(!core.buy_placed);
-        core.on_results(Results::BuyPlaced { attempt }, &results).await;
-        assert!(core.buy_placed);
+        assert!(core.buy_placed.is_none());
+        core.on_results(
+            Results::BuyPlaced {
+                attempt,
+                order: placed_order(),
+            },
+            &results,
+        )
+        .await;
+        assert!(core.buy_placed.is_some());
 
         // Read before the order: neither the stored balance nor a queued one may deploy.
         core.on_results(Results::QuerySafe { res: Ok(None) }, &results).await;
@@ -5135,7 +5231,7 @@ mod tests {
 
         core.on_results(Results::BuyWxhopr { attempt, res: bought() }, &results)
             .await;
-        assert!(!core.buy_placed);
+        assert!(core.buy_placed.is_none());
         core.minimum_balance_recommendation = Some(recommendation(10));
         core.on_results(pre_start("0.01 xDai", 10, 0), &results).await;
         core.cancel_on_shutdown.cancel();
@@ -5157,8 +5253,15 @@ mod tests {
         let attempt = core.buy_attempt;
         core.on_results(Results::BuyWxhopr { attempt, res: bought() }, &results)
             .await;
-        core.on_results(Results::BuyPlaced { attempt }, &results).await;
-        assert!(!core.buy_placed);
+        core.on_results(
+            Results::BuyPlaced {
+                attempt,
+                order: placed_order(),
+            },
+            &results,
+        )
+        .await;
+        assert!(core.buy_placed.is_none());
 
         core.phase = checking_safe_holding("0.01 xDai", 10);
         core.trigger_deploy_safe(&results);

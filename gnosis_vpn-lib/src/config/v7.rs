@@ -40,6 +40,7 @@ use crate::wireguard::Config as WireGuardConfig;
 pub(super) const MAX_HOPS: u8 = 3;
 
 const MIN_ORDER_VALIDITY: Duration = Duration::from_secs(120);
+const MAX_ORDER_VALIDITY: Duration = Duration::from_secs(24 * 60 * 60);
 /// 0.1 xDAI between the target and the purchase line: the purchase's three transactions are paid out of it.
 const PURCHASE_GAS_ROOM_WEI: u64 = 100_000_000_000_000_000;
 
@@ -1244,6 +1245,9 @@ impl TryFrom<Config> for config::Config {
         ] {
             if validity < MIN_ORDER_VALIDITY {
                 return Err(config::Error::CowswapValidityTooShort(trade));
+            }
+            if validity > MAX_ORDER_VALIDITY {
+                return Err(config::Error::CowswapValidityTooLong(trade));
             }
         }
         Ok(config::Config {
@@ -2545,6 +2549,23 @@ trigger_above = "{line}"
             );
         }
         assert!(TryInto::<crate::config::Config>::try_into(with_line("0.11 xDai")).is_ok());
+    }
+
+    #[test]
+    fn an_order_validity_over_a_day_is_a_load_error_for_either_trade() {
+        for trade in ["wxhopr2xdai", "xdai2wxhopr"] {
+            for (validity, ok) in [("1d", true), ("25h", false), ("5124095576030431h", false)] {
+                let cfg = parse(&format!(
+                    "version = 7\n\n[cowswap.{trade}]\norder_validity = \"{validity}\"\n"
+                ));
+                let result: Result<crate::config::Config, _> = cfg.try_into();
+                match result {
+                    Ok(_) => assert!(ok, "{trade} {validity}"),
+                    Err(crate::config::Error::CowswapValidityTooLong(named)) => assert!(!ok && named == trade),
+                    Err(err) => panic!("{trade} {validity}: {err}"),
+                }
+            }
+        }
     }
 
     #[test]

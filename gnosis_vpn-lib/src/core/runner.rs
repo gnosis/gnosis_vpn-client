@@ -120,6 +120,7 @@ pub(crate) enum Results {
     /// The attempt's order is on chain; its fill is still awaited.
     BuyPlaced {
         attempt: u64,
+        order: cowswap::PlacedOrder,
     },
     AnnouncedPeers {
         res: Result<HashMap<Address, peer::Peer>, Error>,
@@ -731,8 +732,8 @@ async fn run_buy_wxhopr(
     let pending = match cowswap::place_wxhopr_order(&endpoint, &chain_key, safe_address, cfg).await? {
         cowswap::Placement::NothingToSwap => return Ok(cowswap::BuyOutcome::NothingToSwap),
         cowswap::Placement::Leftover(pending) => pending,
-        cowswap::Placement::Placed(_, pending) => {
-            let _ = results_sender.send(Results::BuyPlaced { attempt }).await;
+        cowswap::Placement::Placed(order, pending) => {
+            let _ = results_sender.send(Results::BuyPlaced { attempt, order }).await;
             pending
         }
     };
@@ -1001,7 +1002,7 @@ impl Display for Results {
                 Ok(outcome) => write!(f, "BuyWxhopr: {}", outcome),
                 Err(err) => write!(f, "BuyWxhopr: Error({})", err),
             },
-            Results::BuyPlaced { attempt } => write!(f, "BuyPlaced: attempt {}", attempt),
+            Results::BuyPlaced { attempt, .. } => write!(f, "BuyPlaced: attempt {}", attempt),
             Results::AnnouncedPeers { res } => match res {
                 Ok(peers) => write!(f, "AnnouncedPeers: {}", peers.len()),
                 Err(err) => write!(f, "AnnouncedPeers: Error({})", err),

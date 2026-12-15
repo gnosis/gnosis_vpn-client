@@ -128,6 +128,8 @@ pub enum Error {
     CowswapPurchaseLineWithinRefuel,
     #[error("cowswap.{0}.order_validity must be at least 2 minutes")]
     CowswapValidityTooShort(&'static str),
+    #[error("cowswap.{0}.order_validity must be at most 1 day")]
+    CowswapValidityTooLong(&'static str),
     #[error("connection.surb_balancing.{tier}: {source}")]
     InvalidSurbBalancing {
         tier: &'static str,
