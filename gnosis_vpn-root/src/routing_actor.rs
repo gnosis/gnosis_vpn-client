@@ -480,7 +480,7 @@ async fn run(
 ) {
     tracing::info!("routing actor started");
 
-    let (network_tx, mut network_rx) = mpsc::channel::<NetworkEvent>(32);
+    let (network_tx, mut network_rx) = mpsc::unbounded_channel::<NetworkEvent>();
     let mut monitor_cancel: Option<CancellationToken> = None;
 
     let debounce = time::sleep(Duration::MAX);
