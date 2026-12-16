@@ -14,7 +14,7 @@ pub use gnosis_vpn_ipc::FundingLevel;
 pub struct FundingStatus {
     pub traffic: FundingLevel,
     pub gas: FundingLevel,
-    /// wxHOPR still needed for `DATA_TARGET_BYTES` of available data; `None` while `traffic` is `Good`.
+    /// wxHOPR still needed for `DATA_TARGET_BYTES` of available data, at most that much; `None` while `traffic` is `Good`.
     pub wxhopr_deficit: Option<Balance<WxHOPR>>,
     /// xDAI still needed to reach the ideal recommendation; `None` while `gas` is `Good`.
     pub xdai_deficit: Option<Balance<XDai>>,
@@ -646,8 +646,14 @@ pub fn to_funding_status(
     } else {
         Balance::zero()
     };
-    let wxhopr_deficit =
-        (traffic != FundingLevel::Good).then(|| (kept_from_data + data_target - total).max(opening_stake_missing));
+    let to_target = kept_from_data + data_target - total;
+    // A gap under the kept share is not asked for: the ask at no data stays the target.
+    let to_target = if price_per_byte.is_zero() {
+        to_target
+    } else {
+        to_target.min(data_target)
+    };
+    let wxhopr_deficit = (traffic != FundingLevel::Good).then(|| to_target.max(opening_stake_missing));
     // Floored at xdai_low_below so this can't go None while gas isn't Good, even if `ideal` dips below it.
     let xdai_deficit = (gas != FundingLevel::Good)
         .then(|| ideal.xdai.max(xdai_low_below) - node_xdai)
@@ -993,11 +999,21 @@ mod tests {
     fn wxhopr_deficit_tops_up_to_the_data_target_beyond_the_kept_share() {
         // 30 GiB at 10 wei per byte.
         let target = 10 * DATA_TARGET_BYTES;
+        let status = level_status(ideal_sizes(35, 22), &funded(50, 10, 10));
+        assert_eq!(status.traffic, FundingLevel::Empty);
+        assert_eq!(
+            status.wxhopr_deficit,
+            Some(Balance::<WxHOPR>::from(57 * W + target - 60 * W))
+        );
+    }
+
+    #[test]
+    fn wxhopr_deficit_under_the_kept_share_is_the_data_target() {
         let status = level_status(ideal_sizes(35, 22), &funded(40, 10, 10));
         assert_eq!(status.traffic, FundingLevel::Empty);
         assert_eq!(
             status.wxhopr_deficit,
-            Some(Balance::<WxHOPR>::from(57 * W + target - 50 * W))
+            Some(Balance::<WxHOPR>::from(10 * DATA_TARGET_BYTES))
         );
     }
 
