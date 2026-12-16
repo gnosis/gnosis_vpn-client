@@ -73,8 +73,8 @@ pub enum ConfigError {
     FlatCurve { curve: &'static str },
     #[error("exit_quality.{curve}: missing must lie between 0 and 1")]
     InvalidMissing { curve: &'static str },
-    #[error("exit_quality: at least one weight must be above 0")]
-    NoWeight,
+    #[error("exit_quality: the weights must add up to a finite number above 0")]
+    InvalidTotalWeight,
     #[error("exit_quality.last_session_half_life must be above 0")]
     ZeroHalfLife,
 }
@@ -120,8 +120,10 @@ impl ExitQualityConfig {
             }
         }
         let total: f64 = self.curves().iter().map(|(_, c)| c.weight).sum();
-        if total <= 0.0 {
-            return Err(ConfigError::NoWeight);
+        // Finite weights can still sum to infinity, and infinity over infinity scores 0.
+        let is_usable_total = total.is_finite() && total > 0.0;
+        if !is_usable_total {
+            return Err(ConfigError::InvalidTotalWeight);
         }
         if self.last_session_half_life.is_zero() {
             return Err(ConfigError::ZeroHalfLife);
@@ -400,7 +402,11 @@ mod tests {
         ] {
             curve.weight = 0.0;
         }
-        assert_eq!(config.validate(), Err(ConfigError::NoWeight));
+        assert_eq!(config.validate(), Err(ConfigError::InvalidTotalWeight));
+        let mut config = ExitQualityConfig::default();
+        config.path_value.weight = 1e308;
+        config.last_session_mib_per_sec.weight = 1e308;
+        assert_eq!(config.validate(), Err(ConfigError::InvalidTotalWeight));
         let config = ExitQualityConfig {
             last_session_half_life: Duration::ZERO,
             ..ExitQualityConfig::default()
