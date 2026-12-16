@@ -244,9 +244,10 @@ pub(crate) async fn minimum_balance_recommendation(
     incentive_operations: Arc<dyn IncentiveOperations>,
     cfg: edgli::strategy::IncentiveConfiguration,
     pix_pool: HoprBalance,
+    activation_fee_multiplier: f64,
     results_sender: mpsc::Sender<Results>,
 ) {
-    let res = run_minimum_balance_recommendation(incentive_operations, cfg, pix_pool).await;
+    let res = run_minimum_balance_recommendation(incentive_operations, cfg, pix_pool, activation_fee_multiplier).await;
     let _ = results_sender.send(Results::MinimumBalanceRecommendation { res }).await;
 }
 
@@ -254,14 +255,14 @@ pub(crate) async fn ideal_balance_recommendation(
     hopr: Arc<Hopr>,
     cfg: edgli::strategy::IncentiveConfiguration,
     pix_top_up: HoprBalance,
+    activation_fee_multiplier: f64,
     pix_min_available: HoprBalance,
     results_sender: mpsc::Sender<Results>,
 ) {
     let res = hopr
-        .ideal_balance_recommendation(&cfg)
+        .ideal_balance_recommendation(&cfg, pix_top_up, activation_fee_multiplier)
         .await
         .map(|rec| balance::BalanceRecommendation {
-            pix_top_up,
             pix_min_available,
             ..rec
         })
@@ -281,7 +282,8 @@ pub(crate) async fn capacity_allocations(
         match pool.balance().await {
             Ok(funds) => caps.exit_traffic = balance::ExitTrafficFunds::new(funds, price_per_byte),
             Err(err) => {
-                tracing::warn!(%err, "failed to read the funds paying for exit traffic - leaving them out of capacity")
+                tracing::warn!(%err, "failed to read the funds paying for exit traffic - keeping the last figure");
+                caps.exit_traffic = balance::ExitTrafficFunds::unread(price_per_byte);
             }
         }
     }
@@ -921,6 +923,7 @@ async fn run_minimum_balance_recommendation(
     incentive_operations: Arc<dyn IncentiveOperations>,
     cfg: edgli::strategy::IncentiveConfiguration,
     pix_pool: HoprBalance,
+    activation_fee_multiplier: f64,
 ) -> Result<balance::BalanceRecommendation, Error> {
     tracing::debug!("starting minimum balance recommendation runner");
     (|| {
@@ -930,7 +933,19 @@ async fn run_minimum_balance_recommendation(
             let rec = edgli::strategy::minimum_balance_recommendation(&*ops, &cfg, pix_pool)
                 .await
                 .map_err(Error::Chain)?;
-            Ok(rec.into())
+            let stats = ops.ticket_stats().await.map_err(Error::Chain)?;
+            let funding = edgli::strategy::compute_funding_config(&cfg).map_err(Error::Chain)?;
+            Ok(balance::BalanceRecommendation {
+                kept_from_data: Some(edgli::strategy::funds_kept_from_data(
+                    &funding,
+                    cfg.min_open_channels,
+                    stats.ticket_price,
+                    stats.winning_probability.as_f64(),
+                    pix_pool,
+                    activation_fee_multiplier,
+                )),
+                ..rec.into()
+            })
         }
     })
     .retry(remote_data::backoff_expo_long_delay())

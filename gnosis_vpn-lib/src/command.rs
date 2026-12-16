@@ -186,7 +186,10 @@ pub fn balances(
         safe: wire::wxhopr(balances.safe_wxhopr),
         channels_out: channels_out(balances.channels_out.iter(), destinations),
         info: info.into(),
-        capacity_allocations: capacity_allocations.map(Into::into),
+        // Without the kept share there is no data figure to show.
+        capacity_allocations: capacity_allocations
+            .zip(ideal_balance.and_then(|ideal| ideal.kept_from_data().ok()))
+            .map(|(allocations, kept)| allocations.to_wire(kept)),
         ideal_balance: ideal_balance.as_ref().map(Into::into),
         funding_status: funding_status.as_ref().map(Into::into),
         pix_pool: balances.pix_pool_wxhopr.map(wire::wxhopr),

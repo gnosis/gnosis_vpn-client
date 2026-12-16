@@ -13,7 +13,7 @@ use crate::values::{
 };
 
 /// Bumped on every incompatible wire change; the service refuses requests of any other version.
-pub const PROTOCOL_VERSION: u32 = 10;
+pub const PROTOCOL_VERSION: u32 = 11;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Envelope {
@@ -957,8 +957,10 @@ pub struct ExitTrafficFunds {
     pub byte_capacity: u64,
     /// Data the funds buy from exits.
     pub bytes_from_exits: u64,
-    /// All wxHOPR, channel stakes included, valued at the PIX price.
+    /// Data all wxHOPR beyond `kept_from_data` buys at the PIX price.
     pub total_bytes_at_pix_price: u64,
+    /// The Activation Fee, wxHOPR that buys no data: one PIX pool top-up and the opening stake of the minimum of open channels, times the multiplier.
+    pub kept_from_data: Balance<WxHopr>,
     /// This client's PIX price per byte; zero without a PIX pool.
     pub price_per_byte: Balance<WxHopr>,
 }
@@ -984,6 +986,8 @@ pub struct BalanceRecommendation {
     pub pix_top_up: Balance<WxHopr>,
     /// PIX pool balance below which a top-up is shielded; zero without a pool.
     pub pix_min_available: Balance<WxHopr>,
+    /// The Activation Fee, wxHOPR that buys no data: one PIX pool top-up and the opening stake of the minimum of open channels, times the multiplier; zero when unknown.
+    pub kept_from_data: Balance<WxHopr>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
