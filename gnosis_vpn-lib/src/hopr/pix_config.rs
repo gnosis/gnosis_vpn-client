@@ -82,6 +82,10 @@ pub struct PixConfig {
     #[serde(default = "PixConfig::default_reclaim_channels")]
     pub reclaim_channels: bool,
 
+    /// Scales the Activation Fee: one top-up and the opening stake of the minimum of open channels.
+    #[serde(default = "PixConfig::default_activation_fee_multiplier")]
+    pub activation_fee_multiplier: f64,
+
     /// Lag budget of one Curvy top-up; unset keeps the pool's default.
     #[serde(default, with = "humantime_serde::option")]
     pub max_funding_time: Option<Duration>,
@@ -108,6 +112,7 @@ impl Default for PixConfig {
             funding_top_up: Self::default_funding_top_up(),
             fund_at_startup: Self::default_fund_at_startup(),
             reclaim_channels: Self::default_reclaim_channels(),
+            activation_fee_multiplier: Self::default_activation_fee_multiplier(),
             max_funding_time: None,
             direct_shield_settle_grace: None,
         }
@@ -163,6 +168,11 @@ impl PixConfig {
         true
     }
 
+    /// 10 GiB at 9 gwei wxHOPR per byte with the default top-up, 5 channels and 15 wxHOPR a channel.
+    fn default_activation_fee_multiplier() -> f64 {
+        0.87573
+    }
+
     /// What one top-up shields from the Safe; the `pix-test` pool shields nothing.
     pub fn pool_top_up(&self) -> HoprBalance {
         #[cfg(feature = "pix-curvy")]
@@ -200,6 +210,7 @@ impl PixConfig {
                 fund_at_startup: self.fund_at_startup,
             }),
             reclaim_channels: self.reclaim_channels,
+            activation_fee_multiplier: self.activation_fee_multiplier,
             max_funding_time: self.max_funding_time.unwrap_or(pool.max_funding_time),
             direct_shield_settle_grace: self
                 .direct_shield_settle_grace
@@ -291,6 +302,7 @@ mod tests {
             funding_top_up: "10 wxHOPR".parse().expect("valid balance"),
             fund_at_startup: false,
             reclaim_channels: false,
+            activation_fee_multiplier: 0.5,
             max_funding_time: Some(Duration::from_secs(600)),
             direct_shield_settle_grace: Some(Duration::from_secs(60)),
             ..PixConfig::default()
@@ -308,5 +320,7 @@ mod tests {
         assert_eq!(set.pool.max_funding_time, Duration::from_secs(600));
         assert_eq!(set.pool.direct_shield_settle_grace, Duration::from_secs(60));
         assert!(!set.pool.reclaim_channels);
+        assert_eq!(unset.pool.activation_fee_multiplier, 0.87573);
+        assert_eq!(set.pool.activation_fee_multiplier, 0.5);
     }
 }

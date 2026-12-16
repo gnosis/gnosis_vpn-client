@@ -959,7 +959,7 @@ pub struct ExitTrafficFunds {
     pub bytes_from_exits: u64,
     /// Data all wxHOPR beyond `kept_from_data` buys at the PIX price.
     pub total_bytes_at_pix_price: u64,
-    /// wxHOPR that buys no data: one PIX pool top-up and every target channel's opening stake.
+    /// The Activation Fee, wxHOPR that buys no data: one PIX pool top-up and the opening stake of the minimum of open channels, times the multiplier.
     #[serde(default)]
     pub kept_from_data: Balance<WxHopr>,
     /// This client's PIX price per byte; zero without a PIX pool.
@@ -987,7 +987,7 @@ pub struct BalanceRecommendation {
     pub pix_top_up: Balance<WxHopr>,
     /// PIX pool balance below which a top-up is shielded; zero without a pool.
     pub pix_min_available: Balance<WxHopr>,
-    /// wxHOPR that buys no data: one PIX pool top-up and every target channel's opening stake; zero when unknown.
+    /// The Activation Fee, wxHOPR that buys no data: one PIX pool top-up and the opening stake of the minimum of open channels, times the multiplier; zero when unknown.
     #[serde(default)]
     pub kept_from_data: Balance<WxHopr>,
 }

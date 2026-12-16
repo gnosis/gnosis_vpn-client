@@ -437,7 +437,7 @@ fn format_total_balance(allocations: &ipc::CapacityAllocations) -> String {
         String::new()
     } else {
         format!(
-            ", data left: {} ({} kept for channels and the PIX pool)",
+            ", data left: {} ({} Activation Fee)",
             ByteSize(exit.total_bytes_at_pix_price),
             exit.kept_from_data
         )

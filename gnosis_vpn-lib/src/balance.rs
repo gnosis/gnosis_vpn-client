@@ -475,7 +475,7 @@ pub struct BalanceRecommendation {
     pub pix_top_up: Balance<WxHOPR>,
     /// PIX pool balance below which a refill is shielded; zero without a pool.
     pub pix_min_available: Balance<WxHOPR>,
-    /// wxHOPR that buys no data: one PIX pool top-up and every target channel's opening stake; None when unknown.
+    /// The Activation Fee, wxHOPR that buys no data: one PIX pool top-up and the opening stake of the minimum of open channels, times the multiplier; None when unknown.
     pub kept_from_data: Option<Balance<WxHOPR>>,
     /// wxHOPR the strategy stakes to open one channel; zero when unknown.
     pub channel_opening_stake: Balance<WxHOPR>,
@@ -951,7 +951,7 @@ mod tests {
 
     #[test]
     fn nothing_kept_from_data_is_not_an_unknown_size() {
-        // No PIX pool and no target channels.
+        // No PIX pool and no channels needed.
         let nothing_kept = BalanceRecommendation {
             kept_from_data: Some(Balance::zero()),
             ..ideal_sizes(0, 0)

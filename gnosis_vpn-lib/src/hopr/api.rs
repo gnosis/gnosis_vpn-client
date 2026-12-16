@@ -720,6 +720,7 @@ impl Hopr {
         &self,
         cfg: &edgli::strategy::IncentiveConfiguration,
         pix_top_up: HoprBalance,
+        activation_fee_multiplier: f64,
     ) -> Result<balance::BalanceRecommendation, HoprError> {
         let rec = self
             .edgli
@@ -742,10 +743,11 @@ impl Hopr {
             pix_top_up,
             kept_from_data: Some(edgli::strategy::funds_kept_from_data(
                 &funding_cfg,
-                cfg.target_open_channels,
+                cfg.min_open_channels,
                 ticket_price,
                 win_prob.as_f64(),
                 pix_top_up,
+                activation_fee_multiplier,
             )),
             channel_opening_stake: funding.initial_balance,
             min_open_channels: cfg.min_open_channels,

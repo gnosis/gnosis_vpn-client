@@ -244,10 +244,11 @@ pub(crate) async fn minimum_balance_recommendation(
     incentive_operations: Arc<dyn IncentiveOperations>,
     cfg: edgli::strategy::IncentiveConfiguration,
     pix_pool: HoprBalance,
+    activation_fee_multiplier: f64,
     price_per_byte: HoprBalance,
     results_sender: mpsc::Sender<Results>,
 ) {
-    let res = run_minimum_balance_recommendation(incentive_operations, cfg, pix_pool)
+    let res = run_minimum_balance_recommendation(incentive_operations, cfg, pix_pool, activation_fee_multiplier)
         .await
         .map(|rec| rec.starting_past_low(price_per_byte));
     let _ = results_sender.send(Results::MinimumBalanceRecommendation { res }).await;
@@ -257,11 +258,12 @@ pub(crate) async fn ideal_balance_recommendation(
     hopr: Arc<Hopr>,
     cfg: edgli::strategy::IncentiveConfiguration,
     pix_top_up: HoprBalance,
+    activation_fee_multiplier: f64,
     pix_min_available: HoprBalance,
     results_sender: mpsc::Sender<Results>,
 ) {
     let res = hopr
-        .ideal_balance_recommendation(&cfg, pix_top_up)
+        .ideal_balance_recommendation(&cfg, pix_top_up, activation_fee_multiplier)
         .await
         .map(|rec| balance::BalanceRecommendation {
             pix_min_available,
@@ -924,6 +926,7 @@ async fn run_minimum_balance_recommendation(
     incentive_operations: Arc<dyn IncentiveOperations>,
     cfg: edgli::strategy::IncentiveConfiguration,
     pix_pool: HoprBalance,
+    activation_fee_multiplier: f64,
 ) -> Result<balance::BalanceRecommendation, Error> {
     tracing::debug!("starting minimum balance recommendation runner");
     (|| {
@@ -938,10 +941,11 @@ async fn run_minimum_balance_recommendation(
             Ok(balance::BalanceRecommendation {
                 kept_from_data: Some(edgli::strategy::funds_kept_from_data(
                     &funding,
-                    cfg.target_open_channels,
+                    cfg.min_open_channels,
                     stats.ticket_price,
                     stats.winning_probability.as_f64(),
                     pix_pool,
+                    activation_fee_multiplier,
                 )),
                 ..rec.into()
             })
