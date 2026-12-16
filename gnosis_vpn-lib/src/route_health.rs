@@ -108,8 +108,28 @@ impl RouteHealth {
         }
         match probe {
             Some(probe) => probe.phase(),
-            None => RouteHealthState::Routable,
+            None => self.checked_phase(),
         }
+    }
+
+    /// Without a live probe the latest check stands until the next one, so a failed exit doesn't look unchecked.
+    fn checked_phase(&self) -> RouteHealthState {
+        let check = match &self.quick_probe {
+            Some(QuickProbeState::Failed { error, .. }) => {
+                return RouteHealthState::CheckFailed { error: error.clone() };
+            }
+            Some(QuickProbeState::Checked(check)) | Some(QuickProbeState::Checking { last: Some(check), .. }) => check,
+            Some(QuickProbeState::Checking { last: None, .. }) | None => return RouteHealthState::Routable,
+        };
+        if check.api_version.is_none() {
+            return RouteHealthState::Incompatible {
+                offered: check.versions.api.clone(),
+            };
+        }
+        if check.load.slots.available == 0 {
+            return RouteHealthState::Full;
+        }
+        RouteHealthState::Routable
     }
 
     pub(crate) fn walk(&self) -> Option<&RouteWalk> {
@@ -174,6 +194,14 @@ impl RouteHealth {
                 error: error.clone(),
             },
         });
+    }
+
+    /// An ended live probe's failure stands like a failed quick check; an in-flight quick check answers for itself.
+    pub(crate) fn keep_probe_failure(&mut self, error: String, now: SystemTime) {
+        if self.is_quick_probing() {
+            return;
+        }
+        self.quick_probe = Some(QuickProbeState::Failed { checked_at: now, error });
     }
 
     /// An ended live probe's checks become the exit's quick-probe result; an in-flight quick check keeps them as its `last`.
@@ -386,14 +414,44 @@ mod tests {
     }
 
     #[test]
-    fn a_quick_check_moves_no_phase() {
+    fn the_latest_check_sets_the_phase_until_the_next_one() {
         let now = SystemTime::now();
         let mut rh = RouteHealth::new(&destination(1), false, false);
         rh.set_routable(true);
-        rh.apply_quick_probe(&Ok(outcome(&["v99"])), now);
-        assert_eq!(phase(&rh), RouteHealthState::Routable);
         rh.apply_quick_probe(&Err("boom".to_string()), now);
+        assert_eq!(
+            phase(&rh),
+            RouteHealthState::CheckFailed {
+                error: "boom".to_string()
+            }
+        );
+        assert!(rh.start_quick_probe(now));
+        assert_eq!(phase(&rh), RouteHealthState::Routable, "re-checking");
+        rh.apply_quick_probe(&Ok(outcome(&["v99"])), now);
+        assert!(matches!(phase(&rh), RouteHealthState::Incompatible { .. }));
+        let mut full = outcome(&["v1"]);
+        full.health.slots.available = 0;
+        rh.apply_quick_probe(&Ok(full), now);
+        assert_eq!(phase(&rh), RouteHealthState::Full);
+        rh.apply_quick_probe(&Ok(outcome(&["v1"])), now);
         assert_eq!(phase(&rh), RouteHealthState::Routable);
+    }
+
+    #[test]
+    fn a_stopped_probe_s_failure_stands_unless_a_quick_check_is_running() {
+        let now = SystemTime::now();
+        let mut rh = RouteHealth::new(&destination(1), false, false);
+        rh.set_routable(true);
+        assert!(rh.start_quick_probe(now));
+        rh.keep_probe_failure("dead".to_string(), now);
+        assert_eq!(
+            phase(&rh),
+            RouteHealthState::Routable,
+            "the quick check answers for itself"
+        );
+        rh.apply_quick_probe(&Ok(outcome(&["v1"])), now);
+        rh.keep_probe_failure("dead".to_string(), now);
+        assert!(matches!(phase(&rh), RouteHealthState::CheckFailed { .. }));
     }
 
     #[test]

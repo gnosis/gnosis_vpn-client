@@ -2766,10 +2766,14 @@ impl Core {
 
     /// An ending probe's checks outlive it as the exit's quick-probe result, so status keeps showing them.
     fn keep_probe_check(&mut self, probe: &Probe) {
-        let Some(check) = probe.last_check() else {
+        let Some(rh) = self.route_healths.get_mut(&probe.key()) else {
             return;
         };
-        if let Some(rh) = self.route_healths.get_mut(&probe.key()) {
+        if let ipc::RouteHealthState::CheckFailed { error } = probe.phase() {
+            rh.keep_probe_failure(error, SystemTime::now());
+            return;
+        }
+        if let Some(check) = probe.last_check() {
             rh.keep_probe_check(check);
         }
     }
