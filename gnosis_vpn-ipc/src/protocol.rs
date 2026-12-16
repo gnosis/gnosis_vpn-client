@@ -606,15 +606,31 @@ pub struct ExitQuality {
     pub score: u8,
     /// 0–100: the share of the score's weight that was measured rather than assumed.
     pub confidence: u8,
-    pub components: QualityComponents,
+    /// Every input, weight 0 included, so a reader sees how the score came about.
+    pub inputs: Vec<QualityInput>,
 }
 
-/// Each component on its own 0–100 curve; None means not measured.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct QualityComponents {
-    pub path: u8,
-    pub status_rtt: Option<u8>,
-    pub last_session: Option<u8>,
+pub struct QualityInput {
+    pub kind: QualityInputKind,
+    /// Rounded share of the total weight, 0–100; 0 means logged only.
+    pub weight: u8,
+    /// In the kind's unit; None means the score used the input's missing value.
+    pub value: Option<f64>,
+    /// 0–100 on the input's curve, before an old last session fades toward its missing value.
+    pub points: Option<u8>,
+}
+
+/// Named like the `[exit_quality]` config keys.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum QualityInputKind {
+    PathValue,
+    StatusRttMs,
+    LastSessionMibPerSec,
+    FreeSlotsShare,
+    LoadPerCore,
+    ExitChannels,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

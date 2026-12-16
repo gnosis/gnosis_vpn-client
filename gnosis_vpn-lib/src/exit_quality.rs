@@ -1,7 +1,7 @@
 //! One weighted score per exit on absolute curves, so exits compare whether or not their optional data exists.
 use std::time::{Duration, SystemTime};
 
-use gnosis_vpn_ipc::{ExitQuality, QualityComponents, QuickProbeCheck, QuickProbeState};
+use gnosis_vpn_ipc::{ExitQuality, QualityInput, QualityInputKind, QuickProbeCheck, QuickProbeState};
 use serde::{Deserialize, Serialize};
 
 use crate::connection::destination::ExitKey;
@@ -191,24 +191,57 @@ pub(crate) fn score(config: &ExitQualityConfig, inputs: &QualityInputs) -> ExitQ
         let half_lives = age.as_secs_f64() / config.last_session_half_life.as_secs_f64();
         0.5_f64.powf(half_lives)
     });
-    // (curve, input, share of the measurement still trusted)
-    let curve_inputs: [(&Curve, Option<f64>, f64); 6] = [
-        (&config.path_value, Some(inputs.path_value), 1.0),
-        (&config.status_rtt_ms, inputs.status_rtt_ms, 1.0),
+    // (kind, curve, input, share of the measurement still trusted)
+    let curve_inputs: [(QualityInputKind, &Curve, Option<f64>, f64); 6] = [
         (
+            QualityInputKind::PathValue,
+            &config.path_value,
+            Some(inputs.path_value),
+            1.0,
+        ),
+        (
+            QualityInputKind::StatusRttMs,
+            &config.status_rtt_ms,
+            inputs.status_rtt_ms,
+            1.0,
+        ),
+        (
+            QualityInputKind::LastSessionMibPerSec,
             &config.last_session_mib_per_sec,
             inputs.last_session_mib_per_sec,
             history,
         ),
-        (&config.free_slots_share, inputs.free_slots_share, 1.0),
-        (&config.load_per_core, inputs.load_per_core, 1.0),
-        (&config.exit_channels, inputs.exit_channels.map(f64::from), 1.0),
+        (
+            QualityInputKind::FreeSlotsShare,
+            &config.free_slots_share,
+            inputs.free_slots_share,
+            1.0,
+        ),
+        (
+            QualityInputKind::LoadPerCore,
+            &config.load_per_core,
+            inputs.load_per_core,
+            1.0,
+        ),
+        (
+            QualityInputKind::ExitChannels,
+            &config.exit_channels,
+            inputs.exit_channels.map(f64::from),
+            1.0,
+        ),
     ];
-    let mut total = 0.0;
+    let total: f64 = curve_inputs.iter().map(|(_, curve, _, _)| curve.weight).sum();
+    let percent = |share: f64| (share * 100.0).round() as u8;
     let mut weighted = 0.0;
     let mut measured = 0.0;
-    for (curve, input, trusted) in curve_inputs {
-        total += curve.weight;
+    let mut shown = Vec::new();
+    for (kind, curve, input, trusted) in curve_inputs {
+        shown.push(QualityInput {
+            kind,
+            weight: percent(curve.weight / total),
+            value: input,
+            points: input.map(|i| percent(curve.value(i))),
+        });
         let Some(input) = input else {
             weighted += curve.weight * curve.missing;
             continue;
@@ -217,16 +250,10 @@ pub(crate) fn score(config: &ExitQualityConfig, inputs: &QualityInputs) -> ExitQ
         weighted += curve.weight * value;
         measured += curve.weight * trusted;
     }
-    let percent = |share: f64| (share * 100.0).round() as u8;
-    let component = |curve: &Curve, input: Option<f64>| input.map(|i| percent(curve.value(i)));
     ExitQuality {
         score: percent(weighted / total),
         confidence: percent(measured / total),
-        components: QualityComponents {
-            path: percent(config.path_value.value(inputs.path_value)),
-            status_rtt: component(&config.status_rtt_ms, inputs.status_rtt_ms),
-            last_session: component(&config.last_session_mib_per_sec, inputs.last_session_mib_per_sec),
-        },
+        inputs: shown,
     }
 }
 
@@ -302,7 +329,9 @@ mod tests {
         // 0.36 * 1.0 + 0.24 * 0.25 + 0.40 * 0.75
         assert_eq!(quality.score, 72);
         assert_eq!(quality.confidence, 36);
-        assert_eq!(quality.components.status_rtt, None);
+        let status_rtt = quality.inputs.iter().find(|i| i.kind == QualityInputKind::StatusRttMs);
+        assert_eq!(status_rtt.map(|i| (i.weight, i.points)), Some((24, None)));
+        assert_eq!(quality.inputs.len(), 6, "weight-0 inputs are listed too");
     }
 
     #[test]
@@ -317,7 +346,11 @@ mod tests {
         let quality = score(&config, &inputs);
         assert_eq!(quality.score, 60);
         assert_eq!(quality.confidence, 100);
-        assert_eq!(quality.components.last_session, Some(0));
+        let last_session = quality
+            .inputs
+            .iter()
+            .find(|i| i.kind == QualityInputKind::LastSessionMibPerSec);
+        assert_eq!(last_session.and_then(|i| i.points), Some(0));
     }
 
     #[test]
@@ -328,7 +361,9 @@ mod tests {
             load_per_core: Some(4.0),
             ..walk_only(0.3)
         };
-        assert_eq!(score(&config, &with_channels), score(&config, &walk_only(0.3)));
+        let logged = score(&config, &with_channels);
+        let plain = score(&config, &walk_only(0.3));
+        assert_eq!((logged.score, logged.confidence), (plain.score, plain.confidence));
     }
 
     #[test]

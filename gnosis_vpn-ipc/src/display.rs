@@ -530,19 +530,34 @@ impl Display for RouteHealthView {
     }
 }
 
-/// Unmeasured components show as "--", since the score used their prior.
 impl Display for ExitQuality {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        let part = |value: Option<u8>| value.map_or("--".to_string(), |v| v.to_string());
-        write!(
-            f,
-            "{} ({}% measured; path {}, status rtt {}, last session {})",
-            self.score,
-            self.confidence,
-            self.components.path,
-            part(self.components.status_rtt),
-            part(self.components.last_session)
-        )
+        write!(f, "{}/100 ({}% measured)", self.score, self.confidence)
+    }
+}
+
+/// Points out of 100, since a bare "status rtt 0" reads like milliseconds.
+impl Display for QualityInput {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        let name = match self.kind {
+            QualityInputKind::PathValue => "path value",
+            QualityInputKind::StatusRttMs => "status rtt",
+            QualityInputKind::LastSessionMibPerSec => "last session",
+            QualityInputKind::FreeSlotsShare => "free slots",
+            QualityInputKind::LoadPerCore => "load per core",
+            QualityInputKind::ExitChannels => "exit channels",
+        };
+        let points = self.points.map_or("--".to_string(), |p| format!("{p}/100"));
+        let value = match (self.kind, self.value) {
+            (_, None) => "not measured".to_string(),
+            (QualityInputKind::PathValue, Some(v)) => format!("{v:.2}"),
+            (QualityInputKind::StatusRttMs, Some(v)) => format!("{v:.0} ms"),
+            (QualityInputKind::LastSessionMibPerSec, Some(v)) => format!("{v:.2} MiB/s"),
+            (QualityInputKind::FreeSlotsShare, Some(v)) => format!("{:.0}% free", v * 100.0),
+            (QualityInputKind::LoadPerCore, Some(v)) => format!("{v:.2}"),
+            (QualityInputKind::ExitChannels, Some(v)) => format!("{v:.0} open"),
+        };
+        write!(f, "{name}: {points} (weight {}%, {value})", self.weight)
     }
 }
 

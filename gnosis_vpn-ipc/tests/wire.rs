@@ -400,11 +400,20 @@ fn route_health_reports_the_exit_quality() {
             quality: Some(ExitQuality {
                 score: 72,
                 confidence: 36,
-                components: QualityComponents {
-                    path: 100,
-                    status_rtt: None,
-                    last_session: Some(40),
-                },
+                inputs: vec![
+                    QualityInput {
+                        kind: QualityInputKind::PathValue,
+                        weight: 36,
+                        value: Some(0.5),
+                        points: Some(100),
+                    },
+                    QualityInput {
+                        kind: QualityInputKind::ExitChannels,
+                        weight: 0,
+                        value: None,
+                        points: None,
+                    },
+                ],
             }),
             quick_probe: None,
         },
@@ -415,7 +424,10 @@ fn route_health_reports_the_exit_quality() {
             "quality": {
                 "score": 72,
                 "confidence": 36,
-                "components": {"path": 100, "status_rtt": null, "last_session": 40}
+                "inputs": [
+                    {"kind": {"type": "path_value"}, "weight": 36, "value": 0.5, "points": 100},
+                    {"kind": {"type": "exit_channels"}, "weight": 0, "value": null, "points": null}
+                ]
             },
             "quick_probe": null
         }),
