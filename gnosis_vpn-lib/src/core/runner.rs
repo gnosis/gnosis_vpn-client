@@ -283,7 +283,8 @@ pub(crate) async fn capacity_allocations(
         match pool.balance().await {
             Ok(funds) => caps.exit_traffic = balance::ExitTrafficFunds::new(funds, price_per_byte),
             Err(err) => {
-                tracing::warn!(%err, "failed to read the funds paying for exit traffic - leaving them out of capacity")
+                tracing::warn!(%err, "failed to read the funds paying for exit traffic - keeping the last figure");
+                caps.exit_traffic = balance::ExitTrafficFunds::unread(price_per_byte);
             }
         }
     }

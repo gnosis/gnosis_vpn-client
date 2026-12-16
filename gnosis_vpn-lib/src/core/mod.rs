@@ -918,7 +918,12 @@ impl Core {
                 }
             },
             Results::CapacityAllocations { res } => match res {
-                Ok(caps) => {
+                Ok(mut caps) => {
+                    let pool_unread = caps.exit_traffic.unread;
+                    if pool_unread && let Some(last) = &self.capacity_allocations {
+                        // A failed read says nothing of the funds: it must not lift an out-of-data hold.
+                        caps.exit_traffic = last.exit_traffic;
+                    }
                     let now = Instant::now();
                     let channels = caps.channels();
                     let count = channels.len();
@@ -931,8 +936,10 @@ impl Core {
                     let caps = self.capacity_reconciler.reconcile(caps);
                     tracing::info!(%caps, "received capacity allocations");
                     self.capacity_allocations = Some(caps);
-                    // An older pool read would take back a top-up this snapshot already shows.
-                    self.pix_pool_since_capacity = None;
+                    if !pool_unread {
+                        // An older pool read would take back a top-up this snapshot already shows.
+                        self.pix_pool_since_capacity = None;
+                    }
                     self.sync_pix_deposit_hold();
                     let next_read = if settled {
                         Duration::from_secs(60)
@@ -2691,7 +2698,9 @@ impl Core {
             .and_then(|ideal| ideal.kept_from_data().ok());
         match (kept, self.fresh_capacity_allocations()) {
             (Some(kept), Some(allocs)) => {
-                !allocs.exit_traffic.price_per_byte.is_zero() && allocs.available_bytes_at_pix_price(kept) == 0
+                !allocs.exit_traffic.unread
+                    && !allocs.exit_traffic.price_per_byte.is_zero()
+                    && allocs.available_bytes_at_pix_price(kept) == 0
             }
             _ => false,
         }
@@ -6546,6 +6555,47 @@ mod tests {
         core.on_results(Results::PixPoolFunds { res: Ok(wxhopr(90)) }, &results)
             .await;
         assert_eq!(pool(&core), wxhopr(90), "a later read still shows a payment");
+        core.cancel_on_shutdown.cancel();
+    }
+
+    #[tokio::test]
+    async fn a_capacity_snapshot_without_the_pool_keeps_the_last_pool_figure() {
+        let TestCore {
+            mut core,
+            results,
+            _state_home,
+            ..
+        } = fresh_core().await;
+        let wxhopr = balance::Balance::<balance::WxHOPR>::from;
+        let snapshot = |exit_traffic| balance::CapacityAllocations {
+            exit_traffic,
+            ..Default::default()
+        };
+        let unread = || snapshot(balance::ExitTrafficFunds::unread(wxhopr(1)));
+        let exit_traffic = |core: &Core| {
+            let allocs = core.fresh_capacity_allocations().expect("a capacity snapshot");
+            allocs.exit_traffic
+        };
+
+        core.on_results(Results::CapacityAllocations { res: Ok(unread()) }, &results)
+            .await;
+        assert!(exit_traffic(&core).unread, "no figure yet, so nothing to hold on");
+
+        let read = snapshot(balance::ExitTrafficFunds::new(wxhopr(100), wxhopr(1)));
+        core.on_results(Results::CapacityAllocations { res: Ok(read) }, &results)
+            .await;
+        core.on_results(Results::PixPoolFunds { res: Ok(wxhopr(90)) }, &results)
+            .await;
+        core.on_results(Results::CapacityAllocations { res: Ok(unread()) }, &results)
+            .await;
+        let kept = exit_traffic(&core);
+        assert!(!kept.unread);
+        assert_eq!(kept.price_per_byte, wxhopr(1));
+        assert_eq!(
+            kept.capacity.stake,
+            wxhopr(90),
+            "the payment read in between still shows"
+        );
         core.cancel_on_shutdown.cancel();
     }
 

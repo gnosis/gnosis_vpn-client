@@ -80,6 +80,8 @@ pub struct ExitTrafficFunds {
     pub bytes_from_exits: u64,
     /// This client's PIX price per byte; zero without a PIX pool.
     pub price_per_byte: Balance<WxHOPR>,
+    /// The pool could not be read: its funds are unknown, not zero.
+    pub unread: bool,
 }
 
 impl ExitTrafficFunds {
@@ -92,6 +94,15 @@ impl ExitTrafficFunds {
             },
             bytes_from_exits: edgli::strategy::bytes_at_pix_price(funds, price_per_byte),
             price_per_byte,
+            unread: false,
+        }
+    }
+
+    /// A pool that could not be read.
+    pub fn unread(price_per_byte: Balance<WxHOPR>) -> Self {
+        Self {
+            unread: true,
+            ..Self::new(Balance::zero(), price_per_byte)
         }
     }
 }
@@ -823,6 +834,7 @@ mod tests {
                 capacity: capacity(pool * W, 0),
                 bytes_from_exits: 0,
                 price_per_byte: Balance::from(price),
+                unread: false,
             },
             ..allocs(None, Capacity::default(), capacity(safe * W, 0))
         }
