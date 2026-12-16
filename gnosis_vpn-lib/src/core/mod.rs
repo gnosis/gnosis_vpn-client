@@ -3839,9 +3839,9 @@ impl Core {
 
     /// A user action rotates the key: the kept registration is removed at the exit and the device torn down.
     async fn abandon_resume(&mut self, results_sender: &mpsc::Sender<Results>) {
-        // A session stuck in its reconnect gap ends here.
-        self.recent_exits.end_session();
         let Some(resume) = self.resume.take() else { return };
+        // A session stuck in its reconnect gap ends here; a live one ends with its disconnect, not on every accepted connect.
+        self.recent_exits.end_session();
         tracing::info!(%resume, "explicit command replaces pending reconnect - new key");
         self.cancel_session_deposits(resume.paid_pseudonym);
         // Awaited: after a disconnect no later SetupTunnel would replace the kept device.
@@ -6216,6 +6216,30 @@ mod tests {
 
         assert!(core.resume.is_none());
         assert!(teardown_requested(&mut from_core));
+    }
+
+    #[tokio::test]
+    async fn a_connect_without_a_pending_resume_keeps_the_session_going() {
+        let TestCore { mut core, results, .. } = fresh_core().await;
+        let key = destination("exit").key();
+        let busy = |n: u64| crate::wg_tunnel::TunnelStatsSample {
+            at: SystemTime::UNIX_EPOCH + Duration::from_secs(4 * n),
+            rx_bytes: n * 1024 * 1024,
+            tx_bytes: n * 64 * 1024,
+            ..Default::default()
+        };
+        for n in 0..6 {
+            core.recent_exits.add_sample(key, &busy(n));
+        }
+        core.reset_connect_attempt(&results).await;
+        for n in 6..12 {
+            core.recent_exits.add_sample(key, &busy(n));
+        }
+        core.recent_exits.end_session();
+        assert!(
+            core.recent_exits.last_session(key).is_some(),
+            "44 s busy in one session"
+        );
     }
 
     #[test]
