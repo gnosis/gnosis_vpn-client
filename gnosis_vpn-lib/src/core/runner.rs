@@ -15,7 +15,7 @@ use tokio::time;
 
 use std::collections::{BTreeSet, HashMap};
 use std::fmt::{self, Display};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -24,14 +24,14 @@ use crate::connection::destination::{Destination, ExitKey};
 use crate::hopr::api::resolve_peer_host;
 use crate::hopr::blokli_config::BlokliConfig;
 use crate::hopr::types::SessionClientMetadata;
-use crate::hopr::{Hopr, HoprError, PixPool, RefuelConfig, config as hopr_config};
+use crate::hopr::{CowswapConfig, Hopr, HoprError, PixPool, config as hopr_config};
 use crate::probe;
 use crate::route_health::RouteWalk;
 use crate::worker_params::{self, WorkerParams};
 use crate::{balance, connection, event, foreign_vpn, peer, ping, remote_data, wireguard};
 use gnosis_vpn_ipc::StartupIssueKind;
 
-use super::startup_issue;
+use super::{buy_orders, startup_issue};
 
 /// Announced peers only feed killswitch exemptions, which tolerate a slow refresh.
 const ANNOUNCED_PEERS_INTERVAL: Duration = Duration::from_secs(90);
@@ -39,11 +39,15 @@ const ANNOUNCED_PEERS_INTERVAL: Duration = Duration::from_secs(90);
 const PEER_HOST_RESOLVE_CONCURRENCY: usize = 16;
 /// How soon a Connect button appears after the user turns the other VPN off.
 const OTHER_VPNS_INTERVAL: Duration = Duration::from_secs(5);
+/// Lets a transaction that took the wrap's nonce confirm before the purchase is finished again.
+const BUY_SETTLE_RETRY_DELAY: Duration = Duration::from_secs(15);
 
 /// Results indicate events that arise from concurrent runners.
 /// These runners are usually spawned and want to report data or progress back to the core application loop.
 pub(crate) enum Results {
     NodeBalance {
+        /// Numbers the read chain, so a result queued by a replaced one is told apart.
+        epoch: u64,
         res: Result<balance::PreSafe, Error>,
     },
     QuerySafe {
@@ -55,6 +59,12 @@ pub(crate) enum Results {
     },
     DeploySafe {
         res: Result<SafeModule, Error>,
+    },
+    PreStartBalances {
+        res: Result<balance::PreStart, Error>,
+    },
+    PreStartSweep {
+        res: Result<(), Error>,
     },
     MinimumBalanceRecommendation {
         res: Result<balance::BalanceRecommendation, Error>,
@@ -102,6 +112,17 @@ pub(crate) enum Results {
         safe: Address,
         attempt: u64,
         res: Result<cowswap::Outcome, Error>,
+    },
+    BuyWxhopr {
+        attempt: u64,
+        res: Result<cowswap::BuyOutcome, Error>,
+        /// The order store still holds something for a later look to finish.
+        watching: bool,
+    },
+    /// The attempt's order is on chain; its fill is still awaited.
+    BuyPlaced {
+        attempt: u64,
+        order: cowswap::PlacedOrder,
     },
     AnnouncedPeers {
         res: Result<HashMap<Address, peer::Peer>, Error>,
@@ -185,6 +206,8 @@ pub(crate) enum Error {
     IncentiveOperationsCreation(#[source] edgli::errors::EdgliError),
     #[error(transparent)]
     Refuel(#[from] cowswap::Error),
+    #[error("stored wxHOPR orders: {0}")]
+    BuyOrders(#[source] std::io::Error),
 }
 
 impl Error {
@@ -288,10 +311,11 @@ pub(crate) async fn pix_pool_funds(pool: PixPool, results_sender: mpsc::Sender<R
 
 pub(crate) async fn node_balance(
     incentive_operations: Arc<dyn IncentiveOperations>,
+    epoch: u64,
     results_sender: mpsc::Sender<Results>,
 ) {
     let res = run_node_balance(incentive_operations).await;
-    let _ = results_sender.send(Results::NodeBalance { res }).await;
+    let _ = results_sender.send(Results::NodeBalance { epoch, res }).await;
 }
 
 pub(crate) async fn query_safe(
@@ -378,7 +402,7 @@ pub(crate) async fn node_wxhopr_withdraw(
 pub(crate) async fn refuel(
     worker_params: WorkerParams,
     blokli_timeout: Duration,
-    cfg: RefuelConfig,
+    cfg: CowswapConfig,
     safe_address: Address,
     attempt: u64,
     manual: bool,
@@ -392,6 +416,29 @@ pub(crate) async fn refuel(
             res,
         })
         .await;
+}
+
+pub(crate) async fn buy_wxhopr(
+    worker_params: WorkerParams,
+    blokli_timeout: Duration,
+    cfg: cowswap::BuyConfig,
+    may_sell: bool,
+    safe_address: Option<Address>,
+    attempt: u64,
+    results_sender: mpsc::Sender<Results>,
+) {
+    let res = run_buy_wxhopr(
+        &worker_params,
+        blokli_timeout,
+        &cfg,
+        may_sell,
+        safe_address,
+        attempt,
+        &results_sender,
+    )
+    .await;
+    let watching = buy_orders::watching(&worker_params.network_data_dir()).await;
+    let _ = results_sender.send(Results::BuyWxhopr { attempt, res, watching }).await;
 }
 
 /// The watcher seeds itself with a chain read, so it is built off the core loop.
@@ -652,18 +699,148 @@ async fn run_node_wxhopr_withdraw(
 async fn run_refuel(
     worker_params: &WorkerParams,
     blokli_timeout: Duration,
-    cfg: &RefuelConfig,
+    cfg: &CowswapConfig,
     safe_address: Address,
     manual: bool,
 ) -> Result<cowswap::Outcome, Error> {
     let chain_key = worker_params.calc_keys().await?.chain_key;
     let endpoint = worker_params.blokli_endpoint(blokli_timeout);
     let attempt = if manual {
-        cfg.manual_attempt(worker_params.cow_api_url())
+        cfg.manual_refuel_attempt(worker_params.cow_api_url())
     } else {
-        cfg.attempt(worker_params.cow_api_url())
+        cfg.refuel_attempt(worker_params.cow_api_url())
     };
     Ok(cowswap::refuel(&endpoint, &chain_key, safe_address, &attempt).await?)
+}
+
+/// One attempt from the identity on disk, as the refuel: it sends with the node key but not through the node.
+async fn run_buy_wxhopr(
+    worker_params: &WorkerParams,
+    blokli_timeout: Duration,
+    cfg: &cowswap::BuyConfig,
+    may_sell: bool,
+    safe_address: Option<Address>,
+    attempt: u64,
+    results_sender: &mpsc::Sender<Results>,
+) -> Result<cowswap::BuyOutcome, Error> {
+    let chain_key = worker_params.calc_keys().await?.chain_key;
+    let endpoint = worker_params.blokli_endpoint(blokli_timeout);
+    let dir = worker_params.network_data_dir();
+    reclaim_expired_buy_orders(&dir, &endpoint, &chain_key).await?;
+    let place = || async {
+        // The fill of an order still stored would pass for the new one's, and the new one's record would go.
+        let cfg = if may_sell && !buy_orders::watching(&dir).await {
+            cfg.clone()
+        } else {
+            cowswap::BuyConfig {
+                swap_above: u128::MAX.into(),
+                ..cfg.clone()
+            }
+        };
+        let unsent = match cowswap::prepare_wxhopr_order(&endpoint, &chain_key, safe_address, &cfg).await? {
+            cowswap::Preparation::NothingToSwap => return Ok(None),
+            cowswap::Preparation::Leftover(pending) => return Ok(Some((None, pending))),
+            cowswap::Preparation::Order(unsent) => unsent,
+        };
+        let order = unsent.order();
+        // Saved first: a send cut short may still reach the chain, and only this record can take its xDAI back.
+        buy_orders::add(&dir, &order).await.map_err(Error::BuyOrders)?;
+        match unsent.send().await {
+            Ok(pending) => {
+                let _ = results_sender.send(Results::BuyPlaced { attempt, order }).await;
+                Ok::<_, Error>(Some((Some(order), pending)))
+            }
+            Err(err) => {
+                if !err.may_have_landed()
+                    && let Err(error) = buy_orders::remove(&dir, &order).await
+                {
+                    tracing::warn!(%error, "cannot update the stored wxHOPR orders");
+                }
+                Err(err.into())
+            }
+        }
+    };
+    let Some((placed, pending)) = place().await? else {
+        return Ok(cowswap::BuyOutcome::NothingToSwap);
+    };
+    match settle_buy_order(&dir, placed, pending).await {
+        Err(err) if !matches!(err, cowswap::Error::Unfilled { .. }) => {
+            // The Safe deployment or the node shares the nonce; what was bought is still on the node.
+            tracing::warn!(%err, "finishing the wxHOPR purchase failed - trying once more");
+            time::sleep(BUY_SETTLE_RETRY_DELAY).await;
+            let Some((placed, pending)) = place().await? else {
+                return Ok(cowswap::BuyOutcome::NothingToSwap);
+            };
+            Ok(settle_buy_order(&dir, placed, pending).await?)
+        }
+        res => Ok(res?),
+    }
+}
+
+/// Keeps the stored order only while its xDAI may still sit in the eth-flow contract.
+async fn settle_buy_order(
+    dir: &Path,
+    placed: Option<cowswap::PlacedOrder>,
+    pending: cowswap::Pending,
+) -> Result<cowswap::BuyOutcome, cowswap::Error> {
+    let res = pending.settle().await;
+    let stored = match (&res, placed) {
+        (Ok(_), Some(order)) => buy_orders::remove(dir, &order).await,
+        (Err(cowswap::Error::Unfilled { order, reclaimed: true }), _) => buy_orders::remove(dir, order).await,
+        (
+            Err(cowswap::Error::Unfilled {
+                order,
+                reclaimed: false,
+            }),
+            _,
+        ) => match buy_orders::count_reclaim(dir, order).await {
+            Ok(()) => buy_orders::give_up(dir, order).await.map(|_| ()),
+            Err(error) => Err(error),
+        },
+        // Failed after the fill, or nothing of its own placed: an order left stored is taken back as expired.
+        _ => Ok(()),
+    };
+    if let Err(error) = stored {
+        tracing::warn!(%error, "cannot update the stored wxHOPR orders");
+    }
+    res
+}
+
+/// Two tries per order at most: a reclaim that keeps failing must not cost gas on every later purchase.
+async fn reclaim_expired_buy_orders(
+    dir: &Path,
+    endpoint: &edgli::BlokliEndpoint,
+    chain_key: &edgli::blokli::ChainKeypair,
+) -> Result<(), Error> {
+    for order in buy_orders::due(dir, unix_now()).await.map_err(Error::BuyOrders)? {
+        if let Err(error) = buy_orders::count_reclaim(dir, &order).await {
+            tracing::error!(%error, ?order, "reclaim of an expired wxHOPR order cannot be counted - not sent");
+            continue;
+        }
+        let stored = match cowswap::reclaim(endpoint, chain_key, &order).await {
+            Ok(()) => {
+                tracing::info!(?order, "reclaimed the xDAI of an expired wxHOPR order");
+                buy_orders::remove(dir, &order).await
+            }
+            Err(err) => {
+                let dropped = buy_orders::give_up(dir, &order).await;
+                let given_up = matches!(dropped, Ok(true));
+                tracing::error!(%err, ?order, given_up, "expired wxHOPR order not reclaimed - its xDAI stays in the eth-flow contract unless CoW refunded it");
+                dropped.map(|_| ())
+            }
+        };
+        if let Err(error) = stored {
+            tracing::warn!(%error, "cannot update the stored wxHOPR orders");
+        }
+    }
+    Ok(())
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
 }
 
 async fn run_query_safe(incentive_operations: Arc<dyn IncentiveOperations>) -> Result<Option<SafeModule>, Error> {
@@ -682,6 +859,43 @@ async fn run_query_safe(incentive_operations: Arc<dyn IncentiveOperations>) -> R
         tracing::warn!(?err, ?delay, "Safe query attempt failed, retrying...");
     })
     .await
+}
+
+pub(crate) async fn pre_start_balances(
+    incentive_operations: Arc<dyn IncentiveOperations>,
+    safe_address: Address,
+    results_sender: mpsc::Sender<Results>,
+) {
+    let res = run_pre_start_balances(incentive_operations, safe_address).await;
+    let _ = results_sender.send(Results::PreStartBalances { res }).await;
+}
+
+async fn run_pre_start_balances(
+    incentive_operations: Arc<dyn IncentiveOperations>,
+    safe_address: Address,
+) -> Result<balance::PreStart, Error> {
+    let (node_wxhopr, node_xdai) = incentive_operations.balances().await.map_err(Error::Chain)?;
+    let safe_wxhopr = incentive_operations
+        .wxhopr_balance(safe_address)
+        .await
+        .map_err(Error::Chain)?;
+    Ok(balance::PreStart {
+        node: balance::PreSafe { node_xdai, node_wxhopr },
+        safe_wxhopr,
+    })
+}
+
+pub(crate) async fn pre_start_sweep(
+    incentive_operations: Arc<dyn IncentiveOperations>,
+    safe_address: Address,
+    amount: HoprBalance,
+    results_sender: mpsc::Sender<Results>,
+) {
+    let res = incentive_operations
+        .withdraw_wxhopr(safe_address, amount)
+        .await
+        .map_err(Error::Chain);
+    let _ = results_sender.send(Results::PreStartSweep { res }).await;
 }
 
 async fn run_node_balance(incentive_operations: Arc<dyn IncentiveOperations>) -> Result<balance::PreSafe, Error> {
@@ -814,7 +1028,7 @@ impl Display for Results {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
             Results::HoprConstruction(state) => write!(f, "HoprConstruction: {:?}", state),
-            Results::NodeBalance { res } => match res {
+            Results::NodeBalance { res, .. } => match res {
                 Ok(presafe) => write!(f, "NodeBalance: {}", presafe),
                 Err(err) => write!(f, "NodeBalance: Error({})", err),
             },
@@ -863,6 +1077,14 @@ impl Display for Results {
                 Ok(_) => write!(f, "Hopr: Initialized Successfully"),
                 Err(err) => write!(f, "Hopr: Error({})", err),
             },
+            Results::PreStartBalances { res } => match res {
+                Ok(pre_start) => write!(f, "PreStartBalances: {}", pre_start),
+                Err(err) => write!(f, "PreStartBalances: Error({})", err),
+            },
+            Results::PreStartSweep { res } => match res {
+                Ok(()) => write!(f, "PreStartSweep: Success"),
+                Err(err) => write!(f, "PreStartSweep: Error({})", err),
+            },
             Results::NodeWxhoprWithdraw { res } => match res {
                 Ok(()) => write!(f, "NodeWxhoprWithdraw: Success"),
                 Err(err) => write!(f, "NodeWxhoprWithdraw: Error({})", err),
@@ -871,6 +1093,11 @@ impl Display for Results {
                 Ok(outcome) => write!(f, "Refuel: {}", outcome),
                 Err(err) => write!(f, "Refuel: Error({})", err),
             },
+            Results::BuyWxhopr { res, .. } => match res {
+                Ok(outcome) => write!(f, "BuyWxhopr: {}", outcome),
+                Err(err) => write!(f, "BuyWxhopr: Error({})", err),
+            },
+            Results::BuyPlaced { attempt, .. } => write!(f, "BuyPlaced: attempt {}", attempt),
             Results::AnnouncedPeers { res } => match res {
                 Ok(peers) => write!(f, "AnnouncedPeers: {}", peers.len()),
                 Err(err) => write!(f, "AnnouncedPeers: Error({})", err),
