@@ -25,6 +25,7 @@ use crate::hopr::{Hopr, HoprError};
 use gnosis_vpn_ipc::QuickProbeCheck;
 pub use gnosis_vpn_ipc::{ApiVersion, ExitVersions, Health, LoadAvg, ProbeState, ProbeView, RouteHealthState, Slots};
 
+/// Field logs (GNO-1610): 83 % of live check failures are singles that pass on the next try, and every run of 3 reopened.
 const REOPEN_AFTER_FAILURES: u32 = 3;
 /// Roughly 40 s over `REOPEN_BACKOFF`; a user probe of an exit that never opens is not worth holding the worker for.
 const OPEN_RETRIES: usize = 4;
@@ -261,7 +262,7 @@ impl Probe {
                 offered: versions.api.clone(),
             };
         }
-        // A ready probe tolerates a few failed checks before it reopens, so only a probe without one reports failure.
+        // A ready probe tolerates a few failed checks before it reopens: one failure neither predicts a failed connect nor sticks.
         let (ProbeState::Ready, Some(load)) = (&self.state, &self.load) else {
             return match &self.last_error {
                 Some(error) => RouteHealthState::CheckFailed { error: error.clone() },
