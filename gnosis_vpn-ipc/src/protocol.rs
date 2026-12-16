@@ -330,6 +330,7 @@ pub enum RunMode {
     PreparingSafe {
         node_address: Address,
         node_xdai: Balance<XDai>,
+        /// Includes the Safe's wxHOPR while a deployed Safe waits for the key-binding fee.
         node_wxhopr: Balance<WxHopr>,
         issue: Option<StartupIssue>,
         balance_recommendation: Option<Box<BalanceRecommendation>>,
@@ -900,7 +901,7 @@ pub enum FundPixPoolResponse {
 pub enum RefuelResponse {
     /// The attempt runs on in the service; it trades only while node xDAI is below the refuel target.
     Started,
-    /// `[refuel] enabled = false`.
+    /// `[cowswap.wxhopr2xdai] enabled = false`.
     Disabled,
     /// No Safe confirmed on chain yet.
     NotReady,
