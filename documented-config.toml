@@ -427,7 +427,7 @@ path    = { hops = 1 }
 ## Every key is optional and overrides one default.
 
 # [exit_quality]
-# quick-probe inputs (status_rtt_ms, free_slots_share, load_per_core) older than this count as missing; default: 30m
+# quick-probe inputs (status_rtt_ms, free_slots_share, load_per_core, exit_channels) older than this count as missing; default: 30m
 # quick_probe_max_age = "30m"
 # last-session inputs count half after this long and fade toward their missing value; default: 48h
 # last_session_half_life = "48h"

@@ -52,8 +52,8 @@ pub(crate) struct RouteHealth {
     last_error: Option<String>,
     last_walk: Option<RouteWalk>,
     quick_probe: Option<QuickProbeState>,
-    /// From the last quick probe that read it; logged for calibration, scored only if configured.
-    exit_channels: Option<u32>,
+    /// From the last quick probe that read it, with the read time, so it goes stale like the check.
+    exit_channels: Option<(u32, SystemTime)>,
 }
 
 impl RouteHealth {
@@ -189,7 +189,7 @@ impl RouteHealth {
             ..
         }) = outcome
         {
-            self.exit_channels = Some(*count);
+            self.exit_channels = Some((*count, now));
         }
         self.quick_probe = Some(match outcome {
             Ok(found) => QuickProbeState::Checked(QuickProbeCheck {
@@ -575,6 +575,8 @@ mod tests {
         rh.apply_quick_probe(&Ok(outcome(&["v1"])), now);
         rh.apply_quick_probe(&Err("boom".to_string()), now);
         assert_eq!(inputs(&rh, now).expect("a walked path").exit_channels, Some(7));
+        let later = now + ExitQualityConfig::default().quick_probe_max_age + Duration::from_secs(1);
+        assert_eq!(inputs(&rh, later).expect("a walked path").exit_channels, None, "stale");
     }
 
     #[test]

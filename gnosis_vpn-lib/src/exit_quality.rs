@@ -152,13 +152,14 @@ impl QualityInputs {
     pub(crate) fn gather(
         config: &ExitQualityConfig,
         path_value: f64,
-        exit_channels: Option<u32>,
+        exit_channels: Option<(u32, SystemTime)>,
         check: Option<&QuickProbeCheck>,
         last_session: Option<&SessionSummary>,
         now: SystemTime,
     ) -> Self {
         let age_of = |at: SystemTime| now.duration_since(at).unwrap_or(Duration::ZERO);
-        let check = check.filter(|c| age_of(c.checked_at) <= config.quick_probe_max_age);
+        let is_fresh = |at: SystemTime| age_of(at) <= config.quick_probe_max_age;
+        let check = check.filter(|c| is_fresh(c.checked_at));
         Self {
             path_value,
             status_rtt_ms: check.map(|c| c.status_rtt.as_secs_f64() * 1000.0),
@@ -170,7 +171,9 @@ impl QualityInputs {
                 let load = &c.load.load_avg;
                 (load.nproc > 0).then(|| f64::from(load.one) / f64::from(load.nproc))
             }),
-            exit_channels,
+            exit_channels: exit_channels
+                .filter(|(_, read_at)| is_fresh(*read_at))
+                .map(|(count, _)| count),
             last_session_mib_per_sec: last_session.map(|s| s.p90_rx_bytes_per_sec as f64 / MIB),
             last_session_age: last_session.map(|s| age_of(s.ended_at)),
         }
@@ -365,7 +368,7 @@ mod tests {
             ended_at: now - config.last_session_half_life,
             p90_rx_bytes_per_sec: 2 << 20,
         };
-        let inputs = QualityInputs::gather(&config, 0.5, Some(9), None, Some(&session), now);
+        let inputs = QualityInputs::gather(&config, 0.5, Some((9, now)), None, Some(&session), now);
         assert_eq!(inputs.last_session_mib_per_sec, Some(2.0));
         let quality = score(&config, &inputs);
         // 0.36 * 1.0 + 0.24 * 0.25 + 0.40 * (0.75 + 0.5 * 0.25)
