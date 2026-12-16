@@ -173,8 +173,10 @@ pub struct Core {
     /// Holds back balances until a started node's channel list has loaded.
     channel_settle: balance::ChannelSettle,
     balances: Option<balance::Balances>,
-    /// PIX pool read between balance polls, so a payment shows within seconds.
-    pix_pool_read: Option<balance::Balance<balance::WxHOPR>>,
+    /// PIX pool read after the last capacity snapshot, so a payment shows within seconds.
+    pix_pool_since_capacity: Option<balance::Balance<balance::WxHOPR>>,
+    /// PIX pool read after the last balances.
+    pix_pool_since_balances: Option<balance::Balance<balance::WxHOPR>>,
     strategy_handle: Option<AbortHandle>,
     /// Read handle to the strategy reactor's health, paired with `strategy_handle`.
     strategy_state: Option<edgli::StrategyStateHandle>,
@@ -413,7 +415,8 @@ impl Core {
             capacity_reconciler: balance::CapacityReconciler::default(),
             channel_settle: balance::ChannelSettle::new(Instant::now()),
             balances: None,
-            pix_pool_read: None,
+            pix_pool_since_capacity: None,
+            pix_pool_since_balances: None,
             strategy_handle: None,
             strategy_state: None,
             pix_pool: None,
@@ -922,6 +925,7 @@ impl Core {
                 Ok(rec) => {
                     tracing::info!(?rec, "received ideal balance recommendation");
                     self.ideal_balance_recommendation = Some(rec);
+                    self.sync_pix_deposit_hold();
                     self.spawn_ideal_balance_recommendation_runner(results_sender, Duration::from_secs(60));
                 }
                 Err(err) => {
@@ -930,7 +934,12 @@ impl Core {
                 }
             },
             Results::CapacityAllocations { res } => match res {
-                Ok(caps) => {
+                Ok(mut caps) => {
+                    let pool_unread = caps.exit_traffic.unread;
+                    if pool_unread && let Some(last) = &self.capacity_allocations {
+                        // A failed read says nothing of the funds: it must not lift an out-of-data hold.
+                        caps.exit_traffic = last.exit_traffic;
+                    }
                     let now = Instant::now();
                     let channels = caps.channels();
                     let count = channels.len();
@@ -943,6 +952,11 @@ impl Core {
                     let caps = self.capacity_reconciler.reconcile(caps);
                     tracing::info!(%caps, "received capacity allocations");
                     self.capacity_allocations = Some(caps);
+                    if !pool_unread {
+                        // An older pool read would take back a top-up this snapshot already shows.
+                        self.pix_pool_since_capacity = None;
+                    }
+                    self.sync_pix_deposit_hold();
                     let next_read = if settled {
                         Duration::from_secs(60)
                     } else {
@@ -961,6 +975,7 @@ impl Core {
                     self.trigger_refuel(balances.node_xdai, results_sender);
                     self.trigger_buy(balances.node_xdai, results_sender);
                     self.balances = Some(balances);
+                    self.pix_pool_since_balances = None;
                     // Re-read while the channel list loads, so the first released balances see it.
                     let next_read = if self.channel_settle.is_settled(Instant::now()) {
                         Duration::from_secs(60)
@@ -976,9 +991,13 @@ impl Core {
             },
             Results::PixPoolFunds { res } => {
                 match res {
-                    Ok(funds) => self.pix_pool_read = Some(funds),
+                    Ok(funds) => {
+                        self.pix_pool_since_capacity = Some(funds);
+                        self.pix_pool_since_balances = Some(funds);
+                    }
                     Err(err) => tracing::debug!(%err, "failed to read the PIX pool between balance polls"),
                 }
+                self.sync_pix_deposit_hold();
                 self.spawn_pix_pool_runner(results_sender, PIX_POOL_POLL);
             }
 
@@ -1256,6 +1275,12 @@ impl Core {
                         ),
                         None => (err.message(), err.issue()),
                     };
+                    // Whatever failed, only funds can fix it.
+                    let issue = if self.out_of_data() {
+                        ipc::ConnectIssueKind::InsufficientFunds
+                    } else {
+                        issue
+                    };
                     let payment_blocked = matches!(
                         issue,
                         ipc::ConnectIssueKind::PaymentFailed | ipc::ConnectIssueKind::InsufficientFunds
@@ -1353,7 +1378,7 @@ impl Core {
                     self.phase = Phase::Connected(conn.clone());
                     let max = self.config.connection.health_check_intervals.tunnel_ping_max_failures;
                     // The exit's PIX gate swallows in-tunnel pings too; the stall verdict decides during a hold.
-                    if failures >= max && !conn.payment_held() {
+                    if failures >= max && !conn.payment_held() && !self.out_of_data() {
                         tracing::warn!(%conn, failures, "tunnel ping exceeded max failures - reconnecting");
                         self.reconnecting_since = Some(SystemTime::now());
                         self.reconnect_in_place(conn, true, results_sender).await;
@@ -1410,7 +1435,15 @@ impl Core {
                     {
                         tracing::warn!(%conn, %session_id, %reason, "PIX deposit will not be paid - keeping the hold until the exit closes the session");
                     }
+                    let reconnects = matches!(
+                        verdict,
+                        StallVerdict::HoldBroken { .. } | StallVerdict::HoldFailed { .. } | StallVerdict::Reconnect
+                    );
                     match verdict {
+                        // The tunnel stays up for the killswitch; a reconnect could not be paid for either.
+                        _ if reconnects && self.out_of_data() => {
+                            tracing::debug!(%conn, ?verdict, "inbound stalled out of data - keeping the tunnel up");
+                        }
                         StallVerdict::Fine | StallVerdict::Held => {}
                         StallVerdict::HoldStarted => {
                             tracing::info!(%conn, %session_id, ?stall, ?surbs_consumed, "inbound stalled while the exit awaits PIX payment - holding");
@@ -2521,13 +2554,20 @@ impl Core {
         let results_sender = results_sender.clone();
         let cfg = self.config.strategy.clone().into();
         let pix_pool = self.config.pix_strategy.pool_top_up();
+        let activation_fee_multiplier = self.config.pix_strategy.activation_fee_multiplier;
         if let Some(incentive_operations) = self.incentive_operations.clone() {
             tokio::spawn(async move {
                 cancel
                     .run_until_cancelled(async move {
                         time::sleep(delay).await;
-                        runner::minimum_balance_recommendation(incentive_operations, cfg, pix_pool, results_sender)
-                            .await;
+                        runner::minimum_balance_recommendation(
+                            incentive_operations,
+                            cfg,
+                            pix_pool,
+                            activation_fee_multiplier,
+                            results_sender,
+                        )
+                        .await;
                     })
                     .await
             });
@@ -2553,14 +2593,22 @@ impl Core {
             let cancel = self.cancel_on_shutdown.clone();
             let cfg = self.config.strategy.clone().into();
             let pix_top_up = self.config.pix_strategy.pool_top_up();
+            let activation_fee_multiplier = self.config.pix_strategy.activation_fee_multiplier;
             let pix_min_available = self.config.pix_strategy.pool_min_available();
             let results_sender = results_sender.clone();
             tokio::spawn(async move {
                 cancel
                     .run_until_cancelled(async move {
                         time::sleep(delay).await;
-                        runner::ideal_balance_recommendation(hopr, cfg, pix_top_up, pix_min_available, results_sender)
-                            .await;
+                        runner::ideal_balance_recommendation(
+                            hopr,
+                            cfg,
+                            pix_top_up,
+                            activation_fee_multiplier,
+                            pix_min_available,
+                            results_sender,
+                        )
+                        .await;
                     })
                     .await
             });
@@ -2628,14 +2676,13 @@ impl Core {
             };
         }
         let mut balances = balances.clone();
-        let mut allocs = self.capacity_allocations.clone();
-        if let Some(funds) = self.pix_pool_read {
+        if let Some(funds) = self.pix_pool_since_balances {
             // Only drops: a top-up raises the pool before the Safe read shows it leaving.
             balances.pix_pool_wxhopr = balances
                 .pix_pool_wxhopr
                 .map(|pool| if funds < pool { funds } else { pool });
-            allocs = allocs.map(|a| self.capacity_reconciler.with_pix_pool(&a, funds));
         }
+        let allocs = self.fresh_capacity_allocations();
         let funding_status = match (&self.ideal_balance_recommendation, &allocs) {
             (Some(ideal), Some(allocs)) => balance::to_funding_status(
                 *ideal,
@@ -2656,6 +2703,33 @@ impl Core {
             self.ideal_balance_recommendation,
             funding_status,
         )))
+    }
+
+    /// The last capacity snapshot with a later PIX pool drop applied.
+    fn fresh_capacity_allocations(&self) -> Option<balance::CapacityAllocations> {
+        let allocs = self.capacity_allocations.as_ref()?;
+        Some(match self.pix_pool_since_capacity {
+            Some(funds) => self.capacity_reconciler.with_pix_pool(allocs, funds),
+            None => allocs.clone(),
+        })
+    }
+
+    /// No wxHOPR left that buys data; never while a figure is still unknown.
+    fn out_of_data(&self) -> bool {
+        if !self.channel_settle.is_settled(Instant::now()) {
+            return false;
+        }
+        let kept = self
+            .ideal_balance_recommendation
+            .and_then(|ideal| ideal.kept_from_data().ok());
+        match (kept, self.fresh_capacity_allocations()) {
+            (Some(kept), Some(allocs)) => {
+                !allocs.exit_traffic.unread
+                    && !allocs.exit_traffic.price_per_byte.is_zero()
+                    && allocs.available_bytes_at_pix_price(kept) == 0
+            }
+            _ => false,
+        }
     }
 
     fn spawn_node_wxhopr_withdraw_runner(&self, results_sender: &mpsc::Sender<Results>, delay: Duration) {
@@ -2956,9 +3030,12 @@ impl Core {
         }
     }
 
+    /// Out of data nothing is paid and no channel changes.
     fn sync_pix_deposit_hold(&self) {
         if let Some(pool) = &self.pix_pool {
-            pool.hold_deposits(pix_deposits_held(&self.phase, self.killswitch_armed));
+            let out_of_data = self.out_of_data();
+            pool.hold_deposits(pix_deposits_held(&self.phase, self.killswitch_armed, out_of_data));
+            pool.freeze_channels(out_of_data);
         }
     }
 
@@ -4123,15 +4200,15 @@ fn closed_sessions(conn: &connection::up::Up, carried_over: Option<HoprPseudonym
         .collect()
 }
 
-/// Deposits wait for the side-car (the only relayer route past the killswitch) and the registration (a failed one drops the session).
-fn pix_deposits_held(phase: &Phase, killswitch_armed: bool) -> bool {
+/// Deposits wait for the side-car (the only relayer route past the killswitch) and the registration (a failed one drops the session); out of data none is paid.
+fn pix_deposits_held(phase: &Phase, killswitch_armed: bool, out_of_data: bool) -> bool {
     let ready_to_pay = match phase {
         Phase::Connecting(conn) | Phase::Connected(conn) => {
             conn.relayer_sidecar.is_some() && conn.registration.is_some()
         }
         _ => false,
     };
-    killswitch_armed && !ready_to_pay
+    out_of_data || (killswitch_armed && !ready_to_pay)
 }
 
 /// The pump can die after the runner's last ping, so the runner's Ok would describe a dead tunnel.
@@ -5092,7 +5169,9 @@ mod tests {
             topup_headroom: wxhopr(0),
             pix_top_up: wxhopr(0),
             pix_min_available: wxhopr(0),
-            channel_max_balance: wxhopr(1),
+            kept_from_data: Some(wxhopr(1)),
+            channel_opening_stake: wxhopr(0),
+            min_open_channels: 0,
         }
     }
 
@@ -6015,7 +6094,7 @@ mod tests {
         core.target = Some(conn.destination.connect_id.clone());
         core.killswitch_armed = true;
         core.phase = Phase::Connecting(conn);
-        assert!(!pix_deposits_held(&core.phase, core.killswitch_armed));
+        assert!(!pix_deposits_held(&core.phase, core.killswitch_armed, false));
 
         core.on_results(
             Results::ConnectionResult {
@@ -6029,7 +6108,7 @@ mod tests {
 
         // The wg session may already have asked for its deposit; it must wait in the hold through the retry delay.
         assert!(matches!(core.phase, Phase::Connecting(_)), "retrying in place");
-        assert!(pix_deposits_held(&core.phase, core.killswitch_armed));
+        assert!(pix_deposits_held(&core.phase, core.killswitch_armed, false));
         core.cancel_on_shutdown.cancel();
     }
 
@@ -6529,41 +6608,128 @@ mod tests {
     fn pix_deposits_wait_for_the_sidecar_and_the_registration() {
         assert!(pix_deposits_held(
             &Phase::Connecting(attempt("exit", UpPhase::KillswitchLockdown)),
-            true
+            true,
+            false
         ));
         // A registration that then fails drops the session, so its deposit must not be in flight.
         assert!(pix_deposits_held(
             &Phase::Connecting(with_sidecar(attempt("exit", UpPhase::RegisterWg))),
-            true
+            true,
+            false
         ));
         // Without its side-car a connected session's relayer calls would ride the tunnel they pay for.
         assert!(pix_deposits_held(
             &Phase::Connected(attempt("exit", UpPhase::AdjustToMain)),
-            true
+            true,
+            false
         ));
         // Waiting on route health between reconnect attempts.
-        assert!(pix_deposits_held(&Phase::HoprRunning, true));
+        assert!(pix_deposits_held(&Phase::HoprRunning, true, false));
     }
 
     #[test]
     fn pix_deposits_flow_once_ready_to_pay_or_the_killswitch_is_lifted() {
         assert!(!pix_deposits_held(
             &Phase::Connecting(ready_to_pay(attempt("exit", UpPhase::KillswitchLockdown))),
-            true
+            true,
+            false
         ));
         assert!(!pix_deposits_held(
             &Phase::Connected(ready_to_pay(attempt("exit", UpPhase::AdjustToMain))),
-            true
+            true,
+            false
         ));
         assert!(!pix_deposits_held(
             &Phase::Connecting(attempt("exit", UpPhase::OpeningPing)),
+            false,
             false
         ));
-        assert!(!pix_deposits_held(&Phase::HoprRunning, false));
+        assert!(!pix_deposits_held(&Phase::HoprRunning, false, false));
     }
 
     fn view(phase: &Phase, reconnecting_since: Option<SystemTime>, target: Option<&str>) -> ipc::Connection {
         connection_view(phase, reconnecting_since, target, None, 3, None, None)
+    }
+
+    #[test]
+    fn pix_deposits_are_held_out_of_data_whatever_the_phase() {
+        assert!(pix_deposits_held(
+            &Phase::Connected(ready_to_pay(attempt("exit", UpPhase::AdjustToMain))),
+            true,
+            true
+        ));
+        assert!(pix_deposits_held(&Phase::HoprRunning, false, true));
+    }
+
+    #[tokio::test]
+    async fn a_pool_read_older_than_the_capacity_snapshot_is_not_applied() {
+        let TestCore {
+            mut core,
+            results,
+            _state_home,
+            ..
+        } = fresh_core().await;
+        let wxhopr = balance::Balance::<balance::WxHOPR>::from;
+        let pool = |core: &Core| {
+            let allocs = core.fresh_capacity_allocations().expect("a capacity snapshot");
+            allocs.exit_traffic.capacity.stake
+        };
+        // Read before a top-up of 100 that the snapshot already shows.
+        core.on_results(Results::PixPoolFunds { res: Ok(wxhopr(0)) }, &results)
+            .await;
+        let topped_up = balance::CapacityAllocations {
+            exit_traffic: balance::ExitTrafficFunds::new(wxhopr(100), wxhopr(1)),
+            ..Default::default()
+        };
+        core.on_results(Results::CapacityAllocations { res: Ok(topped_up) }, &results)
+            .await;
+        assert_eq!(pool(&core), wxhopr(100));
+
+        core.on_results(Results::PixPoolFunds { res: Ok(wxhopr(90)) }, &results)
+            .await;
+        assert_eq!(pool(&core), wxhopr(90), "a later read still shows a payment");
+        core.cancel_on_shutdown.cancel();
+    }
+
+    #[tokio::test]
+    async fn a_capacity_snapshot_without_the_pool_keeps_the_last_pool_figure() {
+        let TestCore {
+            mut core,
+            results,
+            _state_home,
+            ..
+        } = fresh_core().await;
+        let wxhopr = balance::Balance::<balance::WxHOPR>::from;
+        let snapshot = |exit_traffic| balance::CapacityAllocations {
+            exit_traffic,
+            ..Default::default()
+        };
+        let unread = || snapshot(balance::ExitTrafficFunds::unread(wxhopr(1)));
+        let exit_traffic = |core: &Core| {
+            let allocs = core.fresh_capacity_allocations().expect("a capacity snapshot");
+            allocs.exit_traffic
+        };
+
+        core.on_results(Results::CapacityAllocations { res: Ok(unread()) }, &results)
+            .await;
+        assert!(exit_traffic(&core).unread, "no figure yet, so nothing to hold on");
+
+        let read = snapshot(balance::ExitTrafficFunds::new(wxhopr(100), wxhopr(1)));
+        core.on_results(Results::CapacityAllocations { res: Ok(read) }, &results)
+            .await;
+        core.on_results(Results::PixPoolFunds { res: Ok(wxhopr(90)) }, &results)
+            .await;
+        core.on_results(Results::CapacityAllocations { res: Ok(unread()) }, &results)
+            .await;
+        let kept = exit_traffic(&core);
+        assert!(!kept.unread);
+        assert_eq!(kept.price_per_byte, wxhopr(1));
+        assert_eq!(
+            kept.capacity.stake,
+            wxhopr(90),
+            "the payment read in between still shows"
+        );
+        core.cancel_on_shutdown.cancel();
     }
 
     #[test]

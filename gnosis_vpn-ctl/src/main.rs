@@ -436,7 +436,11 @@ fn format_total_balance(allocations: &ipc::CapacityAllocations) -> String {
     let at_pix = if exit.price_per_byte.is_zero() {
         String::new()
     } else {
-        format!(", at PIX value: {}", ByteSize(exit.total_bytes_at_pix_price))
+        format!(
+            ", data left: {} ({} Activation Fee)",
+            ByteSize(exit.total_bytes_at_pix_price),
+            exit.kept_from_data
+        )
     };
     format!(
         "Total Balance: {total} [{} msgs, {}{at_pix}]\n",

@@ -734,6 +734,8 @@ impl Hopr {
     pub async fn ideal_balance_recommendation(
         &self,
         cfg: &edgli::strategy::IncentiveConfiguration,
+        pix_top_up: HoprBalance,
+        activation_fee_multiplier: f64,
     ) -> Result<balance::BalanceRecommendation, HoprError> {
         let rec = self
             .edgli
@@ -749,11 +751,21 @@ impl Hopr {
             .minimum_incoming_ticket_win_prob()
             .await
             .map_err(|e| HoprError::Strategy(e.to_string()))?;
-        let funding = edgli::strategy::compute_funding_config(cfg)
-            .map_err(|e| HoprError::Strategy(e.to_string()))?
-            .resolve::<PacketPayload>(ticket_price, win_prob.as_f64());
+        let funding_cfg =
+            edgli::strategy::compute_funding_config(cfg).map_err(|e| HoprError::Strategy(e.to_string()))?;
+        let funding = funding_cfg.resolve::<PacketPayload>(ticket_price, win_prob.as_f64());
         Ok(balance::BalanceRecommendation {
-            channel_max_balance: balance::channel_max_balance(&funding),
+            pix_top_up,
+            kept_from_data: Some(edgli::strategy::funds_kept_from_data(
+                &funding_cfg,
+                cfg.min_open_channels,
+                ticket_price,
+                win_prob.as_f64(),
+                pix_top_up,
+                activation_fee_multiplier,
+            )),
+            channel_opening_stake: funding.initial_balance,
+            min_open_channels: cfg.min_open_channels,
             ..rec.into()
         })
     }

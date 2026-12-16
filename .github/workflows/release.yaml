@@ -81,7 +81,7 @@ jobs:
             exit 1
           fi
       - name: Release version
-        uses: hoprnet/hopr-workflows/actions/release-version@f15435652c572ad5688af679f0e2b153c98c9773 # release-version-v5.5.2
+        uses: hoprnet/hopr-workflows/actions/release-version@8acbb8d23ba01a84a0e11f3465a9c371c7790dee # release-version-v5.5.4
         with:
           source_branch: ${{ github.ref_name }}
           # Tag the commit build-binaries built, not a branch tip that may have moved since
