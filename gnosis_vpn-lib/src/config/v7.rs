@@ -28,7 +28,7 @@ use crate::connection::destination::{
     configured_overrides,
 };
 use crate::connection::options;
-use crate::exit_quality::{ConfigError as ExitQualityConfigError, Curve, ExitQualityConfig};
+use crate::exit_quality::{self, ConfigError as ExitQualityConfigError, Curve, ExitQualityConfig};
 use crate::hopr::blokli_config::BlokliConfig as HoprBlokliConfig;
 use crate::hopr::cowswap_config::{self, CowswapConfig};
 use crate::hopr::pix_config::PixConfig;
@@ -809,15 +809,6 @@ pub(super) struct CurveOverride {
     pub(super) missing: Option<f64>,
 }
 
-const EXIT_QUALITY_CURVES: [&str; 6] = [
-    "path_value",
-    "status_rtt_ms",
-    "last_session_mib_per_sec",
-    "free_slots_share",
-    "load_per_core",
-    "exit_channels",
-];
-
 fn apply_curve(curve: &mut Curve, value: Option<CurveOverride>) {
     let Some(value) = value else {
         return;
@@ -1233,7 +1224,11 @@ pub fn wrong_keys(table: &toml::Table) -> Vec<String> {
                     if matches!(k.as_str(), "quick_probe_max_age" | "last_session_half_life") {
                         continue;
                     }
-                    if !EXIT_QUALITY_CURVES.contains(&k.as_str()) {
+                    let is_curve = ExitQualityConfig::default()
+                        .curves()
+                        .iter()
+                        .any(|(kind, _)| exit_quality::config_key(*kind) == k);
+                    if !is_curve {
                         wrong.push(format!("exit_quality.{k}"));
                         continue;
                     }

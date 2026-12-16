@@ -79,20 +79,34 @@ pub enum ConfigError {
     ZeroHalfLife,
 }
 
+/// The `[exit_quality]` key of each input's curve.
+pub fn config_key(kind: QualityInputKind) -> &'static str {
+    match kind {
+        QualityInputKind::PathValue => "path_value",
+        QualityInputKind::StatusRttMs => "status_rtt_ms",
+        QualityInputKind::LastSessionMibPerSec => "last_session_mib_per_sec",
+        QualityInputKind::FreeSlotsShare => "free_slots_share",
+        QualityInputKind::LoadPerCore => "load_per_core",
+        QualityInputKind::ExitChannels => "exit_channels",
+    }
+}
+
 impl ExitQualityConfig {
-    pub fn curves(&self) -> [(&'static str, &Curve); 6] {
+    /// The one list of inputs; scoring, validation, logs and config keys all follow it.
+    pub fn curves(&self) -> [(QualityInputKind, &Curve); 6] {
         [
-            ("path_value", &self.path_value),
-            ("status_rtt_ms", &self.status_rtt_ms),
-            ("last_session_mib_per_sec", &self.last_session_mib_per_sec),
-            ("free_slots_share", &self.free_slots_share),
-            ("load_per_core", &self.load_per_core),
-            ("exit_channels", &self.exit_channels),
+            (QualityInputKind::PathValue, &self.path_value),
+            (QualityInputKind::StatusRttMs, &self.status_rtt_ms),
+            (QualityInputKind::LastSessionMibPerSec, &self.last_session_mib_per_sec),
+            (QualityInputKind::FreeSlotsShare, &self.free_slots_share),
+            (QualityInputKind::LoadPerCore, &self.load_per_core),
+            (QualityInputKind::ExitChannels, &self.exit_channels),
         ]
     }
 
     pub fn validate(&self) -> Result<(), ConfigError> {
-        for (curve, c) in self.curves() {
+        for (kind, c) in self.curves() {
+            let curve = config_key(kind);
             let is_weight_valid = c.weight.is_finite() && c.weight >= 0.0;
             if !is_weight_valid {
                 return Err(ConfigError::InvalidWeight { curve });
@@ -120,10 +134,14 @@ impl ExitQualityConfig {
         let curves: Vec<String> = self
             .curves()
             .iter()
-            .map(|(name, c)| {
+            .map(|(kind, c)| {
                 format!(
-                    "{name}(w={} zero={} full={} missing={})",
-                    c.weight, c.zero_at, c.full_at, c.missing
+                    "{}(w={} zero={} full={} missing={})",
+                    config_key(*kind),
+                    c.weight,
+                    c.zero_at,
+                    c.full_at,
+                    c.missing
                 )
             })
             .collect();
@@ -178,6 +196,17 @@ impl QualityInputs {
             last_session_age: last_session.map(|s| age_of(s.ended_at)),
         }
     }
+
+    fn value(&self, kind: QualityInputKind) -> Option<f64> {
+        match kind {
+            QualityInputKind::PathValue => Some(self.path_value),
+            QualityInputKind::StatusRttMs => self.status_rtt_ms,
+            QualityInputKind::LastSessionMibPerSec => self.last_session_mib_per_sec,
+            QualityInputKind::FreeSlotsShare => self.free_slots_share,
+            QualityInputKind::LoadPerCore => self.load_per_core,
+            QualityInputKind::ExitChannels => self.exit_channels.map(f64::from),
+        }
+    }
 }
 
 pub(crate) fn score(config: &ExitQualityConfig, inputs: &QualityInputs) -> ExitQuality {
@@ -185,51 +214,19 @@ pub(crate) fn score(config: &ExitQualityConfig, inputs: &QualityInputs) -> ExitQ
         let half_lives = age.as_secs_f64() / config.last_session_half_life.as_secs_f64();
         0.5_f64.powf(half_lives)
     });
-    // (kind, curve, input, share of the measurement still trusted)
-    let curve_inputs: [(QualityInputKind, &Curve, Option<f64>, f64); 6] = [
-        (
-            QualityInputKind::PathValue,
-            &config.path_value,
-            Some(inputs.path_value),
-            1.0,
-        ),
-        (
-            QualityInputKind::StatusRttMs,
-            &config.status_rtt_ms,
-            inputs.status_rtt_ms,
-            1.0,
-        ),
-        (
-            QualityInputKind::LastSessionMibPerSec,
-            &config.last_session_mib_per_sec,
-            inputs.last_session_mib_per_sec,
-            history,
-        ),
-        (
-            QualityInputKind::FreeSlotsShare,
-            &config.free_slots_share,
-            inputs.free_slots_share,
-            1.0,
-        ),
-        (
-            QualityInputKind::LoadPerCore,
-            &config.load_per_core,
-            inputs.load_per_core,
-            1.0,
-        ),
-        (
-            QualityInputKind::ExitChannels,
-            &config.exit_channels,
-            inputs.exit_channels.map(f64::from),
-            1.0,
-        ),
-    ];
-    let total: f64 = curve_inputs.iter().map(|(_, curve, _, _)| curve.weight).sum();
+    let total: f64 = config.curves().iter().map(|(_, curve)| curve.weight).sum();
     let percent = |share: f64| (share * 100.0).round() as u8;
     let mut weighted = 0.0;
     let mut measured = 0.0;
     let mut shown = Vec::new();
-    for (kind, curve, input, trusted) in curve_inputs {
+    for (kind, curve) in config.curves() {
+        let input = inputs.value(kind);
+        // Only the last session fades; stale quick-probe inputs are already dropped as missing.
+        let trusted = if kind == QualityInputKind::LastSessionMibPerSec {
+            history
+        } else {
+            1.0
+        };
         shown.push(QualityInput {
             kind,
             weight: percent(curve.weight / total),
