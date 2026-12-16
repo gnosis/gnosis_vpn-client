@@ -26,8 +26,6 @@ const GIB: u64 = 1024 * 1024 * 1024;
 // Available data up to which traffic is Empty and Low.
 const EMPTY_MAX_BYTES: u64 = 5 * GIB;
 const LOW_MAX_BYTES: u64 = 10 * GIB;
-// The amount to start with comes in whole steps of this much data.
-const MINIMUM_STEP_BYTES: u64 = 10 * GIB;
 // Available data the wxHOPR deficit tops the account up to.
 const DATA_TARGET_BYTES: u64 = 30 * GIB;
 // 0.0015 / 0.0035 xDAI, in wei
@@ -587,23 +585,6 @@ pub fn gas_level(node_xdai: Balance<XDai>) -> FundingLevel {
 pub struct UnknownChannelSize;
 
 impl BalanceRecommendation {
-    /// Raises `wxhopr` so a node funded with it starts past Low: the kept share, the fee to start
-    /// and `LOW_MAX_BYTES` of data, up to the next `MINIMUM_STEP_BYTES` at `price_per_byte`.
-    /// Unchanged without a price or the kept share.
-    pub fn starting_past_low(self, price_per_byte: Balance<WxHOPR>) -> Self {
-        let (Some(kept_from_data), false) = (self.kept_from_data, price_per_byte.is_zero()) else {
-            return self;
-        };
-        let past_low = kept_from_data + self.fee_to_start + price_per_byte * LOW_MAX_BYTES;
-        // In wxHOPR: at a tiny price the bytes don't fit a u64.
-        let step = price_per_byte * MINIMUM_STEP_BYTES;
-        let steps = past_low.max(self.wxhopr).amount() / step.amount() + 1;
-        Self {
-            wxhopr: Balance::from(step.amount() * steps),
-            ..self
-        }
-    }
-
     /// [`Self::kept_from_data`], which is unknown until the channel sizes are.
     pub fn kept_from_data(&self) -> Result<Balance<WxHOPR>, UnknownChannelSize> {
         self.kept_from_data.ok_or(UnknownChannelSize)
@@ -960,45 +941,6 @@ mod tests {
             level_status(nothing_kept, &with_data(11 * GB)).traffic,
             FundingLevel::Good
         );
-    }
-
-    #[test]
-    fn the_amount_to_start_with_is_past_low_in_steps_of_ten_gib() {
-        // At 10 wei per byte 10 GiB is about 107 W: 57 W kept and 10 GiB of data is under 20 GiB.
-        let price = Balance::<WxHOPR>::from(10u64);
-        let start = |rec: BalanceRecommendation| rec.starting_past_low(price).wxhopr;
-        assert_eq!(start(ideal_sizes(35, 22)), price * (20 * GB));
-
-        let with_fee = BalanceRecommendation {
-            fee_to_start: Balance::<WxHOPR>::from(60 * W),
-            ..ideal_sizes(35, 22)
-        };
-        assert_eq!(start(with_fee), price * (30 * GB));
-
-        let larger_minimum = BalanceRecommendation {
-            wxhopr: price * (31 * GB),
-            ..ideal_sizes(35, 22)
-        };
-        assert_eq!(start(larger_minimum), price * (40 * GB));
-
-        let no_price = ideal_sizes(35, 22).starting_past_low(Balance::zero());
-        assert_eq!(no_price.wxhopr, ideal_sizes(35, 22).wxhopr);
-    }
-
-    #[test]
-    fn the_amount_to_start_with_does_not_wrap_at_a_tiny_price() {
-        // At 1 wei per byte the kept share alone buys more bytes than a u64 holds.
-        let price = Balance::<WxHOPR>::from(1u64);
-        let kept = Balance::<WxHOPR>::from(u64::MAX) * 2;
-        let rec = BalanceRecommendation {
-            kept_from_data: Some(kept),
-            ..ideal(0, 0)
-        };
-        let step = price * MINIMUM_STEP_BYTES;
-        let start = rec.starting_past_low(price).wxhopr;
-        assert!(start > kept + price * LOW_MAX_BYTES);
-        assert!(start <= kept + price * LOW_MAX_BYTES + step);
-        assert!((start.amount() % step.amount()).is_zero());
     }
 
     #[test]

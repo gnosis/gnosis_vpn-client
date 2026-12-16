@@ -2537,7 +2537,6 @@ impl Core {
         let cfg = self.config.strategy.clone().into();
         let pix_pool = self.config.pix_strategy.pool_top_up();
         let activation_fee_multiplier = self.config.pix_strategy.activation_fee_multiplier;
-        let price_per_byte = self.config.pix_strategy.price_per_byte;
         if let Some(incentive_operations) = self.incentive_operations.clone() {
             tokio::spawn(async move {
                 cancel
@@ -2548,7 +2547,6 @@ impl Core {
                             cfg,
                             pix_pool,
                             activation_fee_multiplier,
-                            price_per_byte,
                             results_sender,
                         )
                         .await;

@@ -245,12 +245,9 @@ pub(crate) async fn minimum_balance_recommendation(
     cfg: edgli::strategy::IncentiveConfiguration,
     pix_pool: HoprBalance,
     activation_fee_multiplier: f64,
-    price_per_byte: HoprBalance,
     results_sender: mpsc::Sender<Results>,
 ) {
-    let res = run_minimum_balance_recommendation(incentive_operations, cfg, pix_pool, activation_fee_multiplier)
-        .await
-        .map(|rec| rec.starting_past_low(price_per_byte));
+    let res = run_minimum_balance_recommendation(incentive_operations, cfg, pix_pool, activation_fee_multiplier).await;
     let _ = results_sender.send(Results::MinimumBalanceRecommendation { res }).await;
 }
 
