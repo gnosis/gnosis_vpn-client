@@ -2,7 +2,8 @@
 use bytesize::ByteSize;
 use gnosis_vpn_ipc as ipc;
 
-const LEGEND: &str = "Destinations, best first (* connected, + probing, - failed; quality 0-100, ? path only)";
+const LEGEND: &str =
+    "Destinations, best first (* connected, + probing, - failed, · checked; quality 0-100, ? path only)";
 /// The longest source word plus its comma, so the columns after it line up.
 const SOURCE_COLUMN: usize = "overwritten,".len();
 
@@ -127,12 +128,18 @@ fn destination_line(
         Some(_) => rh.is_some_and(|rh| matches!(rh.state, ipc::RouteHealthState::CheckFailed { .. })),
         None => matches!(quick, Some(ipc::QuickProbeState::Failed { .. })),
     };
+    let has_check = matches!(
+        quick,
+        Some(ipc::QuickProbeState::Checked(_)) | Some(ipc::QuickProbeState::Checking { last: Some(_), .. })
+    );
     let marker = if is_connection {
         '*'
     } else if has_failed {
         '-'
     } else if is_probed {
         '+'
+    } else if has_check {
+        '·'
     } else {
         ' '
     };
@@ -398,6 +405,16 @@ mod tests {
         );
         assert!(lines.iter().all(|l| l.ends_with(" ago)")), "{out}");
         assert!(out.contains("Connected to berlin (since"), "{out}");
+    }
+
+    #[test]
+    fn a_checked_exit_without_another_marker_gets_a_dot() {
+        let mut status = status();
+        status.connection = ipc::Connection::Disconnected;
+        let berlin = status.destinations[0].route_health.as_mut().expect("tracked");
+        berlin.quick_probe = Some(quick_check(Some("0.9.2")));
+        let out = overview(&status);
+        assert!(out.lines().any(|l| l.starts_with("· berlin")), "{out}");
     }
 
     #[test]
