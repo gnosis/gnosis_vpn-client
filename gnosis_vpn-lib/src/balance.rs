@@ -584,10 +584,11 @@ impl BalanceRecommendation {
             return self;
         };
         let past_low = kept_from_data + self.fee_to_start + price_per_byte * LOW_MAX_BYTES;
-        let bytes = edgli::strategy::bytes_at_pix_price(past_low.max(self.wxhopr), price_per_byte);
-        let steps = bytes / MINIMUM_STEP_BYTES + 1;
+        // In wxHOPR: at a tiny price the bytes don't fit a u64.
+        let step = price_per_byte * MINIMUM_STEP_BYTES;
+        let steps = past_low.max(self.wxhopr).amount() / step.amount() + 1;
         Self {
-            wxhopr: price_per_byte * (steps * MINIMUM_STEP_BYTES),
+            wxhopr: Balance::from(step.amount() * steps),
             ..self
         }
     }
@@ -970,6 +971,22 @@ mod tests {
 
         let no_price = ideal_sizes(35, 22).starting_past_low(Balance::zero());
         assert_eq!(no_price.wxhopr, ideal_sizes(35, 22).wxhopr);
+    }
+
+    #[test]
+    fn the_amount_to_start_with_does_not_wrap_at_a_tiny_price() {
+        // At 1 wei per byte the kept share alone buys more bytes than a u64 holds.
+        let price = Balance::<WxHOPR>::from(1u64);
+        let kept = Balance::<WxHOPR>::from(u64::MAX) * 2;
+        let rec = BalanceRecommendation {
+            kept_from_data: Some(kept),
+            ..ideal(0, 0)
+        };
+        let step = price * MINIMUM_STEP_BYTES;
+        let start = rec.starting_past_low(price).wxhopr;
+        assert!(start > kept + price * LOW_MAX_BYTES);
+        assert!(start <= kept + price * LOW_MAX_BYTES + step);
+        assert!((start.amount() % step.amount()).is_zero());
     }
 
     #[test]
