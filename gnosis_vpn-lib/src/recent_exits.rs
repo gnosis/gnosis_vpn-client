@@ -7,7 +7,7 @@ use gnosis_vpn_ipc::{TunnelStatsSample, unix_ms};
 use serde::{Deserialize, Serialize};
 
 use crate::connection::destination::ExitKey;
-use crate::wg_tunnel::{HISTORY_CAPACITY, STATS_SAMPLE_PERIOD};
+use crate::wg_tunnel::STATS_SAMPLE_PERIOD;
 
 /// The length of the app's former recent list.
 const MAX_RECENT: usize = 6;
@@ -19,6 +19,8 @@ const FLOWING_RX_BYTES: u64 = 16 * 1024;
 const STALLED_TX_BYTES: u64 = 8 * 1024;
 /// Ten intervals; browsing on a good exit stays busy for under a minute, so a longer minimum keeps mostly slow exits.
 const MIN_BUSY: Duration = Duration::from_secs(40);
+/// An hour of busy 4 s intervals: bounds memory and keeps a long session's summary recent.
+const MAX_BUSY_RATES: usize = 900;
 
 #[derive(Debug, Default)]
 pub(crate) struct RecentExits {
@@ -26,8 +28,8 @@ pub(crate) struct RecentExits {
     recent: Vec<ExitKey>,
     /// Kept apart from `recent`, so an exit's history outlives its place in the short list.
     sessions: Vec<(ExitKey, SessionSummary)>,
-    /// The current session's samples across reconnects in place, so a stall that forced one still counts.
-    ongoing: Option<(ExitKey, VecDeque<TunnelStatsSample>)>,
+    /// Runs across reconnects in place, so a stall that forced one still counts.
+    ongoing: Option<OngoingSession>,
     unsaved: bool,
 }
 
@@ -35,7 +37,7 @@ pub(crate) struct RecentExits {
 pub(crate) struct SessionSummary {
     #[serde(with = "unix_ms")]
     pub ended_at: SystemTime,
-    /// 90th percentile of the busy intervals' rates over the session's last 20 min: short fetches never reach full speed, so a mean measures the user.
+    /// 90th percentile of the busy intervals' rates over the session's last hour of busy time: short fetches never reach full speed, so a mean measures the user.
     pub p90_rx_bytes_per_sec: u64,
 }
 
@@ -51,37 +53,57 @@ struct SessionEntry {
     last_session: SessionSummary,
 }
 
-impl SessionSummary {
-    /// None until the session was busy for [`MIN_BUSY`], which gives no stable rate.
-    fn from_samples<'a>(samples: impl IntoIterator<Item = &'a TunnelStatsSample>) -> Option<Self> {
-        let samples: Vec<&TunnelStatsSample> = samples.into_iter().collect();
-        let ended_at = samples.last()?.at;
-        let mut busy = Duration::ZERO;
-        let mut rates: Vec<f64> = Vec::new();
-        for pair in samples.windows(2) {
-            let (before, after) = (pair[0], pair[1]);
-            let elapsed = after.at.duration_since(before.at).unwrap_or(Duration::ZERO);
-            // A reconnect resets the counters, so a drop reads as no traffic.
-            let received = after.rx_bytes.saturating_sub(before.rx_bytes);
-            let sent = after.tx_bytes.saturating_sub(before.tx_bytes);
-            let is_flowing = received >= FLOWING_RX_BYTES;
-            let is_stalled = !is_flowing && sent >= STALLED_TX_BYTES;
-            let is_busy = is_flowing || is_stalled;
-            // Two samples this far apart straddle a reconnect in place, whose restarted counters say nothing about the gap.
-            let spans_a_gap = elapsed > STATS_SAMPLE_PERIOD.saturating_mul(2);
-            if !is_busy || elapsed.is_zero() || spans_a_gap {
-                continue;
-            }
-            busy += elapsed;
-            rates.push(received as f64 / elapsed.as_secs_f64());
+/// Fed one sample at a time, so idle time never pushes busy intervals out of a fixed window.
+#[derive(Debug)]
+struct OngoingSession {
+    key: ExitKey,
+    last: TunnelStatsSample,
+    busy: Duration,
+    /// Received bytes per second of each busy interval, newest last.
+    rates: VecDeque<f64>,
+}
+
+impl OngoingSession {
+    fn new(key: ExitKey, first: &TunnelStatsSample) -> Self {
+        Self {
+            key,
+            last: first.clone(),
+            busy: Duration::ZERO,
+            rates: VecDeque::new(),
         }
-        if busy < MIN_BUSY {
+    }
+
+    fn add(&mut self, sample: &TunnelStatsSample) {
+        let before = std::mem::replace(&mut self.last, sample.clone());
+        let elapsed = sample.at.duration_since(before.at).unwrap_or(Duration::ZERO);
+        // A reconnect resets the counters, so a drop reads as no traffic.
+        let received = sample.rx_bytes.saturating_sub(before.rx_bytes);
+        let sent = sample.tx_bytes.saturating_sub(before.tx_bytes);
+        let is_flowing = received >= FLOWING_RX_BYTES;
+        let is_stalled = !is_flowing && sent >= STALLED_TX_BYTES;
+        let is_busy = is_flowing || is_stalled;
+        // Two samples this far apart straddle a reconnect in place, whose restarted counters say nothing about the gap.
+        let spans_a_gap = elapsed > STATS_SAMPLE_PERIOD.saturating_mul(2);
+        if !is_busy || elapsed.is_zero() || spans_a_gap {
+            return;
+        }
+        self.busy += elapsed;
+        self.rates.push_back(received as f64 / elapsed.as_secs_f64());
+        if self.rates.len() > MAX_BUSY_RATES {
+            self.rates.pop_front();
+        }
+    }
+
+    /// None until the session was busy for [`MIN_BUSY`], which gives no stable rate.
+    fn summary(&self) -> Option<SessionSummary> {
+        if self.busy < MIN_BUSY {
             return None;
         }
+        let mut rates: Vec<f64> = self.rates.iter().copied().collect();
         rates.sort_by(f64::total_cmp);
         let p90_index = (rates.len() * 9).div_ceil(10) - 1;
-        Some(Self {
-            ended_at,
+        Some(SessionSummary {
+            ended_at: self.last.at,
             p90_rx_bytes_per_sec: rates[p90_index] as u64,
         })
     }
@@ -99,26 +121,24 @@ impl RecentExits {
         self.unsaved = true;
     }
 
-    /// A reconnect in place keeps the session going; its samples wait for [`Self::end_session`].
-    pub(crate) fn add_samples<'a>(&mut self, key: ExitKey, samples: impl IntoIterator<Item = &'a TunnelStatsSample>) {
-        let is_other_exit = self.ongoing.as_ref().is_some_and(|(known, _)| *known != key);
+    /// A reconnect in place keeps the session going until [`Self::end_session`].
+    pub(crate) fn add_sample(&mut self, key: ExitKey, sample: &TunnelStatsSample) {
+        let is_other_exit = self.ongoing.as_ref().is_some_and(|ongoing| ongoing.key != key);
         if is_other_exit {
             self.end_session();
         }
-        let (_, kept) = self.ongoing.get_or_insert_with(|| (key, VecDeque::new()));
-        kept.extend(samples.into_iter().cloned());
-        // The same window a single connection keeps.
-        while kept.len() > HISTORY_CAPACITY {
-            kept.pop_front();
+        match &mut self.ongoing {
+            Some(ongoing) => ongoing.add(sample),
+            None => self.ongoing = Some(OngoingSession::new(key, sample)),
         }
     }
 
     pub(crate) fn end_session(&mut self) {
-        let Some((key, samples)) = self.ongoing.take() else {
+        let Some(ongoing) = self.ongoing.take() else {
             return;
         };
-        if let Some(summary) = SessionSummary::from_samples(&samples) {
-            self.record_session(key, summary);
+        if let Some(summary) = ongoing.summary() {
+            self.record_session(ongoing.key, summary);
         }
     }
 
@@ -260,20 +280,50 @@ mod tests {
     const IDLE: (u64, u64) = (148, 4800);
     const STALL: (u64, u64) = (0, 16 * 1024);
 
+    fn feed(recent: &mut RecentExits, n: u8, list: &[TunnelStatsSample]) {
+        for sample in list {
+            recent.add_sample(key(n), sample);
+        }
+    }
+
+    /// One session on one exit, ended after its last sample.
+    fn summary_of(list: &[TunnelStatsSample]) -> Option<SessionSummary> {
+        let mut recent = RecentExits::default();
+        feed(&mut recent, 1, list);
+        recent.end_session();
+        recent.last_session(key(1)).copied()
+    }
+
     #[test]
     fn idle_time_is_left_out_of_the_rate() {
         let mut steps = vec![IDLE; 50];
         steps.extend([BUSY; 15]);
         steps.extend([IDLE; 50]);
-        let summary = SessionSummary::from_samples(&samples(&steps)).expect("busy for 60 s");
+        let summary = summary_of(&samples(&steps)).expect("busy for 60 s");
         assert_eq!(summary.p90_rx_bytes_per_sec, 256 * 1024);
+    }
+
+    #[test]
+    fn a_long_idle_tail_keeps_the_busy_start() {
+        let mut steps = vec![BUSY; 15];
+        steps.extend([IDLE; 600]);
+        let summary = summary_of(&samples(&steps)).expect("busy for 60 s, then 40 min idle");
+        assert_eq!(summary.p90_rx_bytes_per_sec, 256 * 1024);
+    }
+
+    #[test]
+    fn only_the_last_hour_of_busy_time_counts() {
+        let mut steps = vec![FAST; MAX_BUSY_RATES];
+        steps.extend(vec![SLOW; MAX_BUSY_RATES]);
+        let summary = summary_of(&samples(&steps)).expect("busy");
+        assert_eq!(summary.p90_rx_bytes_per_sec, 16 * 1024);
     }
 
     #[test]
     fn short_fetches_do_not_drag_the_rate_down() {
         let mut steps = vec![SLOW; 9];
         steps.extend([FAST; 2]);
-        let summary = SessionSummary::from_samples(&samples(&steps)).expect("busy for 44 s");
+        let summary = summary_of(&samples(&steps)).expect("busy for 44 s");
         assert_eq!(summary.p90_rx_bytes_per_sec, 1024 * 1024);
     }
 
@@ -281,7 +331,7 @@ mod tests {
     fn sending_into_silence_counts_as_busy() {
         let mut steps = vec![STALL; 2];
         steps.extend([BUSY; 9]);
-        let summary = SessionSummary::from_samples(&samples(&steps)).expect("busy for 44 s");
+        let summary = summary_of(&samples(&steps)).expect("busy for 44 s");
         assert_eq!(summary.p90_rx_bytes_per_sec, 256 * 1024);
     }
 
@@ -289,7 +339,7 @@ mod tests {
     fn pings_and_keepalives_are_idle() {
         let mut steps = vec![BUSY; 9];
         steps.extend([IDLE; 100]);
-        assert_eq!(SessionSummary::from_samples(&samples(&steps)), None);
+        assert_eq!(summary_of(&samples(&steps)), None);
     }
 
     #[test]
@@ -299,7 +349,7 @@ mod tests {
         for sample in &mut list[10..] {
             sample.rx_bytes -= at_reset;
         }
-        let summary = SessionSummary::from_samples(&list).expect("busy");
+        let summary = summary_of(&list).expect("busy");
         assert_eq!(summary.p90_rx_bytes_per_sec, 256 * 1024);
     }
 
@@ -315,8 +365,8 @@ mod tests {
     #[test]
     fn a_stall_that_forced_a_reconnect_still_counts() {
         let mut recent = RecentExits::default();
-        recent.add_samples(key(1), &samples(&[STALL; 10]));
-        recent.add_samples(key(1), &reconnected(&[BUSY; 1]));
+        feed(&mut recent, 1, &samples(&[STALL; 10]));
+        feed(&mut recent, 1, &reconnected(&[BUSY; 1]));
         recent.end_session();
         let session = recent.last_session(key(1)).expect("busy for 44 s across the reconnect");
         assert_eq!(session.p90_rx_bytes_per_sec, 0);
@@ -326,9 +376,9 @@ mod tests {
     #[test]
     fn the_reconnect_gap_is_no_busy_interval() {
         let mut recent = RecentExits::default();
-        recent.add_samples(key(1), &samples(&[IDLE; 5]));
+        feed(&mut recent, 1, &samples(&[IDLE; 5]));
         // The new connection's first sample already passes the old counters, 84 s after the last old one.
-        recent.add_samples(key(1), &reconnected(&[BUSY; 9])[1..]);
+        feed(&mut recent, 1, &reconnected(&[BUSY; 9])[1..]);
         recent.end_session();
         assert_eq!(recent.last_session(key(1)), None, "32 s busy without the gap");
     }
@@ -336,8 +386,8 @@ mod tests {
     #[test]
     fn samples_of_another_exit_end_the_session() {
         let mut recent = RecentExits::default();
-        recent.add_samples(key(1), &samples(&[BUSY; 11]));
-        recent.add_samples(key(2), &reconnected(&[BUSY; 2]));
+        feed(&mut recent, 1, &samples(&[BUSY; 11]));
+        feed(&mut recent, 2, &reconnected(&[BUSY; 2]));
         assert!(recent.last_session(key(1)).is_some());
         assert_eq!(recent.last_session(key(2)), None, "still ongoing");
     }

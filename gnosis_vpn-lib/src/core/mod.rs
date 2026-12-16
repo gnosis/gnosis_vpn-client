@@ -547,9 +547,6 @@ impl Core {
 
     async fn shut_down(&mut self) {
         // The loop ends here, so a live session is summarised and saved now or never.
-        if let Phase::Connected(conn) | Phase::Connecting(conn) = &self.phase {
-            self.recent_exits.add_samples(conn.destination.key(), &conn.wg_stats);
-        }
         self.recent_exits.end_session();
         self.sync_recent_exits().await;
         self.phase = Phase::ShuttingDown;
@@ -1366,10 +1363,12 @@ impl Core {
 
             Results::WgStatsSample(sample) => match self.phase.clone() {
                 Phase::Connecting(mut conn) => {
+                    self.recent_exits.add_sample(conn.destination.key(), &sample);
                     conn.record_wg_stats(sample);
                     self.phase = Phase::Connecting(conn);
                 }
                 Phase::Connected(mut conn) => {
+                    self.recent_exits.add_sample(conn.destination.key(), &sample);
                     let stall = conn.record_wg_stats(sample);
                     let main_session_id = conn
                         .ping_session
@@ -3728,7 +3727,6 @@ impl Core {
     }
 
     fn disconnect_from_connection(&mut self, conn: &connection::up::Up, results_sender: &mpsc::Sender<Results>) {
-        self.recent_exits.add_samples(conn.destination.key(), &conn.wg_stats);
         self.recent_exits.end_session();
         self.close_relayer_sidecar(conn);
         self.cancel_session_deposits(closed_sessions(conn, None));
@@ -3765,7 +3763,6 @@ impl Core {
         // Hold before the side-car closes: the pump-stop wait below runs before the event loop syncs the hold.
         self.phase = Phase::HoprRunning;
         self.sync_pix_deposit_hold();
-        self.recent_exits.add_samples(conn.destination.key(), &conn.wg_stats);
         self.close_relayer_sidecar(&conn);
         let resume = connection::up::Resume::try_from(&conn).map(|mut resume| {
             resume.paid_pseudonym = self.paid_pseudonym(&conn).or(conn.unoffered_paid_pseudonym);
