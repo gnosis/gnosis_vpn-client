@@ -7,7 +7,6 @@ use gnosis_vpn_ipc::{TunnelStatsSample, unix_ms};
 use serde::{Deserialize, Serialize};
 
 use crate::connection::destination::ExitKey;
-use crate::wg_tunnel::STATS_SAMPLE_PERIOD;
 
 /// The length of the app's former recent list.
 const MAX_RECENT: usize = 6;
@@ -58,6 +57,8 @@ struct SessionEntry {
 struct OngoingSession {
     key: ExitKey,
     last: TunnelStatsSample,
+    /// The next pump's counters start from zero, so its first sample is only a baseline.
+    pump_restarted: bool,
     busy: Duration,
     /// Received bytes per second of each busy interval, newest last.
     rates: VecDeque<f64>,
@@ -68,6 +69,7 @@ impl OngoingSession {
         Self {
             key,
             last: first.clone(),
+            pump_restarted: false,
             busy: Duration::ZERO,
             rates: VecDeque::new(),
         }
@@ -75,16 +77,17 @@ impl OngoingSession {
 
     fn add(&mut self, sample: &TunnelStatsSample) {
         let before = std::mem::replace(&mut self.last, sample.clone());
+        if self.pump_restarted {
+            self.pump_restarted = false;
+            return;
+        }
         let elapsed = sample.at.duration_since(before.at).unwrap_or(Duration::ZERO);
-        // A reconnect resets the counters, so a drop reads as no traffic.
         let received = sample.rx_bytes.saturating_sub(before.rx_bytes);
         let sent = sample.tx_bytes.saturating_sub(before.tx_bytes);
         let is_flowing = received >= FLOWING_RX_BYTES;
         let is_stalled = !is_flowing && sent >= STALLED_TX_BYTES;
         let is_busy = is_flowing || is_stalled;
-        // Two samples this far apart straddle a reconnect in place, whose restarted counters say nothing about the gap.
-        let spans_a_gap = elapsed > STATS_SAMPLE_PERIOD.saturating_mul(2);
-        if !is_busy || elapsed.is_zero() || spans_a_gap {
+        if !is_busy || elapsed.is_zero() {
             return;
         }
         self.busy += elapsed;
@@ -130,6 +133,12 @@ impl RecentExits {
         match &mut self.ongoing {
             Some(ongoing) => ongoing.add(sample),
             None => self.ongoing = Some(OngoingSession::new(key, sample)),
+        }
+    }
+
+    pub(crate) fn restart_pump(&mut self) {
+        if let Some(ongoing) = &mut self.ongoing {
+            ongoing.pump_restarted = true;
         }
     }
 
@@ -366,6 +375,7 @@ mod tests {
     fn a_stall_that_forced_a_reconnect_still_counts() {
         let mut recent = RecentExits::default();
         feed(&mut recent, 1, &samples(&[STALL; 10]));
+        recent.restart_pump();
         feed(&mut recent, 1, &reconnected(&[BUSY; 1]));
         recent.end_session();
         let session = recent.last_session(key(1)).expect("busy for 44 s across the reconnect");
@@ -377,10 +387,15 @@ mod tests {
     fn the_reconnect_gap_is_no_busy_interval() {
         let mut recent = RecentExits::default();
         feed(&mut recent, 1, &samples(&[IDLE; 5]));
-        // The new connection's first sample already passes the old counters, 84 s after the last old one.
-        feed(&mut recent, 1, &reconnected(&[BUSY; 9])[1..]);
+        recent.restart_pump();
+        // A fast reconnect: the new pump's first sample passes the old counters 6 s after the last old one.
+        let mut fresh = samples(&[BUSY; 10]);
+        for sample in &mut fresh {
+            sample.at += Duration::from_secs(22);
+        }
+        feed(&mut recent, 1, &fresh[1..]);
         recent.end_session();
-        assert_eq!(recent.last_session(key(1)), None, "32 s busy without the gap");
+        assert_eq!(recent.last_session(key(1)), None, "36 s busy without the gap");
     }
 
     #[test]

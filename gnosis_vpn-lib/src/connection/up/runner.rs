@@ -611,7 +611,7 @@ impl Runner {
                 .run_until_cancelled(async move {
                     while let Some(sample) = sample_rx.recv().await {
                         if forward_results_sender
-                            .send(Results::WgStatsSample(sample))
+                            .send(Results::WgStatsSample { sample, generation })
                             .await
                             .is_err()
                         {

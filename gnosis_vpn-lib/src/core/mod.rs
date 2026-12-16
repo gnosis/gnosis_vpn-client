@@ -1386,7 +1386,14 @@ impl Core {
                 }
             }
 
-            Results::WgStatsSample(sample) => match self.phase.clone() {
+            Results::WgStatsSample { sample, generation } => match self.phase.clone() {
+                _ if generation != self.connection_generation => {
+                    tracing::debug!(
+                        generation,
+                        current = self.connection_generation,
+                        "dropping stats sample of a replaced pump"
+                    );
+                }
                 Phase::Connecting(mut conn) => {
                     self.recent_exits.add_sample(conn.destination.key(), &sample);
                     conn.record_wg_stats(sample);
@@ -3841,6 +3848,7 @@ impl Core {
         self.phase = Phase::HoprRunning;
         self.sync_pix_deposit_hold();
         self.close_relayer_sidecar(&conn);
+        self.recent_exits.restart_pump();
         let resume = connection::up::Resume::try_from(&conn).map(|mut resume| {
             resume.paid_pseudonym = self.paid_pseudonym(&conn).or(conn.unoffered_paid_pseudonym);
             resume

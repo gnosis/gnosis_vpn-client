@@ -165,8 +165,11 @@ pub(crate) enum Results {
     TunnelPingResult {
         rtt: Result<Duration, String>,
     },
-    /// A new WireGuard telemetry sample from the running pump.
-    WgStatsSample(crate::wg_tunnel::TunnelStatsSample),
+    /// A new WireGuard telemetry sample from the running pump; `generation` drops a replaced pump's queued samples.
+    WgStatsSample {
+        sample: crate::wg_tunnel::TunnelStatsSample,
+        generation: u64,
+    },
     /// `generation` names the probe that sent it, so a replaced probe's events are dropped.
     Probe {
         generation: u64,
@@ -1173,9 +1176,11 @@ impl Display for Results {
                 Ok(d) => write!(f, "TunnelPingResult: {:.1}ms", d.as_secs_f64() * 1000.0),
                 Err(err) => write!(f, "TunnelPingResult: Error({})", err),
             },
-            Results::WgStatsSample(sample) => {
-                write!(f, "WgStatsSample: tx={} rx={}", sample.tx_bytes, sample.rx_bytes)
-            }
+            Results::WgStatsSample { sample, generation } => write!(
+                f,
+                "WgStatsSample: tx={} rx={} (generation={})",
+                sample.tx_bytes, sample.rx_bytes, generation
+            ),
             Results::SurbRampTick => write!(f, "SurbRampTick"),
             Results::OtherVpns { res } => match res {
                 Ok(interfaces) => write!(f, "OtherVpns: {}", interfaces.join(", ")),
