@@ -7,7 +7,7 @@ use gnosis_vpn_ipc::{TunnelStatsSample, unix_ms};
 use serde::{Deserialize, Serialize};
 
 use crate::connection::destination::ExitKey;
-use crate::wg_tunnel::HISTORY_CAPACITY;
+use crate::wg_tunnel::{HISTORY_CAPACITY, STATS_SAMPLE_PERIOD};
 
 /// The length of the app's former recent list.
 const MAX_RECENT: usize = 6;
@@ -67,7 +67,9 @@ impl SessionSummary {
             let is_flowing = received >= FLOWING_RX_BYTES;
             let is_stalled = !is_flowing && sent >= STALLED_TX_BYTES;
             let is_busy = is_flowing || is_stalled;
-            if !is_busy || elapsed.is_zero() {
+            // Two samples this far apart straddle a reconnect in place, whose restarted counters say nothing about the gap.
+            let spans_a_gap = elapsed > STATS_SAMPLE_PERIOD.saturating_mul(2);
+            if !is_busy || elapsed.is_zero() || spans_a_gap {
                 continue;
             }
             busy += elapsed;
@@ -319,6 +321,16 @@ mod tests {
         let session = recent.last_session(key(1)).expect("busy for 44 s across the reconnect");
         assert_eq!(session.p90_rx_bytes_per_sec, 0);
         assert_eq!(session.ended_at, SystemTime::UNIX_EPOCH + Duration::from_secs(104));
+    }
+
+    #[test]
+    fn the_reconnect_gap_is_no_busy_interval() {
+        let mut recent = RecentExits::default();
+        recent.add_samples(key(1), &samples(&[IDLE; 5]));
+        // The new connection's first sample already passes the old counters, 84 s after the last old one.
+        recent.add_samples(key(1), &reconnected(&[BUSY; 9])[1..]);
+        recent.end_session();
+        assert_eq!(recent.last_session(key(1)), None, "32 s busy without the gap");
     }
 
     #[test]
