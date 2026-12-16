@@ -435,7 +435,7 @@ path    = { hops = 1 }
 # path_value = { weight = 0.36, zero_at = 0.1, full_at = 0.5, missing = 0.0 }
 # quick-probe round trip to the exit's status endpoint
 # status_rtt_ms = { weight = 0.24, zero_at = 300, full_at = 150, missing = 0.25 }
-# the 90th percentile of the last session's 4 s receive rates, busy intervals only
+# the 90th percentile of the last session's 4 s receive rates over its last 20 min, busy intervals only, across reconnects
 # last_session_mib_per_sec = { weight = 0.40, zero_at = 0.1, full_at = 0.5, missing = 0.75 }
 # free slots as a share of the exit's total
 # free_slots_share = { weight = 0.0, zero_at = 0.0, full_at = 0.5, missing = 0.5 }

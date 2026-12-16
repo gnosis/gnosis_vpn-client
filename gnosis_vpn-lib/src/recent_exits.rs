@@ -1,4 +1,5 @@
 //! Recently connected exits and how each exit's last session went, kept across restarts as a hint.
+use std::collections::VecDeque;
 use std::path::Path;
 use std::time::{Duration, SystemTime};
 
@@ -6,6 +7,7 @@ use gnosis_vpn_ipc::{TunnelStatsSample, unix_ms};
 use serde::{Deserialize, Serialize};
 
 use crate::connection::destination::ExitKey;
+use crate::wg_tunnel::HISTORY_CAPACITY;
 
 /// The length of the app's former recent list.
 const MAX_RECENT: usize = 6;
@@ -24,6 +26,8 @@ pub(crate) struct RecentExits {
     recent: Vec<ExitKey>,
     /// Kept apart from `recent`, so an exit's history outlives its place in the short list.
     sessions: Vec<(ExitKey, SessionSummary)>,
+    /// The current session's samples across reconnects in place, so a stall that forced one still counts.
+    ongoing: Option<(ExitKey, VecDeque<TunnelStatsSample>)>,
     unsaved: bool,
 }
 
@@ -31,7 +35,7 @@ pub(crate) struct RecentExits {
 pub(crate) struct SessionSummary {
     #[serde(with = "unix_ms")]
     pub ended_at: SystemTime,
-    /// 90th percentile of the busy intervals' rates: short fetches never reach full speed, so a mean measures the user.
+    /// 90th percentile of the busy intervals' rates over the session's last 20 min: short fetches never reach full speed, so a mean measures the user.
     pub p90_rx_bytes_per_sec: u64,
 }
 
@@ -49,11 +53,9 @@ struct SessionEntry {
 
 impl SessionSummary {
     /// None until the session was busy for [`MIN_BUSY`], which gives no stable rate.
-    pub(crate) fn from_samples<'a>(
-        samples: impl IntoIterator<Item = &'a TunnelStatsSample>,
-        ended_at: SystemTime,
-    ) -> Option<Self> {
+    fn from_samples<'a>(samples: impl IntoIterator<Item = &'a TunnelStatsSample>) -> Option<Self> {
         let samples: Vec<&TunnelStatsSample> = samples.into_iter().collect();
+        let ended_at = samples.last()?.at;
         let mut busy = Duration::ZERO;
         let mut rates: Vec<f64> = Vec::new();
         for pair in samples.windows(2) {
@@ -95,7 +97,30 @@ impl RecentExits {
         self.unsaved = true;
     }
 
-    pub(crate) fn record_session(&mut self, key: ExitKey, summary: SessionSummary) {
+    /// A reconnect in place keeps the session going; its samples wait for [`Self::end_session`].
+    pub(crate) fn add_samples<'a>(&mut self, key: ExitKey, samples: impl IntoIterator<Item = &'a TunnelStatsSample>) {
+        let is_other_exit = self.ongoing.as_ref().is_some_and(|(known, _)| *known != key);
+        if is_other_exit {
+            self.end_session();
+        }
+        let (_, kept) = self.ongoing.get_or_insert_with(|| (key, VecDeque::new()));
+        kept.extend(samples.into_iter().cloned());
+        // The same window a single connection keeps.
+        while kept.len() > HISTORY_CAPACITY {
+            kept.pop_front();
+        }
+    }
+
+    pub(crate) fn end_session(&mut self) {
+        let Some((key, samples)) = self.ongoing.take() else {
+            return;
+        };
+        if let Some(summary) = SessionSummary::from_samples(&samples) {
+            self.record_session(key, summary);
+        }
+    }
+
+    fn record_session(&mut self, key: ExitKey, summary: SessionSummary) {
         tracing::info!(
             exit = %key,
             p90_rx_bytes_per_sec = summary.p90_rx_bytes_per_sec,
@@ -184,6 +209,7 @@ fn parse(content: &str) -> Result<RecentExits, String> {
     Ok(RecentExits {
         recent,
         sessions,
+        ongoing: None,
         unsaved: false,
     })
 }
@@ -237,7 +263,7 @@ mod tests {
         let mut steps = vec![IDLE; 50];
         steps.extend([BUSY; 15]);
         steps.extend([IDLE; 50]);
-        let summary = SessionSummary::from_samples(&samples(&steps), SystemTime::UNIX_EPOCH).expect("busy for 60 s");
+        let summary = SessionSummary::from_samples(&samples(&steps)).expect("busy for 60 s");
         assert_eq!(summary.p90_rx_bytes_per_sec, 256 * 1024);
     }
 
@@ -245,7 +271,7 @@ mod tests {
     fn short_fetches_do_not_drag_the_rate_down() {
         let mut steps = vec![SLOW; 9];
         steps.extend([FAST; 2]);
-        let summary = SessionSummary::from_samples(&samples(&steps), SystemTime::UNIX_EPOCH).expect("busy for 44 s");
+        let summary = SessionSummary::from_samples(&samples(&steps)).expect("busy for 44 s");
         assert_eq!(summary.p90_rx_bytes_per_sec, 1024 * 1024);
     }
 
@@ -253,7 +279,7 @@ mod tests {
     fn sending_into_silence_counts_as_busy() {
         let mut steps = vec![STALL; 2];
         steps.extend([BUSY; 9]);
-        let summary = SessionSummary::from_samples(&samples(&steps), SystemTime::UNIX_EPOCH).expect("busy for 44 s");
+        let summary = SessionSummary::from_samples(&samples(&steps)).expect("busy for 44 s");
         assert_eq!(summary.p90_rx_bytes_per_sec, 256 * 1024);
     }
 
@@ -261,10 +287,7 @@ mod tests {
     fn pings_and_keepalives_are_idle() {
         let mut steps = vec![BUSY; 9];
         steps.extend([IDLE; 100]);
-        assert_eq!(
-            SessionSummary::from_samples(&samples(&steps), SystemTime::UNIX_EPOCH),
-            None
-        );
+        assert_eq!(SessionSummary::from_samples(&samples(&steps)), None);
     }
 
     #[test]
@@ -274,8 +297,37 @@ mod tests {
         for sample in &mut list[10..] {
             sample.rx_bytes -= at_reset;
         }
-        let summary = SessionSummary::from_samples(&list, SystemTime::UNIX_EPOCH).expect("busy");
+        let summary = SessionSummary::from_samples(&list).expect("busy");
         assert_eq!(summary.p90_rx_bytes_per_sec, 256 * 1024);
+    }
+
+    /// The second connection's counters start over, 100 s after the first one's samples began.
+    fn reconnected(steps: &[(u64, u64)]) -> Vec<TunnelStatsSample> {
+        let mut list = samples(steps);
+        for sample in &mut list {
+            sample.at += Duration::from_secs(100);
+        }
+        list
+    }
+
+    #[test]
+    fn a_stall_that_forced_a_reconnect_still_counts() {
+        let mut recent = RecentExits::default();
+        recent.add_samples(key(1), &samples(&[STALL; 10]));
+        recent.add_samples(key(1), &reconnected(&[BUSY; 1]));
+        recent.end_session();
+        let session = recent.last_session(key(1)).expect("busy for 44 s across the reconnect");
+        assert_eq!(session.p90_rx_bytes_per_sec, 0);
+        assert_eq!(session.ended_at, SystemTime::UNIX_EPOCH + Duration::from_secs(104));
+    }
+
+    #[test]
+    fn samples_of_another_exit_end_the_session() {
+        let mut recent = RecentExits::default();
+        recent.add_samples(key(1), &samples(&[BUSY; 11]));
+        recent.add_samples(key(2), &reconnected(&[BUSY; 2]));
+        assert!(recent.last_session(key(1)).is_some());
+        assert_eq!(recent.last_session(key(2)), None, "still ongoing");
     }
 
     #[test]

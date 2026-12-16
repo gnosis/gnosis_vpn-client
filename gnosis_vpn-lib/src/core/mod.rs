@@ -33,7 +33,7 @@ use crate::hopr::{self, Hopr, HoprError, config as hopr_config, identity};
 use crate::network_probing::{self, Activity, NetworkProbing, Plan};
 use crate::peer::Peer;
 use crate::probe::{self, OpenRetries, Probe};
-use crate::recent_exits::{RecentExits, SessionSummary};
+use crate::recent_exits::RecentExits;
 use crate::route_health::RouteHealth;
 use crate::worker_params::{self, WorkerParams};
 use crate::{balance, foreign_vpn, log_output, wire, wireguard};
@@ -547,11 +547,10 @@ impl Core {
 
     async fn shut_down(&mut self) {
         // The loop ends here, so a live session is summarised and saved now or never.
-        if let Phase::Connected(conn) | Phase::Connecting(conn) = &self.phase
-            && let Some(summary) = SessionSummary::from_samples(&conn.wg_stats, SystemTime::now())
-        {
-            self.recent_exits.record_session(conn.destination.key(), summary);
+        if let Phase::Connected(conn) | Phase::Connecting(conn) = &self.phase {
+            self.recent_exits.add_samples(conn.destination.key(), &conn.wg_stats);
         }
+        self.recent_exits.end_session();
         self.sync_recent_exits().await;
         self.phase = Phase::ShuttingDown;
         // no need to recreate cancellation tokens after shutdown
@@ -3712,9 +3711,8 @@ impl Core {
     }
 
     fn disconnect_from_connection(&mut self, conn: &connection::up::Up, results_sender: &mpsc::Sender<Results>) {
-        if let Some(summary) = SessionSummary::from_samples(&conn.wg_stats, SystemTime::now()) {
-            self.recent_exits.record_session(conn.destination.key(), summary);
-        }
+        self.recent_exits.add_samples(conn.destination.key(), &conn.wg_stats);
+        self.recent_exits.end_session();
         self.close_relayer_sidecar(conn);
         self.cancel_session_deposits(closed_sessions(conn, None));
         self.cancel_connection.cancel();
@@ -3750,6 +3748,7 @@ impl Core {
         // Hold before the side-car closes: the pump-stop wait below runs before the event loop syncs the hold.
         self.phase = Phase::HoprRunning;
         self.sync_pix_deposit_hold();
+        self.recent_exits.add_samples(conn.destination.key(), &conn.wg_stats);
         self.close_relayer_sidecar(&conn);
         let resume = connection::up::Resume::try_from(&conn).map(|mut resume| {
             resume.paid_pseudonym = self.paid_pseudonym(&conn).or(conn.unoffered_paid_pseudonym);
@@ -3826,6 +3825,8 @@ impl Core {
 
     /// A user action rotates the key: the kept registration is removed at the exit and the device torn down.
     async fn abandon_resume(&mut self, results_sender: &mpsc::Sender<Results>) {
+        // A session stuck in its reconnect gap ends here.
+        self.recent_exits.end_session();
         let Some(resume) = self.resume.take() else { return };
         tracing::info!(%resume, "explicit command replaces pending reconnect - new key");
         self.cancel_session_deposits(resume.paid_pseudonym);
