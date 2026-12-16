@@ -3022,12 +3022,20 @@ impl Core {
         let Some(rh) = self.route_healths.get_mut(&probe.key()) else {
             return;
         };
-        if let ipc::RouteHealthState::CheckFailed { error } = probe.phase() {
+        let phase = probe.phase();
+        if let ipc::RouteHealthState::CheckFailed { error } = phase {
             rh.keep_probe_failure(error, SystemTime::now());
             return;
         }
         if let Some(check) = probe.last_check() {
             rh.keep_probe_check(check);
+            return;
+        }
+        // An exit without our API also fails the versioned checks, so its verdict never comes with a complete check.
+        if let ipc::RouteHealthState::Incompatible { offered } = phase {
+            let offered: Vec<String> = offered.iter().map(ToString::to_string).collect();
+            let error = format!("exit offers no API version of ours ({})", offered.join(", "));
+            rh.keep_probe_failure(error, SystemTime::now());
         }
     }
 
@@ -7395,6 +7403,35 @@ mod tests {
         )
         .await;
         reply.await.expect("unprobe answered")
+    }
+
+    #[tokio::test]
+    async fn unprobe_keeps_an_incompatible_verdict_without_a_complete_check() {
+        let TestCore { mut core, results, .. } = core_with_routable_exit().await;
+        let mut probe = Probe::without_task(destination("exit"), 1);
+        probe.apply(probe::Event::Opened {
+            session: session_metadata(),
+            since: SystemTime::UNIX_EPOCH,
+        });
+        probe.apply(probe::Event::Version {
+            checked_at: SystemTime::UNIX_EPOCH,
+            versions: probe::ExitVersions {
+                api: vec![probe::ApiVersion::new(99)],
+                server: None,
+            },
+        });
+        core.user_probe = Some(probe);
+
+        unprobe_reply(&mut core, &results).await;
+
+        let status = core.build_status();
+        let view = status.destinations[0].route_health.as_ref().expect("tracked");
+        assert!(
+            matches!(&view.state, ipc::RouteHealthState::CheckFailed { error } if error.contains("no API version")),
+            "{:?}",
+            view.state
+        );
+        assert_eq!(view.quality, None);
     }
 
     #[tokio::test]
