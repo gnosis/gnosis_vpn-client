@@ -3571,11 +3571,20 @@ impl Core {
                 let last_session = self.recent_exits.last_session(dest.key());
                 let inputs = rh.quality_inputs(&self.config.exit_quality, probe, last_session, now)?;
                 let quality = exit_quality::score(&self.config.exit_quality, &inputs);
-                Some((dest.key(), inputs, quality))
+                Some((dest, inputs, quality))
             })
             .collect();
-        scored.sort_by_key(|(_, _, quality)| std::cmp::Reverse(quality.score));
+        // Ties by id, as in status, so a connect-time rank matches the list.
+        scored.sort_by(|(a, _, quality_a), (b, _, quality_b)| {
+            quality_b
+                .score
+                .cmp(&quality_a.score)
+                .then_with(|| a.connect_id.cmp(&b.connect_id))
+        });
         scored
+            .into_iter()
+            .map(|(dest, inputs, quality)| (dest.key(), inputs, quality))
+            .collect()
     }
 
     /// Debug lines only on change, so a field log shows each score's inputs without one line per status.
