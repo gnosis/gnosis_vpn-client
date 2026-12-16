@@ -2,7 +2,7 @@
 use bytesize::ByteSize;
 use gnosis_vpn_ipc as ipc;
 
-const LEGEND: &str = "Destinations, best first (marker: * connection, + probed, - check failed; quality: 0-100, * path only, rest defaults)";
+const LEGEND: &str = "Destinations, best first (marker: * connection, + live probe running, - last check failed; quality: 0-100, ? path only, rest defaults)";
 /// The longest source word plus its comma, so the columns after it line up.
 const SOURCE_COLUMN: usize = "overwritten,".len();
 
@@ -164,7 +164,7 @@ fn quality_word(quality: &ipc::ExitQuality) -> String {
         .filter(|input| input.weight > 0 && input.kind != ipc::QualityInputKind::PathValue)
         .all(|input| input.value.is_none());
     if is_path_only {
-        return format!("{}*", quality.score);
+        return format!("{}?", quality.score);
     }
     quality.score.to_string()
 }
@@ -389,11 +389,11 @@ mod tests {
             .collect();
         assert_eq!(lines.len(), 2, "{out}");
         assert!(
-            lines[0].starts_with("* berlin            discovered,  country: DE, routable, 72* quality, v0.9.2 ("),
+            lines[0].starts_with("* berlin            discovered,  country: DE, routable, 72? quality, v0.9.2 ("),
             "{out}"
         );
         assert!(
-            lines[1].starts_with("- frankfurt-long-id discovered,  country: DE, routable, 72* quality, failed ("),
+            lines[1].starts_with("- frankfurt-long-id discovered,  country: DE, routable, 72? quality, failed ("),
             "{out}"
         );
         assert!(lines.iter().all(|l| l.ends_with(" ago)")), "{out}");

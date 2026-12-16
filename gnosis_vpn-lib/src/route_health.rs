@@ -84,15 +84,25 @@ impl RouteHealth {
     pub(crate) fn quality_inputs(
         &self,
         config: &ExitQualityConfig,
+        probe: Option<&Probe>,
         last_session: Option<&SessionSummary>,
         now: SystemTime,
     ) -> Option<QualityInputs> {
         let path_value = self.path_value()?;
+        // A running live probe is newer than any kept check, since quick checks are refused while it runs.
+        let live = probe.and_then(Probe::last_check);
+        let kept = match &self.quick_probe {
+            Some(QuickProbeState::Checked(check)) | Some(QuickProbeState::Checking { last: Some(check), .. }) => {
+                Some(check)
+            }
+            _ => None,
+        };
+        let check = live.as_ref().or(kept);
         Some(QualityInputs::gather(
             config,
             path_value,
             self.exit_channels,
-            self.quick_probe(),
+            check,
             last_session,
             now,
         ))
@@ -551,7 +561,7 @@ mod tests {
     }
 
     fn inputs(rh: &RouteHealth, now: SystemTime) -> Option<QualityInputs> {
-        rh.quality_inputs(&ExitQualityConfig::default(), None, now)
+        rh.quality_inputs(&ExitQualityConfig::default(), None, None, now)
     }
 
     #[test]

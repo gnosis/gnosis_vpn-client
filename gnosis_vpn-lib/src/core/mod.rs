@@ -3262,12 +3262,12 @@ impl Core {
             .values()
             .filter_map(|dest| {
                 let rh = self.route_healths.get(&dest.key())?;
-                let phase = rh.phase(self.probes().find(|p| probe_is_current(p, dest)));
-                if !phase.has_quality() {
+                let probe = self.probes().find(|p| probe_is_current(p, dest));
+                if !rh.phase(probe).has_quality() {
                     return None;
                 }
                 let last_session = self.recent_exits.last_session(dest.key());
-                let inputs = rh.quality_inputs(&self.config.exit_quality, last_session, now)?;
+                let inputs = rh.quality_inputs(&self.config.exit_quality, probe, last_session, now)?;
                 let quality = exit_quality::score(&self.config.exit_quality, &inputs);
                 Some((dest.key(), inputs, quality))
             })

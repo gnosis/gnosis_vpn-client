@@ -1,7 +1,7 @@
 //! One weighted score per exit on absolute curves, so exits compare whether or not their optional data exists.
 use std::time::{Duration, SystemTime};
 
-use gnosis_vpn_ipc::{ExitQuality, QualityInput, QualityInputKind, QuickProbeCheck, QuickProbeState};
+use gnosis_vpn_ipc::{ExitQuality, QualityInput, QualityInputKind, QuickProbeCheck};
 use serde::{Deserialize, Serialize};
 
 use crate::connection::destination::ExitKey;
@@ -153,12 +153,12 @@ impl QualityInputs {
         config: &ExitQualityConfig,
         path_value: f64,
         exit_channels: Option<u32>,
-        quick_probe: Option<&QuickProbeState>,
+        check: Option<&QuickProbeCheck>,
         last_session: Option<&SessionSummary>,
         now: SystemTime,
     ) -> Self {
         let age_of = |at: SystemTime| now.duration_since(at).unwrap_or(Duration::ZERO);
-        let check = latest_check(quick_probe).filter(|c| age_of(c.checked_at) <= config.quick_probe_max_age);
+        let check = check.filter(|c| age_of(c.checked_at) <= config.quick_probe_max_age);
         Self {
             path_value,
             status_rtt_ms: check.map(|c| c.status_rtt.as_secs_f64() * 1000.0),
@@ -174,15 +174,6 @@ impl QualityInputs {
             last_session_mib_per_sec: last_session.map(|s| s.p90_rx_bytes_per_sec as f64 / MIB),
             last_session_age: last_session.map(|s| age_of(s.ended_at)),
         }
-    }
-}
-
-/// A running re-check still carries the result it refreshes.
-fn latest_check(state: Option<&QuickProbeState>) -> Option<&QuickProbeCheck> {
-    match state? {
-        QuickProbeState::Checked(check) => Some(check),
-        QuickProbeState::Checking { last, .. } => last.as_ref(),
-        QuickProbeState::Failed { .. } => None,
     }
 }
 
