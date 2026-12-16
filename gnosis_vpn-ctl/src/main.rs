@@ -187,7 +187,7 @@ fn pretty_print(resp: &Response) {
             println!("Closing probe of {dest}");
         }
         Response::Unprobe(ipc::UnprobeResponse::InUse { destination: dest }) => {
-            eprintln!("Probe of {dest} is still in use by a connection - retry once connected");
+            eprintln!("Probe of {dest} belongs to the connection - disconnect to stop it");
         }
         Response::Unprobe(ipc::UnprobeResponse::NotProbing) => {
             eprintln!("Currently not probing any destination");
