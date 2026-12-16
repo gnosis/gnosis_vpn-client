@@ -340,6 +340,7 @@ impl Probe {
     }
 
     /// The checks in quick-probe form, ping RTT standing in for the status RTT; None until each check reported once.
+    // One timestamp for all checks: a ping failing while load passes was never seen in field logs, and 3 failures reopen.
     pub(crate) fn last_check(&self) -> Option<QuickProbeCheck> {
         let (Some(checked_at), Some(versions), Some(ping_rtt), Some(load)) =
             (self.checked_at, &self.versions, self.ping_rtt, &self.load)

@@ -16,5 +16,20 @@ reviews:
       - "DO NOT MERGE"
   path_filters:
     - "!vendor/**"
+  path_instructions:
+    - path: "gnosis_vpn-lib/src/{probe,route_health,exit_quality}.rs"
+      instructions: |
+        Decided designs, do not flag:
+        - A live probe tolerates single failed checks; any passing check resets the counter and 3 failures in a row reopen. Field logs showed single failures never predicted a failed connect.
+        - One `checked_at` per probe check, refreshed by any passing check. Ping and load timestamps are not tracked separately: a ping that keeps failing while load passes was never observed, and 3 failed pings in a row reopen the probe.
+        - After a stopped probe, the last complete check (or failure) stays until the next check.
+    - path: "gnosis_vpn-lib/src/core/mod.rs"
+      instructions: |
+        `keep_probe_check` keeping the previous successful check after a single failed live check is intended (see probe.rs failure tolerance).
+    - path: "gnosis_vpn-lib/src/recent_exits.rs"
+      instructions: |
+        Decided designs, do not flag:
+        - `save` clears `unsaved` before writing on purpose: one attempt per change, so an unwritable dir warns once. The file is only a hint.
+        - Sample pairs spanning a pump restart or more than two sample periods (sleep, clock step) are skipped; wall-clock `TunnelStatsSample.at` is fine for that.
 chat:
   auto_reply: true
