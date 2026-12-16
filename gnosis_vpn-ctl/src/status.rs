@@ -2,7 +2,7 @@
 use bytesize::ByteSize;
 use gnosis_vpn_ipc as ipc;
 
-const LEGEND: &str = "Destinations, best first (marker: * connection, + live probe running, - last check failed; quality: 0-100, ? path only, rest defaults)";
+const LEGEND: &str = "Destinations, best first (* connected, + probing, - failed; quality 0-100, ? path only)";
 /// The longest source word plus its comma, so the columns after it line up.
 const SOURCE_COLUMN: usize = "overwritten,".len();
 
