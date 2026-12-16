@@ -72,6 +72,11 @@ impl ControlClient {
         }
     }
 
+    pub async fn readiness(&self) -> anyhow::Result<DestinationReadiness> {
+        let status = self.status().await?.ok_or(anyhow::anyhow!("no status yet"))?;
+        Ok(DestinationReadiness::from_states(status.destinations))
+    }
+
     /// The live connection's PIX counters, if a session is open.
     pub async fn pix_counters(&self) -> anyhow::Result<Option<PixCounters>> {
         match self.send(Request::NerdStats).await {
@@ -538,7 +543,7 @@ pub struct RankedDestination {
 
 #[derive(Debug, Clone)]
 pub struct DestinationReadiness {
-    /// Best quality first, then by id.
+    /// In the client's order: best quality first, then by id.
     ready: Vec<RankedDestination>,
     not_ready: Vec<Destination>,
 }
@@ -559,12 +564,6 @@ impl DestinationReadiness {
                 _ => not_ready.push(state.destination),
             }
         }
-        ready.sort_by(|a, b| {
-            b.quality
-                .cmp(&a.quality)
-                .then_with(|| a.destination.id.to_string().cmp(&b.destination.id.to_string()))
-        });
-
         Self { ready, not_ready }
     }
 
