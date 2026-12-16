@@ -7,6 +7,7 @@ use gnosis_vpn_ipc::{TunnelStatsSample, unix_ms};
 use serde::{Deserialize, Serialize};
 
 use crate::connection::destination::ExitKey;
+use crate::wg_tunnel::STATS_SAMPLE_PERIOD;
 
 /// The length of the app's former recent list.
 const MAX_RECENT: usize = 6;
@@ -87,7 +88,9 @@ impl OngoingSession {
         let is_flowing = received >= FLOWING_RX_BYTES;
         let is_stalled = !is_flowing && sent >= STALLED_TX_BYTES;
         let is_busy = is_flowing || is_stalled;
-        if !is_busy || elapsed.is_zero() {
+        // Sleep or a clock step stretches the pair; its counters cover only the awake seconds.
+        let is_stretched = elapsed > STATS_SAMPLE_PERIOD.saturating_mul(2);
+        if !is_busy || elapsed.is_zero() || is_stretched {
             return;
         }
         self.busy += elapsed;
@@ -396,6 +399,22 @@ mod tests {
         feed(&mut recent, 1, &fresh[1..]);
         recent.end_session();
         assert_eq!(recent.last_session(key(1)), None, "36 s busy without the gap");
+    }
+
+    #[test]
+    fn a_pair_stretched_by_sleep_is_no_busy_interval() {
+        let mut recent = RecentExits::default();
+        feed(&mut recent, 1, &samples(&[STALL; 9]));
+        // Retransmits right after wake: the pair spans the hour asleep.
+        let mut woken = samples(&[STALL; 10]).pop().expect("one sample");
+        woken.at += Duration::from_secs(3600);
+        recent.add_sample(key(1), &woken);
+        recent.end_session();
+        assert_eq!(
+            recent.last_session(key(1)),
+            None,
+            "36 s busy without the stretched pair"
+        );
     }
 
     #[test]
