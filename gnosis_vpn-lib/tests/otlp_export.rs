@@ -35,7 +35,11 @@ fn hopr_metrics_are_pushed_over_otlp_and_stay_scrapable() {
                 let n = stream.read(&mut chunk).expect("read body");
                 buf.extend_from_slice(&chunk[..n]);
             }
-            let request_line = String::from_utf8_lossy(&buf).lines().next().unwrap_or_default().to_owned();
+            let request_line = String::from_utf8_lossy(&buf)
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .to_owned();
             stream
                 .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\ncontent-type: application/x-protobuf\r\n\r\n")
                 .expect("respond");
@@ -56,7 +60,8 @@ fn hopr_metrics_are_pushed_over_otlp_and_stay_scrapable() {
     let (request_line, body) = rx.recv_timeout(Duration::from_secs(10)).expect("collector got a push");
     assert!(request_line.starts_with("POST /v1/metrics"), "{request_line}");
     assert!(
-        body.windows(b"gvpn_otlp_probe_total".len()).any(|w| w == b"gvpn_otlp_probe_total"),
+        body.windows(b"gvpn_otlp_probe_total".len())
+            .any(|w| w == b"gvpn_otlp_probe_total"),
         "metric name missing from the OTLP payload"
     );
 
