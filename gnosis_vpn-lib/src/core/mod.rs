@@ -3673,7 +3673,7 @@ impl Core {
         let scored = self.exit_qualities(SystemTime::now());
         let mut logged = HashMap::with_capacity(scored.len());
         for (key, inputs, quality) in scored {
-            if self.logged_qualities.get(&key) != Some(&quality) {
+            if exit_quality::is_logged_change(self.logged_qualities.get(&key), &quality) {
                 exit_quality::log_changed(&key, &inputs, &quality);
             }
             logged.insert(key, quality);

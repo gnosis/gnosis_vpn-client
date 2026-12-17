@@ -250,6 +250,16 @@ pub(crate) fn score(config: &ExitQualityConfig, inputs: &QualityInputs) -> ExitQ
     }
 }
 
+/// Raw values drift with every walk and the history fade, so only score, confidence and points count.
+pub(crate) fn is_logged_change(before: Option<&ExitQuality>, now: &ExitQuality) -> bool {
+    let Some(before) = before else {
+        return true;
+    };
+    let points = |quality: &ExitQuality| quality.inputs.iter().map(|input| input.points).collect::<Vec<_>>();
+    let is_same = before.score == now.score && before.confidence == now.confidence && points(before) == points(now);
+    !is_same
+}
+
 /// Inputs and result in one line, so a field log shows how a score came about.
 pub(crate) fn log_changed(exit: &ExitKey, inputs: &QualityInputs, quality: &ExitQuality) {
     tracing::debug!(
@@ -313,6 +323,16 @@ mod tests {
         assert_eq!(config.status_rtt_ms.value(225.0), 0.5);
         assert_eq!(config.status_rtt_ms.value(100.0), 1.0);
         assert_eq!(config.status_rtt_ms.value(400.0), 0.0);
+    }
+
+    #[test]
+    fn a_value_that_moves_no_points_is_no_logged_change() {
+        let config = ExitQualityConfig::default();
+        let before = score(&config, &walk_only(0.6));
+        let jittered = score(&config, &walk_only(0.61));
+        assert!(!is_logged_change(Some(&before), &jittered));
+        assert!(is_logged_change(Some(&before), &score(&config, &walk_only(0.3))));
+        assert!(is_logged_change(None, &before));
     }
 
     #[test]
