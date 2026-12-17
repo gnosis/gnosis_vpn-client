@@ -273,6 +273,8 @@ async fn send_to_root(
 }
 
 fn main() {
+    // Before the runtime and before any hopr metric exists; flushes on drop.
+    let _otlp = gnosis_vpn_lib::otlp::init();
     match hopr_lib::prepare_tokio_runtime(None, None, None) {
         Ok(rt) => {
             rt.block_on(main_inner());

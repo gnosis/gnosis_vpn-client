@@ -3658,7 +3658,7 @@ dependencies = [
  "mimalloc",
  "multiaddr 0.19.1",
  "opentelemetry 0.32.0",
- "opentelemetry-otlp",
+ "opentelemetry-otlp 0.32.0",
  "opentelemetry_sdk 0.32.1",
  "reqwest",
  "rustls",
@@ -4402,6 +4402,10 @@ dependencies = [
  "nftnl",
  "objc2",
  "objc2-foundation",
+ "opentelemetry 0.33.1",
+ "opentelemetry-otlp 0.33.1",
+ "opentelemetry-prometheus-text-exporter",
+ "opentelemetry_sdk 0.33.1",
  "parking_lot 0.12.5",
  "pfctl",
  "ping",
@@ -5550,6 +5554,12 @@ name = "httparse"
 version = "1.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6dbf3de79e51f3d586ab4cb9d5c3e2c14aa28ed23d180cf89b4df0454a69cc87"
+
+[[package]]
+name = "httpdate"
+version = "1.0.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "62d75c6c4b2ce8385bdbe2bd2355b3df6a50f75d42b18d460d05c6e094c025b3"
 
 [[package]]
 name = "human-bandwidth"
@@ -7577,6 +7587,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "opentelemetry-http"
+version = "0.33.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "302249bd8ee804789faaa7b5b2cbf79bc61cb864714079c644e3828af5b7e811"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "http",
+ "opentelemetry 0.33.1",
+ "reqwest",
+]
+
+[[package]]
 name = "opentelemetry-otlp"
 version = "0.32.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7584,8 +7607,8 @@ checksum = "9966929966d17620d7c316c643ba62631826e10021409357772d5eea84f62c35"
 dependencies = [
  "http",
  "opentelemetry 0.32.0",
- "opentelemetry-http",
- "opentelemetry-proto",
+ "opentelemetry-http 0.32.0",
+ "opentelemetry-proto 0.32.0",
  "opentelemetry_sdk 0.32.1",
  "prost",
  "reqwest",
@@ -7593,6 +7616,23 @@ dependencies = [
  "tokio",
  "tonic",
  "tonic-types",
+]
+
+[[package]]
+name = "opentelemetry-otlp"
+version = "0.33.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0756af24841e367128ef31c831999937b8b5c5197d47914590d8f4e2e88c2e1a"
+dependencies = [
+ "http",
+ "httpdate",
+ "opentelemetry 0.33.1",
+ "opentelemetry-http 0.33.1",
+ "opentelemetry-proto 0.33.1",
+ "opentelemetry_sdk 0.33.1",
+ "prost",
+ "reqwest",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -7617,6 +7657,17 @@ dependencies = [
  "prost",
  "tonic",
  "tonic-prost",
+]
+
+[[package]]
+name = "opentelemetry-proto"
+version = "0.33.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d576f5dddc3299341bcd85a04be17b2564844c0c9563214f02d85f2524d1afae"
+dependencies = [
+ "opentelemetry 0.33.1",
+ "opentelemetry_sdk 0.33.1",
+ "prost",
 ]
 
 [[package]]

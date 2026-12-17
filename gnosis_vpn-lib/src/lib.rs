@@ -14,6 +14,7 @@ pub mod geoip;
 pub mod hopr;
 pub mod logging;
 pub mod network_probing;
+pub mod otlp;
 pub mod ping;
 pub mod probe;
 pub mod recent_exits;
