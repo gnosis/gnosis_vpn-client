@@ -120,6 +120,30 @@ sudo apparmor_parser -r /etc/apparmor.d/wg-quick`
 gasless xDAI refuel talks to. Defaults to `https://api.cow.fi/xdai/api/v1`; point
 it at `https://barn.api.cow.fi/xdai/api/v1` for CoW's staging orderbook.
 
+### OpenTelemetry metrics export
+
+The worker can push the node's metrics to an OTLP collector. It is off unless one of the
+endpoint variables below is set in root's environment, which root hands on to the worker.
+Without them the metrics are only available through `gnosis_vpn-ctl telemetry`, which
+prints the same metrics as Prometheus text whether or not the export is on.
+
+| Variable                              | Meaning                                                                             |
+| ------------------------------------- | ----------------------------------------------------------------------------------- |
+| `OTEL_EXPORTER_OTLP_ENDPOINT`         | Collector base URL, for example `http://localhost:4318`. Enables the export.        |
+| `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` | Metrics-only endpoint, used as given. Enables the export.                           |
+| `OTEL_EXPORTER_OTLP_PROTOCOL`         | Only `http/protobuf` (the default) is supported; anything else disables the export. |
+| `OTEL_EXPORTER_OTLP_METRICS_PROTOCOL` | Same, for metrics only. Takes precedence over the generic one.                      |
+| `OTEL_EXPORTER_OTLP_HEADERS`          | Extra request headers, such as `authorization=Bearer ...`.                          |
+| `OTEL_EXPORTER_OTLP_TIMEOUT`          | Export request timeout in milliseconds.                                             |
+| `OTEL_METRIC_EXPORT_INTERVAL`         | Push interval in milliseconds. Defaults to 60000.                                   |
+| `OTEL_SERVICE_NAME`                   | `service.name` resource attribute. Defaults to `gnosis_vpn-worker`.                 |
+| `OTEL_RESOURCE_ATTRIBUTES`            | Extra resource attributes, as `key=value,key=value`.                                |
+| `OTEL_SDK_DISABLED`                   | `true` turns the export off even when an endpoint is set.                           |
+
+With `OTEL_EXPORTER_OTLP_ENDPOINT` the SDK appends `/v1/metrics`. The node address is
+deliberately not attached as a resource attribute. A setup problem is printed to the
+worker's stderr and the worker runs on without the export.
+
 ## Testing
 
 ### Unit tests
