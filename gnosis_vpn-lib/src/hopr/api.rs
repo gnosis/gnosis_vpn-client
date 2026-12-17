@@ -6,7 +6,10 @@ use edgli::{
     hopr_lib::{
         HopRouting, HoprSessionClientConfig,
         api::{
-            chain::{AccountSelector, ChainKeyOperations, ChainPathResolver, ChainReadAccountOperations, ChainValues},
+            chain::{
+                AccountSelector, ChainKeyOperations, ChainPathResolver, ChainReadAccountOperations,
+                ChainReadChannelOperations, ChainValues, ChannelSelector,
+            },
             graph::NetworkGraphView,
             node::{HasChainApi, PacketTransport},
             types::{
@@ -713,6 +716,18 @@ impl Hopr {
             return_best_relays: back.best_relays.iter().map(wire::address).collect(),
             return_best_value: back.best_value,
         })
+    }
+
+    /// The exit's open incoming channels; blocks, so run it on a blocking thread.
+    pub fn exit_channels(&self, exit: Address) -> Result<u32, HoprError> {
+        let channels = self
+            .edgli
+            .chain_api()
+            .stream_channels(ChannelSelector::default().with_destination(exit))
+            .map_err(|e| HoprError::HoprLib(HoprLibError::GeneralError(e.to_string())))?;
+        let channels: Vec<_> = tokio::runtime::Handle::current().block_on(channels.collect());
+        let open = channels.iter().filter(|ch| ch.status == ChannelStatus::Open).count();
+        Ok(wire_count(open))
     }
 
     #[tracing::instrument(skip(self), level = "debug", ret, err)]

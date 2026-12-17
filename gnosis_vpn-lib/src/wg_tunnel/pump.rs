@@ -26,6 +26,7 @@ const TIMER_PERIOD: Duration = Duration::from_millis(250);
 /// apart), so sampling every 250ms would mostly record duplicates. Every 16th
 /// tick is ~4s.
 const STATS_SAMPLE_EVERY_N_TICKS: u32 = 16;
+pub(crate) const STATS_SAMPLE_PERIOD: Duration = TIMER_PERIOD.saturating_mul(STATS_SAMPLE_EVERY_N_TICKS);
 
 /// Longest a single session/TUN write may block before the pump treats the
 /// endpoint as wedged and tears down so the connection can be re-established.

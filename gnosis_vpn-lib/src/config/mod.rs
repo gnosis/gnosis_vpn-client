@@ -47,6 +47,7 @@ pub struct Config {
     pub bootstrap: Option<Bootstrap>,
     /// The mode this configuration runs in; only [`Config::in_mode`] leaves normal mode.
     pub mode: gnosis_vpn_ipc::Mode,
+    pub exit_quality: crate::exit_quality::ExitQualityConfig,
 }
 
 /// The exits bootstrap mode connects to and the relayers it opens channels to, neither discovered.
@@ -135,6 +136,8 @@ pub enum Error {
         tier: &'static str,
         source: crate::connection::options::SurbConfigError,
     },
+    #[error(transparent)]
+    InvalidExitQuality(#[from] crate::exit_quality::ConfigError),
     #[error("Error in hopr-lib: {0}")]
     HoprGeneral(#[from] GeneralError),
     #[error(

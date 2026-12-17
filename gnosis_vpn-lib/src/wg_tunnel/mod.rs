@@ -22,6 +22,7 @@ mod tunnel;
 
 use neptun::noise::errors::WireGuardError;
 
+pub(crate) use pump::STATS_SAMPLE_PERIOD;
 pub use pump::{NetworkReceiver, NetworkSender, PumpExit, TunReceiver, TunSender, run};
 pub(crate) use session::CloseOnDrop;
 pub use session::{SESSION_CLOSE_BUDGET, SessionReceiver, SessionSender};

@@ -557,10 +557,13 @@ pub struct RouteHealthView {
     /// None before the first graph walk, which tells "checking" apart from "no route".
     #[serde(with = "unix_ms::option")]
     pub walked_at: Option<SystemTime>,
-    /// This exit's path value as a share of the best exit's right now, 0–100; None while it has no route.
-    pub percent_of_best: Option<u8>,
+    /// Some exactly while `state` can still lead to a connect; see [`RouteHealthState::has_quality`].
+    pub quality: Option<ExitQuality>,
     /// Informational only; connecting needs a probe session.
     pub quick_probe: Option<QuickProbeState>,
+    /// Some while a quick probe runs; `quick_probe` keeps the result it refreshes until it reports.
+    #[serde(with = "unix_ms::option")]
+    pub quick_probing_since: Option<SystemTime>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -590,17 +593,58 @@ impl RouteHealthState {
     pub fn has_route(&self) -> bool {
         !matches!(self, RouteHealthState::NotAllowed | RouteHealthState::NoRoute)
     }
+
+    /// The phases that can still lead to a connect; every other phase is a gate and gets no score.
+    pub fn has_quality(&self) -> bool {
+        matches!(
+            self,
+            RouteHealthState::Routable | RouteHealthState::Probing | RouteHealthState::Ready
+        )
+    }
+}
+
+/// How well a session through this exit is expected to go, on an absolute scale.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ExitQuality {
+    /// 0–100; missing components count as a fixed prior, so scores compare across exits.
+    pub score: u8,
+    /// 0–100: the share of the score's weight that was measured rather than assumed.
+    pub confidence: u8,
+    /// Every input, weight 0 included, so a reader sees how the score came about.
+    pub inputs: Vec<QualityInput>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct QualityInput {
+    pub kind: QualityInputKind,
+    /// Rounded share of the total weight, 0–100; 0 means logged only.
+    pub weight: u8,
+    /// In the kind's unit; None means the score used the input's missing value.
+    pub value: Option<f64>,
+    /// 0–100 counted toward the score: the missing value, a faded last session or the curve value.
+    pub points: u8,
+    /// 0–100 on the input's curve, before an old last session fades.
+    pub measured_points: Option<u8>,
+    /// Set only for the last session, the one input that ages.
+    #[serde(with = "unix_ms::option")]
+    pub measured_at: Option<SystemTime>,
+}
+
+/// Named like the `[exit_quality]` config keys.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum QualityInputKind {
+    PathValue,
+    StatusRttMs,
+    LastSessionMibPerSec,
+    FreeSlotsShare,
+    LoadPerCore,
+    ExitChannels,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum QuickProbeState {
-    Checking {
-        #[serde(with = "unix_ms")]
-        since: SystemTime,
-        /// The result this check refreshes, so a re-check does not blank the exit's data.
-        last: Option<QuickProbeCheck>,
-    },
     Checked(QuickProbeCheck),
     Failed {
         #[serde(with = "unix_ms")]

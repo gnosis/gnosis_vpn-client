@@ -530,6 +530,52 @@ impl Display for RouteHealthView {
     }
 }
 
+impl Display for ExitQuality {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "{}/100 ({}% measured)", self.score, self.confidence)
+    }
+}
+
+/// Points out of 100, since a bare "status rtt 0" reads like milliseconds.
+impl Display for QualityInput {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        let name = match self.kind {
+            QualityInputKind::PathValue => "path value",
+            QualityInputKind::StatusRttMs => "status rtt",
+            QualityInputKind::LastSessionMibPerSec => "last session",
+            QualityInputKind::FreeSlotsShare => "free slots",
+            QualityInputKind::LoadPerCore => "load per core",
+            QualityInputKind::ExitChannels => "exit channels",
+        };
+        let value = match (self.kind, self.value) {
+            (_, None) => "not measured".to_string(),
+            (QualityInputKind::PathValue, Some(v)) => format!("{v:.2}"),
+            (QualityInputKind::StatusRttMs, Some(v)) => format!("{v:.0} ms"),
+            (QualityInputKind::LastSessionMibPerSec, Some(v)) => format!("{v:.2} MiB/s"),
+            (QualityInputKind::FreeSlotsShare, Some(v)) => format!("{:.0}% free", v * 100.0),
+            (QualityInputKind::LoadPerCore, Some(v)) => format!("{v:.2}"),
+            (QualityInputKind::ExitChannels, Some(v)) => format!("{v:.0} open"),
+        };
+        let points = self.points;
+        let weight = self.weight;
+        let Some(measured) = self.measured_points else {
+            return write!(f, "{name}: {points}/100 assumed (weight {weight}%, {value})");
+        };
+        // Counted points always lead, so the lines add up to the score.
+        write!(f, "{name}: {points}/100 (weight {weight}%, {value}")?;
+        if let Some(measured_at) = &self.measured_at {
+            write!(f, " measured {} ago", elapsed(measured_at))?;
+        }
+        if points > measured {
+            write!(f, ", recovering from {measured}/100")?;
+        }
+        if points < measured {
+            write!(f, ", fading from {measured}/100")?;
+        }
+        write!(f, ")")
+    }
+}
+
 impl Display for RouteHealthState {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
@@ -573,13 +619,6 @@ impl Display for QuickProbeCheck {
 impl Display for QuickProbeState {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
-            QuickProbeState::Checking { since, last } => {
-                write!(f, "checking (since {})", elapsed(since))?;
-                match last {
-                    Some(check) => write!(f, " - last {check}"),
-                    None => Ok(()),
-                }
-            }
             QuickProbeState::Checked(check) => write!(f, "{check}"),
             QuickProbeState::Failed { checked_at, error } => {
                 write!(f, "failed {} ago: {error}", elapsed(checked_at))

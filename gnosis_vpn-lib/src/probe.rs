@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
-use crate::connection::destination::{Destination, ExitKey};
+use crate::connection::destination::{Address, Destination, ExitKey};
 use crate::connection::options::{
     HealthCheckIntervals, Options, SessionPixOptions, SessionSurbOptions, SurbParams, surb_config_for,
 };
@@ -25,6 +25,7 @@ use crate::hopr::{Hopr, HoprError};
 use gnosis_vpn_ipc::QuickProbeCheck;
 pub use gnosis_vpn_ipc::{ApiVersion, ExitVersions, Health, LoadAvg, ProbeState, ProbeView, RouteHealthState, Slots};
 
+/// Field logs (GNO-1610): 83 % of live check failures are singles that pass on the next try, and every run of 3 reopened.
 const REOPEN_AFTER_FAILURES: u32 = 3;
 /// Roughly 40 s over `REOPEN_BACKOFF`; a user probe of an exit that never opens is not worth holding the worker for.
 const OPEN_RETRIES: usize = 4;
@@ -261,7 +262,7 @@ impl Probe {
                 offered: versions.api.clone(),
             };
         }
-        // A ready probe tolerates a few failed checks before it reopens, so only a probe without one reports failure.
+        // A ready probe tolerates a few failed checks before it reopens: one failure neither predicts a failed connect nor sticks.
         let (ProbeState::Ready, Some(load)) = (&self.state, &self.load) else {
             return match &self.last_error {
                 Some(error) => RouteHealthState::CheckFailed { error: error.clone() },
@@ -338,7 +339,8 @@ impl Probe {
         }
     }
 
-    /// The checks in quick-probe form, ping RTT standing in for the status RTT; None until each check reported once.
+    /// The checks in quick-probe form, ping RTT standing in for the status RTT (a negligible gap); None until each check reported once.
+    // One timestamp for all checks: a ping failing while load passes was never seen in field logs, and 3 failures reopen.
     pub(crate) fn last_check(&self) -> Option<QuickProbeCheck> {
         let (Some(checked_at), Some(versions), Some(ping_rtt), Some(load)) =
             (self.checked_at, &self.versions, self.ping_rtt, &self.load)
@@ -521,6 +523,8 @@ pub(crate) struct QuickProbeOutcome {
     pub(crate) health: Health,
     /// Round-trip of the status request, so it carries the exit's status-generation time too.
     pub(crate) status_rtt: Duration,
+    /// None when the chain read failed; the checks above decide the outcome alone.
+    pub(crate) exit_channels: Option<u32>,
 }
 
 /// Bounded version and health check over an unbalanced session; the session is handed back only when a probe could adopt it.
@@ -550,11 +554,15 @@ async fn run_quick_probe(
         max_surbs_per_data_packet: 1,
     };
     tracing::debug!(%destination, "opening quick probe session");
+    let chain = hopr.clone();
     let session = match ProbeSession::open(hopr, destination, options, one_shot_capabilities(), surb, false).await {
         Ok(session) => session,
         Err(err) => return (Err(format!("opening session failed: {err}")), None),
     };
-    let outcome = quick_checks(session.meta.bound_host).await;
+    let mut outcome = quick_checks(session.meta.bound_host).await;
+    if let Ok(found) = &mut outcome {
+        found.exit_channels = read_exit_channels(chain, destination.address).await;
+    }
     let adoptable = quick_session_matches_bridge(
         options.sessions.bridge.capabilities,
         &options.surb_balancing.bridge,
@@ -583,7 +591,24 @@ async fn quick_checks(bound_host: std::net::SocketAddr) -> Result<QuickProbeOutc
         versions,
         health,
         status_rtt,
+        exit_channels: None,
     })
+}
+
+/// A local chain-database read (~50 ms), once per quick probe rather than per graph walk: walks run thousands of times an hour.
+async fn read_exit_channels(hopr: Arc<Hopr>, exit: Address) -> Option<u32> {
+    let read = tokio::task::spawn_blocking(move || hopr.exit_channels(exit)).await;
+    match read {
+        Ok(Ok(count)) => Some(count),
+        Ok(Err(error)) => {
+            tracing::debug!(%exit, %error, "reading exit channels failed");
+            None
+        }
+        Err(error) => {
+            tracing::debug!(%exit, %error, "exit channel read task failed");
+            None
+        }
+    }
 }
 
 /// Runs the checks over one session and reports each result.

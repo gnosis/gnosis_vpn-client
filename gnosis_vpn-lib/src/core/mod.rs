@@ -26,13 +26,15 @@ use crate::connection;
 use crate::connection::destination::{self, Address, Destination, ExitKey, HopRouting};
 use crate::connection::up::StallVerdict;
 use crate::event::{CoreToWorker, RequestToRoot, ResponseFromRoot, RunnerToRoot, WorkerToCore};
+use crate::exit_quality::{self, QualityInputs};
 use crate::geoip::{self, GeoIp};
 use crate::hopr::types::SessionClientMetadata;
 use crate::hopr::{self, Hopr, HoprError, config as hopr_config, identity};
 use crate::network_probing::{self, Activity, NetworkProbing, Plan};
 use crate::peer::Peer;
 use crate::probe::{self, OpenRetries, Probe};
-use crate::route_health::{self, RouteHealth};
+use crate::recent_exits::RecentExits;
+use crate::route_health::RouteHealth;
 use crate::worker_params::{self, WorkerParams};
 use crate::{balance, foreign_vpn, log_output, wire, wireguard};
 
@@ -128,6 +130,9 @@ pub struct Core {
     /// What root was last told about its idle hold; see `sync_root_idle_hold`.
     root_idle_hold: bool,
     network_probing: NetworkProbing,
+    recent_exits: RecentExits,
+    /// The last logged score per exit, to log only changes.
+    logged_qualities: HashMap<ExitKey, ipc::ExitQuality>,
     /// The last plan, for status and to log only changes.
     probing_plan: Option<Plan>,
 
@@ -339,7 +344,8 @@ impl Core {
         // A database that does not open is a broken install, not a reason to run blind.
         let geoip = GeoIp::open(&config.geoip_db)?;
         let cancel_on_shutdown = CancellationToken::new();
-        let history = network_probing::load_history(&worker_params.network_data_dir()).await;
+        let recent_exits = RecentExits::load(&worker_params.network_data_dir()).await;
+        config.exit_quality.log();
         let mut route_healths = HashMap::new();
         for (key, dest) in config.destinations.iter() {
             route_healths.insert(
@@ -379,7 +385,9 @@ impl Core {
             other_vpns: Vec::new(),
             announced_peers_loop_running: false,
             root_idle_hold: false,
-            network_probing: NetworkProbing::new(history),
+            network_probing: NetworkProbing::new(),
+            recent_exits,
+            logged_qualities: HashMap::new(),
             probing_plan: None,
 
             // user provided data
@@ -512,6 +520,8 @@ impl Core {
                     }
                     self.sync_discovery_holds(&results_sender);
                     self.sync_root_idle_hold().await;
+                    self.sync_recent_exits().await;
+                    self.sync_exit_quality_log();
                     self.sync_network_probing();
                     self.sync_pix_deposit_hold();
                     self.sync_refuel_reach();
@@ -525,6 +535,8 @@ impl Core {
                     }
                     self.sync_discovery_holds(&results_sender);
                     self.sync_root_idle_hold().await;
+                    self.sync_recent_exits().await;
+                    self.sync_exit_quality_log();
                     self.sync_network_probing();
                     self.sync_pix_deposit_hold();
                     self.sync_refuel_reach();
@@ -537,6 +549,9 @@ impl Core {
     }
 
     async fn shut_down(&mut self) {
+        // The loop ends here, so a live session is summarised and saved now or never.
+        self.recent_exits.end_session();
+        self.sync_recent_exits().await;
         self.phase = Phase::ShuttingDown;
         // no need to recreate cancellation tokens after shutdown
         self.cancel_on_shutdown.cancel();
@@ -697,18 +712,15 @@ impl Core {
                                     }));
                                 } else if let Some(rh) = self.route_healths.get(&dest.key()) {
                                     let phase = rh.phase(self.probes().find(|p| probe_is_current(p, &dest)));
-                                    // Only a config change or an exit upgrade fixes these; everything else the connection's probe waits out.
-                                    let unrecoverable = matches!(
-                                        phase,
-                                        ipc::RouteHealthState::NotAllowed | ipc::RouteHealthState::Incompatible { .. }
-                                    );
-                                    if unrecoverable {
+                                    // Only a config change fixes this; a kept verdict can predate an exit upgrade, so the connection's probe re-checks the rest.
+                                    if phase == ipc::RouteHealthState::NotAllowed {
                                         tracing::info!(destination = %dest, ?phase, "refusing connect - the exit cannot be used");
                                         let _ = resp.send(Response::Connect(ipc::ConnectResponse::UnableToConnect {
                                             destination: command::destination(&dest),
                                             route_health: phase,
                                         }));
                                     } else {
+                                        self.log_quality_at_connect(&dest);
                                         self.reset_connect_attempt(results_sender).await;
                                         let reply = match phase {
                                             ipc::RouteHealthState::Ready => ipc::ConnectResponse::Connecting {
@@ -754,6 +766,8 @@ impl Core {
                         self.connect_issue = None;
                         self.pix_hold_failures = PixHoldFailures::default();
                         self.abandon_resume(results_sender).await;
+                        // A reconnect gap without a resume has no connection left to end it.
+                        self.recent_exits.end_session();
                         match self.phase.clone() {
                             Phase::Connected(conn) | Phase::Connecting(conn) => {
                                 tracing::info!(current = %conn.destination, "disconnecting");
@@ -1219,7 +1233,7 @@ impl Core {
                     self.connect_issue = None;
                     conn.connected();
                     self.phase = Phase::Connected(conn.clone());
-                    self.remember_connected(conn.destination.key()).await;
+                    self.recent_exits.remember_connected(conn.destination.key());
                     let route = format!(
                         "{}({})",
                         conn.destination.pretty_print_path(),
@@ -1370,12 +1384,21 @@ impl Core {
                 }
             }
 
-            Results::WgStatsSample(sample) => match self.phase.clone() {
+            Results::WgStatsSample { sample, generation } => match self.phase.clone() {
+                _ if generation != self.connection_generation => {
+                    tracing::debug!(
+                        generation,
+                        current = self.connection_generation,
+                        "dropping stats sample of a replaced pump"
+                    );
+                }
                 Phase::Connecting(mut conn) => {
+                    self.recent_exits.add_sample(conn.destination.key(), &sample);
                     conn.record_wg_stats(sample);
                     self.phase = Phase::Connecting(conn);
                 }
                 Phase::Connected(mut conn) => {
+                    self.recent_exits.add_sample(conn.destination.key(), &sample);
                     let stall = conn.record_wg_stats(sample);
                     let main_session_id = conn
                         .ping_session
@@ -3077,11 +3100,23 @@ impl Core {
 
     /// An ending probe's checks outlive it as the exit's quick-probe result, so status keeps showing them.
     fn keep_probe_check(&mut self, probe: &Probe) {
-        let Some(check) = probe.last_check() else {
+        let Some(rh) = self.route_healths.get_mut(&probe.key()) else {
             return;
         };
-        if let Some(rh) = self.route_healths.get_mut(&probe.key()) {
+        let phase = probe.phase();
+        if let ipc::RouteHealthState::CheckFailed { error } = phase {
+            rh.keep_probe_failure(error, SystemTime::now());
+            return;
+        }
+        if let Some(check) = probe.last_check() {
             rh.keep_probe_check(check);
+            return;
+        }
+        // An exit without our API also fails the versioned checks, so its verdict never comes with a complete check.
+        if let ipc::RouteHealthState::Incompatible { offered } = phase {
+            let offered: Vec<String> = offered.iter().map(ToString::to_string).collect();
+            let error = format!("exit offers no API version of ours ({})", offered.join(", "));
+            rh.keep_probe_failure(error, SystemTime::now());
         }
     }
 
@@ -3441,19 +3476,26 @@ impl Core {
                 phase: d.phase.1.clone(),
             })
             .collect();
+        let mut qualities: HashMap<ExitKey, ipc::ExitQuality> = self
+            .exit_qualities(SystemTime::now())
+            .into_iter()
+            .map(|(key, _, quality)| (key, quality))
+            .collect();
+        // One ranking for every reader: scored exits best first, then the rest by id.
         let mut vals = self.config.destinations.values().collect::<Vec<&Destination>>();
-        vals.sort_unstable_by(|a, b| a.connect_id.cmp(&b.connect_id));
-        // A connection keeps its tracker past discovery dropping the exit; it must not set the best.
-        let reported = vals.iter().filter_map(|v| self.route_healths.get(&v.key()));
-        let percents_of_best = route_health::percents_of_best(reported);
+        vals.sort_by(|a, b| {
+            let score_a = qualities.get(&a.key()).map(|q| q.score);
+            let score_b = qualities.get(&b.key()).map(|q| q.score);
+            score_b.cmp(&score_a).then_with(|| a.connect_id.cmp(&b.connect_id))
+        });
         let destinations = vals
             .into_iter()
             .map(|v| ipc::DestinationStatus {
                 destination: v.into(),
                 route_health: self.route_healths.get(&v.key()).map(|rh| {
                     rh.view(
-                        percents_of_best.get(&v.key()).copied(),
                         self.probes().find(|p| probe_is_current(p, v)),
+                        qualities.remove(&v.key()),
                     )
                 }),
             })
@@ -3468,8 +3510,8 @@ impl Core {
             pix_chunk_bytes: self.hopr.as_ref().map(|h| h.pix_chunk_bytes()),
             pix_price_per_byte: wire::wxhopr(self.config.pix_strategy.price_per_byte),
             recent: self
-                .network_probing
-                .history()
+                .recent_exits
+                .keys()
                 .iter()
                 .filter_map(|key| self.destination_id(key))
                 .collect(),
@@ -3591,14 +3633,75 @@ impl Core {
                 .as_ref()
                 .or(self.connection_probe.as_ref())
                 .map(Probe::key),
+            recent: self.recent_exits.keys(),
         }
     }
 
-    /// Recorded on Connected, not on connect, so an attempt that never came up stays out of the history.
-    async fn remember_connected(&mut self, key: ExitKey) {
-        let history = self.network_probing.remember_connected(key).to_vec();
+    /// Scores of the configured exits in a phase that can still connect, best first.
+    fn exit_qualities(&self, now: SystemTime) -> Vec<(ExitKey, QualityInputs, ipc::ExitQuality)> {
+        let mut scored: Vec<_> = self
+            .config
+            .destinations
+            .values()
+            .filter_map(|dest| {
+                let rh = self.route_healths.get(&dest.key())?;
+                let probe = self.probes().find(|p| probe_is_current(p, dest));
+                if !rh.phase(probe).has_quality() {
+                    return None;
+                }
+                let last_session = self.recent_exits.last_session(dest.key());
+                let inputs = rh.quality_inputs(&self.config.exit_quality, probe, last_session, now)?;
+                let quality = exit_quality::score(&self.config.exit_quality, &inputs);
+                Some((dest, inputs, quality))
+            })
+            .collect();
+        // Ties by id, as in status, so a connect-time rank matches the list.
+        scored.sort_by(|(a, _, quality_a), (b, _, quality_b)| {
+            quality_b
+                .score
+                .cmp(&quality_a.score)
+                .then_with(|| a.connect_id.cmp(&b.connect_id))
+        });
+        scored
+            .into_iter()
+            .map(|(dest, inputs, quality)| (dest.key(), inputs, quality))
+            .collect()
+    }
+
+    /// Debug lines only on change, so a field log shows each score's inputs without one line per status.
+    fn sync_exit_quality_log(&mut self) {
+        let scored = self.exit_qualities(SystemTime::now());
+        let mut logged = HashMap::with_capacity(scored.len());
+        for (key, inputs, quality) in scored {
+            if exit_quality::is_logged_change(self.logged_qualities.get(&key), &quality) {
+                exit_quality::log_changed(&key, &inputs, &quality);
+            }
+            logged.insert(key, quality);
+        }
+        self.logged_qualities = logged;
+    }
+
+    fn log_quality_at_connect(&self, dest: &Destination) {
+        let scored = self.exit_qualities(SystemTime::now());
+        let Some(rank) = scored.iter().position(|(key, _, _)| *key == dest.key()) else {
+            tracing::info!(exit = %dest.key(), "exit quality at connect - not scored in its current phase");
+            return;
+        };
+        let (key, inputs, quality) = &scored[rank];
+        let best_other = scored
+            .iter()
+            .find(|(other, _, _)| other != key)
+            .map(|(_, _, q)| q.score);
+        exit_quality::log_at_connect(key, inputs, quality, rank + 1, scored.len(), best_other);
+    }
+
+    /// Saved after the event that changed it; a connect is recorded on Connected, so failed attempts stay out.
+    async fn sync_recent_exits(&mut self) {
+        if !self.recent_exits.is_unsaved() {
+            return;
+        }
         let dir = self.worker_params.network_data_dir();
-        if let Err(error) = network_probing::save_history(&dir, &history).await {
+        if let Err(error) = self.recent_exits.save(&dir).await {
             tracing::warn!(dir = %dir.display(), %error, "cannot save recent exits");
         }
     }
@@ -3706,6 +3809,7 @@ impl Core {
     }
 
     fn disconnect_from_connection(&mut self, conn: &connection::up::Up, results_sender: &mpsc::Sender<Results>) {
+        self.recent_exits.end_session();
         self.close_relayer_sidecar(conn);
         self.cancel_session_deposits(closed_sessions(conn, None));
         self.cancel_connection.cancel();
@@ -3742,6 +3846,7 @@ impl Core {
         self.phase = Phase::HoprRunning;
         self.sync_pix_deposit_hold();
         self.close_relayer_sidecar(&conn);
+        self.recent_exits.restart_pump();
         let resume = connection::up::Resume::try_from(&conn).map(|mut resume| {
             resume.paid_pseudonym = self.paid_pseudonym(&conn).or(conn.unoffered_paid_pseudonym);
             resume
@@ -3818,6 +3923,8 @@ impl Core {
     /// A user action rotates the key: the kept registration is removed at the exit and the device torn down.
     async fn abandon_resume(&mut self, results_sender: &mpsc::Sender<Results>) {
         let Some(resume) = self.resume.take() else { return };
+        // A session stuck in its reconnect gap ends here; a live one ends with its disconnect, not on every accepted connect.
+        self.recent_exits.end_session();
         tracing::info!(%resume, "explicit command replaces pending reconnect - new key");
         self.cancel_session_deposits(resume.paid_pseudonym);
         // Awaited: after a disconnect no later SetupTunnel would replace the kept device.
@@ -6196,6 +6303,62 @@ mod tests {
         assert!(teardown_requested(&mut from_core));
     }
 
+    #[tokio::test]
+    async fn a_connect_without_a_pending_resume_keeps_the_session_going() {
+        let TestCore { mut core, results, .. } = fresh_core().await;
+        let key = destination("exit").key();
+        let busy = |n: u64| crate::wg_tunnel::TunnelStatsSample {
+            at: SystemTime::UNIX_EPOCH + Duration::from_secs(4 * n),
+            rx_bytes: n * 1024 * 1024,
+            tx_bytes: n * 64 * 1024,
+            ..Default::default()
+        };
+        for n in 0..6 {
+            core.recent_exits.add_sample(key, &busy(n));
+        }
+        core.reset_connect_attempt(&results).await;
+        for n in 6..12 {
+            core.recent_exits.add_sample(key, &busy(n));
+        }
+        core.recent_exits.end_session();
+        assert!(
+            core.recent_exits.last_session(key).is_some(),
+            "44 s busy in one session"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_disconnect_without_a_connection_or_resume_ends_the_session() {
+        let TestCore { mut core, results, .. } = fresh_core().await;
+        let key = destination("exit").key();
+        for n in 0..12 {
+            core.recent_exits.add_sample(
+                key,
+                &crate::wg_tunnel::TunnelStatsSample {
+                    at: SystemTime::UNIX_EPOCH + Duration::from_secs(4 * n),
+                    rx_bytes: n * 1024 * 1024,
+                    tx_bytes: n * 64 * 1024,
+                    ..Default::default()
+                },
+            );
+        }
+        let (resp, reply) = oneshot::channel();
+        core.on_event(
+            WorkerToCore::WorkerCommand {
+                cmd: WorkerCommand::Disconnect,
+                resp,
+            },
+            &results,
+        )
+        .await;
+        reply.await.expect("disconnect answered");
+
+        assert!(
+            core.recent_exits.last_session(key).is_some(),
+            "a reconnect gap the user ends is recorded now, not merged into a later session"
+        );
+    }
+
     #[test]
     fn an_abandoned_resume_unregisters_its_key() {
         let resume = connection::up::Resume::try_from(&connected_with_key("exit")).expect("resumable");
@@ -7122,6 +7285,7 @@ mod tests {
                 },
             },
             status_rtt: Duration::from_millis(100),
+            exit_channels: None,
         })
     }
 
@@ -7154,6 +7318,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn connect_to_an_exit_a_quick_check_found_incompatible_waits_for_the_connections_probe() {
+        let TestCore { mut core, results, .. } = core_with_routable_exit().await;
+        let key = destination("exit").key();
+        let mut incompatible = quick_check(3);
+        if let Ok(found) = &mut incompatible {
+            found.api_version = None;
+        }
+        let rh = core.route_healths.get_mut(&key).expect("tracked");
+        rh.apply_quick_probe(&incompatible, SystemTime::now());
+
+        let reply = connect_reply(&mut core, &results).await;
+
+        assert!(
+            matches!(reply, Response::Connect(ipc::ConnectResponse::WaitingToConnect { .. })),
+            "the exit may have upgraded since, got {reply:?}"
+        );
+        assert_eq!(core.target.as_deref(), Some("exit"));
+    }
+
+    #[tokio::test]
     async fn connect_without_a_route_waits_and_names_the_phase() {
         let TestCore { mut core, results, .. } = core_with_routable_exit().await;
         let key = destination("exit").key();
@@ -7168,18 +7352,6 @@ mod tests {
         let status = core.build_status();
         let view = status.destinations[0].route_health.as_ref().expect("tracked");
         assert_eq!(view.state, ipc::RouteHealthState::NoRoute);
-    }
-
-    fn incompatible_probe(dest: Destination) -> Probe {
-        let mut probe = Probe::without_task(dest, 1);
-        probe.apply(probe::Event::Version {
-            checked_at: SystemTime::UNIX_EPOCH,
-            versions: probe::ExitVersions {
-                api: vec![probe::ApiVersion::new(99)],
-                server: None,
-            },
-        });
-        probe
     }
 
     fn ready_probe(dest: Destination) -> Probe {
@@ -7218,14 +7390,16 @@ mod tests {
         let resume = connection::up::Resume::try_from(&connected_with_key("other")).expect("has a key");
         core.resume = Some(resume);
         core.reconnecting_since = Some(SystemTime::now());
-        core.user_probe = Some(incompatible_probe(destination("exit")));
+        let not_allowed = not_allowed_destination("exit");
+        core.route_healths = HashMap::from([(not_allowed.key(), tracker(&not_allowed))]);
+        core.config.destinations = destination::Destinations::from_iter([not_allowed]);
 
         let reply = connect_reply(&mut core, &results).await;
 
-        assert!(matches!(
-            reply,
-            Response::Connect(ipc::ConnectResponse::UnableToConnect { .. })
-        ));
+        assert!(
+            matches!(reply, Response::Connect(ipc::ConnectResponse::UnableToConnect { .. })),
+            "got {reply:?}"
+        );
         assert!(core.resume.is_some(), "the kept registration survives");
         assert!(core.reconnecting_since.is_some());
         assert!(from_core.try_recv().is_err(), "no tunnel teardown requested");
@@ -7473,6 +7647,35 @@ mod tests {
         )
         .await;
         reply.await.expect("unprobe answered")
+    }
+
+    #[tokio::test]
+    async fn unprobe_keeps_an_incompatible_verdict_without_a_complete_check() {
+        let TestCore { mut core, results, .. } = core_with_routable_exit().await;
+        let mut probe = Probe::without_task(destination("exit"), 1);
+        probe.apply(probe::Event::Opened {
+            session: session_metadata(),
+            since: SystemTime::UNIX_EPOCH,
+        });
+        probe.apply(probe::Event::Version {
+            checked_at: SystemTime::UNIX_EPOCH,
+            versions: probe::ExitVersions {
+                api: vec![probe::ApiVersion::new(99)],
+                server: None,
+            },
+        });
+        core.user_probe = Some(probe);
+
+        unprobe_reply(&mut core, &results).await;
+
+        let status = core.build_status();
+        let view = status.destinations[0].route_health.as_ref().expect("tracked");
+        assert!(
+            matches!(&view.state, ipc::RouteHealthState::CheckFailed { error } if error.contains("no API version")),
+            "{:?}",
+            view.state
+        );
+        assert_eq!(view.quality, None);
     }
 
     #[tokio::test]

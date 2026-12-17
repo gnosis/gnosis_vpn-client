@@ -2,7 +2,8 @@
 use bytesize::ByteSize;
 use gnosis_vpn_ipc as ipc;
 
-const LEGEND: &str = "Destinations (marker: * connection, + probed, - check failed; path: % of the best exit)";
+const LEGEND: &str =
+    "Destinations, best first (* connected, + probing, - failed, · checked; quality 0-100, ? path only)";
 /// The longest source word plus its comma, so the columns after it line up.
 const SOURCE_COLUMN: usize = "overwritten,".len();
 
@@ -127,12 +128,15 @@ fn destination_line(
         Some(_) => rh.is_some_and(|rh| matches!(rh.state, ipc::RouteHealthState::CheckFailed { .. })),
         None => matches!(quick, Some(ipc::QuickProbeState::Failed { .. })),
     };
+    let has_check = matches!(quick, Some(ipc::QuickProbeState::Checked(_)));
     let marker = if is_connection {
         '*'
     } else if has_failed {
         '-'
     } else if is_probed {
         '+'
+    } else if has_check {
+        '·'
     } else {
         ' '
     };
@@ -143,17 +147,30 @@ fn destination_line(
         .unwrap_or("--".to_string());
     let source = format!("{},", source_word(dest.source));
     let route = format!("{},", route_word(rh));
-    let path = rh
-        .and_then(|rh| rh.percent_of_best)
-        .map(|p| format!("{p}%"))
+    let quality = rh
+        .and_then(|rh| rh.quality.as_ref())
+        .map(quality_word)
         .unwrap_or("--".to_string());
     let version = exit_version(probe, quick);
-    // The comma rides on the route word so the padding lines up the path after it.
+    // The comma rides on the route word so the padding lines up the quality after it.
     let route_column = route_width + 1;
     format!(
-        "{marker} {id:<id_width$} {source:<SOURCE_COLUMN$} country: {country}, {route:<route_column$} {path:>4} path, {version}",
+        "{marker} {id:<id_width$} {source:<SOURCE_COLUMN$} country: {country}, {route:<route_column$} {quality:>3} quality, {version}",
         id = dest.id.as_str(),
     )
+}
+
+/// Exits nobody quick-probed or used tie on the path value alone, so the mark says the tie is made of defaults.
+fn quality_word(quality: &ipc::ExitQuality) -> String {
+    let is_path_only = quality
+        .inputs
+        .iter()
+        .filter(|input| input.weight > 0 && input.kind != ipc::QualityInputKind::PathValue)
+        .all(|input| input.value.is_none());
+    if is_path_only {
+        return format!("{}?", quality.score);
+    }
+    quality.score.to_string()
 }
 
 fn source_word(source: ipc::DestinationSource) -> &'static str {
@@ -170,7 +187,7 @@ fn exit_version(probe: Option<&ipc::ProbeView>, quick: Option<&ipc::QuickProbeSt
         return versions_word(versions);
     }
     match quick {
-        Some(ipc::QuickProbeState::Checked(check)) | Some(ipc::QuickProbeState::Checking { last: Some(check), .. }) => {
+        Some(ipc::QuickProbeState::Checked(check)) => {
             format!(
                 "{} ({} ago)",
                 versions_word(&check.versions),
@@ -178,7 +195,7 @@ fn exit_version(probe: Option<&ipc::ProbeView>, quick: Option<&ipc::QuickProbeSt
             )
         }
         Some(ipc::QuickProbeState::Failed { checked_at, .. }) => format!("failed ({} ago)", ipc::elapsed(checked_at)),
-        Some(ipc::QuickProbeState::Checking { last: None, .. }) | None => "--".to_string(),
+        None => "--".to_string(),
     }
 }
 
@@ -211,11 +228,17 @@ pub fn destination_details(status: &ipc::Status, dest_state: &ipc::DestinationSt
     match &dest_state.route_health {
         Some(rh) => {
             out.push_str(&format!("Route health: {rh}\n"));
-            if let Some(percent) = rh.percent_of_best {
-                out.push_str(&format!("Path: {percent}% of the best exit\n"));
+            if let Some(quality) = &rh.quality {
+                out.push_str(&format!("Quality: {quality}\n"));
+                for input in &quality.inputs {
+                    out.push_str(&format!("  {input}\n"));
+                }
             }
             if let Some(quick) = &rh.quick_probe {
                 out.push_str(&format!("Quick check: {quick}\n"));
+            }
+            if let Some(since) = &rh.quick_probing_since {
+                out.push_str(&format!("Quick check running for {}\n", ipc::elapsed(since)));
             }
         }
         None => out.push_str("Route health: not tracked yet\n"),
@@ -281,8 +304,20 @@ mod tests {
                 },
                 last_error: None,
                 walked_at: None,
-                percent_of_best: Some(100),
+                quality: Some(ipc::ExitQuality {
+                    score: 72,
+                    confidence: 36,
+                    inputs: vec![ipc::QualityInput {
+                        kind: ipc::QualityInputKind::PathValue,
+                        weight: 36,
+                        value: Some(0.5),
+                        points: 100,
+                        measured_points: Some(100),
+                        measured_at: None,
+                    }],
+                }),
                 quick_probe: None,
+                quick_probing_since: None,
             }),
         }
     }
@@ -364,15 +399,25 @@ mod tests {
             .collect();
         assert_eq!(lines.len(), 2, "{out}");
         assert!(
-            lines[0].starts_with("* berlin            discovered,  country: DE, routable, 100% path, v0.9.2 ("),
+            lines[0].starts_with("* berlin            discovered,  country: DE, routable, 72? quality, v0.9.2 ("),
             "{out}"
         );
         assert!(
-            lines[1].starts_with("- frankfurt-long-id discovered,  country: DE, routable, 100% path, failed ("),
+            lines[1].starts_with("- frankfurt-long-id discovered,  country: DE, routable, 72? quality, failed ("),
             "{out}"
         );
         assert!(lines.iter().all(|l| l.ends_with(" ago)")), "{out}");
         assert!(out.contains("Connected to berlin (since"), "{out}");
+    }
+
+    #[test]
+    fn a_checked_exit_without_another_marker_gets_a_dot() {
+        let mut status = status();
+        status.connection = ipc::Connection::Disconnected;
+        let berlin = status.destinations[0].route_health.as_mut().expect("tracked");
+        berlin.quick_probe = Some(quick_check(Some("0.9.2")));
+        let out = overview(&status);
+        assert!(out.lines().any(|l| l.starts_with("· berlin")), "{out}");
     }
 
     #[test]
@@ -413,6 +458,59 @@ mod tests {
         };
         let other = destination_details(&status, frankfurt);
         assert!(!other.contains("Connected"), "{other}");
+    }
+
+    #[test]
+    fn quality_lists_every_input_with_its_weight_and_unit() {
+        let quality = ipc::ExitQuality {
+            score: 37,
+            confidence: 60,
+            inputs: vec![
+                ipc::QualityInput {
+                    kind: ipc::QualityInputKind::StatusRttMs,
+                    weight: 24,
+                    value: Some(310.0),
+                    points: 0,
+                    measured_points: Some(0),
+                    measured_at: None,
+                },
+                ipc::QualityInput {
+                    kind: ipc::QualityInputKind::LastSessionMibPerSec,
+                    weight: 40,
+                    value: Some(0.05),
+                    points: 37,
+                    measured_points: Some(0),
+                    measured_at: Some(SystemTime::now() - std::time::Duration::from_secs(2 * 24 * 60 * 60)),
+                },
+                ipc::QualityInput {
+                    kind: ipc::QualityInputKind::ExitChannels,
+                    weight: 0,
+                    value: None,
+                    points: 50,
+                    measured_points: None,
+                    measured_at: None,
+                },
+            ],
+        };
+        assert_eq!(quality_word(&quality), "37");
+        let mut status = status();
+        let berlin = &mut status.destinations[0];
+        berlin.route_health.as_mut().expect("tracked").quality = Some(quality);
+        let Lookup::Found(berlin) = one_destination(&status, "berlin") else {
+            panic!("berlin is listed");
+        };
+        let out = destination_details(&status, berlin);
+        assert!(out.contains("Quality: 37/100 (60% measured)\n"), "{out}");
+        assert!(out.contains("  status rtt: 0/100 (weight 24%, 310 ms)\n"), "{out}");
+        assert!(
+            out.contains("  last session: 37/100 (weight 40%, 0.05 MiB/s measured 2days "),
+            "{out}"
+        );
+        assert!(out.contains(" ago, recovering from 0/100)\n"), "{out}");
+        assert!(
+            out.contains("  exit channels: 50/100 assumed (weight 0%, not measured)\n"),
+            "{out}"
+        );
     }
 
     #[test]

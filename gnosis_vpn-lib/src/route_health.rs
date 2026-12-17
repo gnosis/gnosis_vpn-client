@@ -1,11 +1,12 @@
 //! Per-destination routability from Core's graph walks; exit health lives in [`crate::probe`].
-use std::collections::HashMap;
 use std::time::SystemTime;
 
-pub use gnosis_vpn_ipc::{QuickProbeCheck, QuickProbeState, RouteHealthState, RouteHealthView};
+pub use gnosis_vpn_ipc::{ExitQuality, QuickProbeCheck, QuickProbeState, RouteHealthState, RouteHealthView};
 
 use crate::connection::destination::{Destination, ExitKey, HopRouting};
+use crate::exit_quality::{ExitQualityConfig, QualityInputs};
 use crate::probe::{Probe, QuickProbeOutcome};
+use crate::recent_exits::SessionSummary;
 
 /// The last graph walk for an exit; planner internals, kept off the wire.
 #[derive(Clone, Debug, PartialEq)]
@@ -51,6 +52,9 @@ pub(crate) struct RouteHealth {
     last_error: Option<String>,
     last_walk: Option<RouteWalk>,
     quick_probe: Option<QuickProbeState>,
+    quick_probing_since: Option<SystemTime>,
+    /// From the last quick probe that read it, with the read time, so it goes stale like the check.
+    exit_channels: Option<(u32, SystemTime)>,
 }
 
 impl RouteHealth {
@@ -62,17 +66,47 @@ impl RouteHealth {
             last_error: None,
             last_walk: None,
             quick_probe: None,
+            quick_probing_since: None,
+            exit_channels: None,
         }
     }
 
-    pub(crate) fn view(&self, percent_of_best: Option<u8>, probe: Option<&Probe>) -> RouteHealthView {
+    pub(crate) fn view(&self, probe: Option<&Probe>, quality: Option<ExitQuality>) -> RouteHealthView {
+        let state = self.phase(probe);
         RouteHealthView {
-            state: self.phase(probe),
+            quality: quality.filter(|_| state.has_quality()),
+            state,
             last_error: self.last_error().map(str::to_owned),
             walked_at: self.last_walk.as_ref().map(RouteWalk::walked_at),
-            percent_of_best,
             quick_probe: self.quick_probe().cloned(),
+            quick_probing_since: self.quick_probing_since,
         }
+    }
+
+    /// None without a walked path, which every score starts from.
+    pub(crate) fn quality_inputs(
+        &self,
+        config: &ExitQualityConfig,
+        probe: Option<&Probe>,
+        last_session: Option<&SessionSummary>,
+        now: SystemTime,
+    ) -> Option<QualityInputs> {
+        let path_value = self.path_value()?;
+        // A running live probe is newer than any kept check, since quick checks are refused while it runs.
+        let live = probe.and_then(Probe::last_check);
+        let kept = match &self.quick_probe {
+            Some(QuickProbeState::Checked(check)) => Some(check),
+            _ => None,
+        };
+        let check = live.as_ref().or(kept);
+        Some(QualityInputs::gather(
+            config,
+            path_value,
+            self.exit_channels,
+            check,
+            last_session,
+            now,
+        ))
     }
 
     /// The first phase the exit fails decides; `probe` is this exit's probe session, if any.
@@ -85,8 +119,28 @@ impl RouteHealth {
         }
         match probe {
             Some(probe) => probe.phase(),
-            None => RouteHealthState::Routable,
+            None => self.checked_phase(),
         }
+    }
+
+    /// Without a live probe the latest check stands until the next one, so a failed exit doesn't look unchecked.
+    fn checked_phase(&self) -> RouteHealthState {
+        let check = match &self.quick_probe {
+            Some(QuickProbeState::Failed { error, .. }) => {
+                return RouteHealthState::CheckFailed { error: error.clone() };
+            }
+            Some(QuickProbeState::Checked(check)) => check,
+            None => return RouteHealthState::Routable,
+        };
+        if check.api_version.is_none() {
+            return RouteHealthState::Incompatible {
+                offered: check.versions.api.clone(),
+            };
+        }
+        if check.load.slots.available == 0 {
+            return RouteHealthState::Full;
+        }
+        RouteHealthState::Routable
     }
 
     pub(crate) fn walk(&self) -> Option<&RouteWalk> {
@@ -113,7 +167,7 @@ impl RouteHealth {
     }
 
     pub(crate) fn is_quick_probing(&self) -> bool {
-        matches!(self.quick_probe, Some(QuickProbeState::Checking { .. }))
+        self.quick_probing_since.is_some()
     }
 
     /// Claims the exit for one quick probe; false while another is still running against it.
@@ -121,16 +175,19 @@ impl RouteHealth {
         if self.is_quick_probing() {
             return false;
         }
-        // A re-check must not blank the exit it refreshes; `checked_at` still says how stale it is.
-        let last = match self.quick_probe.take() {
-            Some(QuickProbeState::Checked(check)) => Some(check),
-            _ => None,
-        };
-        self.quick_probe = Some(QuickProbeState::Checking { since: now, last });
+        self.quick_probing_since = Some(now);
         true
     }
 
     pub(crate) fn apply_quick_probe(&mut self, outcome: &Result<QuickProbeOutcome, String>, now: SystemTime) {
+        if let Ok(QuickProbeOutcome {
+            exit_channels: Some(count),
+            ..
+        }) = outcome
+        {
+            self.exit_channels = Some((*count, now));
+        }
+        self.quick_probing_since = None;
         self.quick_probe = Some(match outcome {
             Ok(found) => QuickProbeState::Checked(QuickProbeCheck {
                 checked_at: now,
@@ -146,15 +203,14 @@ impl RouteHealth {
         });
     }
 
-    /// An ended live probe's checks become the exit's quick-probe result; an in-flight quick check keeps them as its `last`.
+    /// An ended live probe's failure stands like a failed quick check, until a running quick check reports.
+    pub(crate) fn keep_probe_failure(&mut self, error: String, now: SystemTime) {
+        self.quick_probe = Some(QuickProbeState::Failed { checked_at: now, error });
+    }
+
+    /// An ended live probe's checks become the exit's quick-probe result, until a running quick check reports.
     pub(crate) fn keep_probe_check(&mut self, check: QuickProbeCheck) {
-        self.quick_probe = Some(match self.quick_probe.take() {
-            Some(QuickProbeState::Checking { since, .. }) => QuickProbeState::Checking {
-                since,
-                last: Some(check),
-            },
-            _ => QuickProbeState::Checked(check),
-        });
+        self.quick_probe = Some(QuickProbeState::Checked(check));
     }
 
     pub(crate) fn last_error(&self) -> Option<&str> {
@@ -192,22 +248,6 @@ impl RouteHealth {
     pub(crate) fn with_error(&mut self, err: String) {
         self.last_error = Some(err);
     }
-}
-
-/// Share of the best exit's value: path values multiply over edges, so a shared first link cancels out.
-pub(crate) fn percents_of_best<'a>(healths: impl IntoIterator<Item = &'a RouteHealth>) -> HashMap<ExitKey, u8> {
-    let values = healths
-        .into_iter()
-        .filter_map(|health| health.path_value().map(|value| (health.key, value)))
-        .collect::<Vec<_>>();
-    let best = values.iter().map(|(_, value)| *value).fold(0.0, f64::max);
-    if best <= 0.0 {
-        return HashMap::new();
-    }
-    values
-        .into_iter()
-        .map(|(key, value)| (key, (value / best * 100.0).round() as u8))
-        .collect()
 }
 
 fn is_allowed(routing: &HopRouting, allow_insecure: bool, allow_experimental: bool) -> bool {
@@ -258,6 +298,7 @@ mod tests {
                 },
             },
             status_rtt: Duration::from_millis(120),
+            exit_channels: Some(7),
         }
     }
 
@@ -371,13 +412,44 @@ mod tests {
     }
 
     #[test]
-    fn a_quick_check_moves_no_phase() {
+    fn the_latest_check_sets_the_phase_until_the_next_one() {
         let now = SystemTime::now();
         let mut rh = RouteHealth::new(&destination(1), false, false);
         rh.set_routable(true);
-        rh.apply_quick_probe(&Ok(outcome(&["v99"])), now);
-        assert_eq!(phase(&rh), RouteHealthState::Routable);
         rh.apply_quick_probe(&Err("boom".to_string()), now);
+        assert_eq!(
+            phase(&rh),
+            RouteHealthState::CheckFailed {
+                error: "boom".to_string()
+            }
+        );
+        assert!(rh.start_quick_probe(now));
+        assert_eq!(
+            phase(&rh),
+            RouteHealthState::CheckFailed {
+                error: "boom".to_string()
+            },
+            "a re-check keeps the failure until it reports"
+        );
+        rh.apply_quick_probe(&Ok(outcome(&["v99"])), now);
+        assert!(matches!(phase(&rh), RouteHealthState::Incompatible { .. }));
+        let mut full = outcome(&["v1"]);
+        full.health.slots.available = 0;
+        rh.apply_quick_probe(&Ok(full), now);
+        assert_eq!(phase(&rh), RouteHealthState::Full);
+        rh.apply_quick_probe(&Ok(outcome(&["v1"])), now);
+        assert_eq!(phase(&rh), RouteHealthState::Routable);
+    }
+
+    #[test]
+    fn a_stopped_probe_s_failure_stands_until_a_running_quick_check_reports() {
+        let now = SystemTime::now();
+        let mut rh = RouteHealth::new(&destination(1), false, false);
+        rh.set_routable(true);
+        assert!(rh.start_quick_probe(now));
+        rh.keep_probe_failure("dead".to_string(), now);
+        assert!(matches!(phase(&rh), RouteHealthState::CheckFailed { .. }));
+        rh.apply_quick_probe(&Ok(outcome(&["v1"])), now);
         assert_eq!(phase(&rh), RouteHealthState::Routable);
     }
 
@@ -390,18 +462,15 @@ mod tests {
         assert!(rh.start_quick_probe(now));
         assert!(!rh.start_quick_probe(now), "still checking");
         assert!(rh.is_quick_probing());
-        assert!(matches!(
-            rh.quick_probe(),
-            Some(QuickProbeState::Checking { last: None, .. })
-        ));
+        assert!(rh.quick_probe().is_none(), "nothing reported yet");
 
         rh.apply_quick_probe(&Err("boom".to_string()), now);
         assert!(!rh.is_quick_probing(), "a failed check is no longer in flight");
         assert!(matches!(rh.quick_probe(), Some(QuickProbeState::Failed { error, .. }) if error == "boom"));
         assert!(rh.start_quick_probe(now), "a finished check can be redone");
         assert!(
-            matches!(rh.quick_probe(), Some(QuickProbeState::Checking { last: None, .. })),
-            "a failed check leaves nothing to carry forward"
+            matches!(rh.quick_probe(), Some(QuickProbeState::Failed { .. })),
+            "a re-check keeps the failure it refreshes"
         );
 
         rh.apply_quick_probe(&Ok(outcome(&["v1"])), now);
@@ -418,8 +487,8 @@ mod tests {
         rh.apply_quick_probe(&Ok(outcome(&["v1"])), now);
 
         assert!(rh.start_quick_probe(now));
-        let Some(QuickProbeState::Checking { last: Some(last), .. }) = rh.quick_probe() else {
-            panic!("a re-check must carry the previous result");
+        let Some(QuickProbeState::Checked(last)) = rh.quick_probe() else {
+            panic!("a re-check must keep the previous result");
         };
         assert_eq!(last.status_rtt, Duration::from_millis(120));
         assert_eq!(last.checked_at, now);
@@ -460,7 +529,7 @@ mod tests {
 
         assert!(rh.is_quick_probing(), "the quick check still owns the exit");
         assert!(
-            matches!(rh.quick_probe(), Some(QuickProbeState::Checking { last: Some(check), .. }) if check.status_rtt == Duration::from_millis(50))
+            matches!(rh.quick_probe(), Some(QuickProbeState::Checked(check)) if check.status_rtt == Duration::from_millis(50))
         );
     }
 
@@ -477,83 +546,54 @@ mod tests {
         assert!(matches!(back, QuickProbeState::Checked(check) if check.api_version == Some(ApiVersion::new(1))));
     }
 
-    fn graded(values: &[(u8, f64, f64)]) -> HashMap<ExitKey, RouteHealth> {
-        values
-            .iter()
-            .map(|(id, forward, back)| {
-                let mut rh = RouteHealth::new(&destination(1), false, false);
-                rh.key.address = Address::from([*id; 20]);
-                rh.apply_walk(RouteWalk::Paths {
-                    walked_at: SystemTime::now(),
-                    count: 1,
-                    distinct_first_relays: 1,
-                    best_relays: Vec::new(),
-                    best_value: *forward,
-                    return_count: 1,
-                    return_best_relays: Vec::new(),
-                    return_best_value: *back,
-                });
-                (rh.key, rh)
-            })
-            .collect()
-    }
-
-    fn percent_of(healths: &HashMap<ExitKey, RouteHealth>, id: u8) -> Option<u8> {
-        let key = healths.keys().find(|key| key.address == Address::from([id; 20]))?;
-        percents_of_best(healths.values()).get(key).copied()
+    fn inputs(rh: &RouteHealth, now: SystemTime) -> Option<QualityInputs> {
+        rh.quality_inputs(&ExitQualityConfig::default(), None, None, now)
     }
 
     #[test]
-    fn the_top_exit_is_100_however_weak_the_network() {
-        let healths = graded(&[(1, 0.05, 0.05), (2, 0.04, 0.9)]);
-        assert_eq!(percent_of(&healths, 1), Some(100));
-        assert_eq!(percent_of(&healths, 2), Some(80), "the weaker leg decides");
+    fn the_weaker_leg_sets_the_path_value_and_the_quick_probe_brings_the_exit_channels() {
+        let now = SystemTime::now();
+        let mut rh = RouteHealth::new(&destination(1), false, false);
+        rh.apply_walk(walk_with_paths(now));
+        let found = inputs(&rh, now).expect("a walked path");
+        assert_eq!(found.path_value, 0.5);
+        assert_eq!(found.exit_channels, None);
+        rh.apply_quick_probe(&Ok(outcome(&["v1"])), now);
+        rh.apply_quick_probe(&Err("boom".to_string()), now);
+        assert_eq!(inputs(&rh, now).expect("a walked path").exit_channels, Some(7));
+        let later = now + ExitQualityConfig::default().quick_probe_max_age + Duration::from_secs(1);
+        assert_eq!(inputs(&rh, later).expect("a walked path").exit_channels, None, "stale");
     }
 
     #[test]
-    fn percents_are_shares_of_the_best_value() {
-        let healths = graded(&[(1, 0.8, 0.9), (2, 0.6, 1.0), (3, 0.004, 1.0)]);
-        assert_eq!(percent_of(&healths, 1), Some(100));
-        assert_eq!(percent_of(&healths, 2), Some(75));
-        assert_eq!(percent_of(&healths, 3), Some(1));
+    fn a_quick_probe_feeds_the_score_until_it_is_stale() {
+        let now = SystemTime::now();
+        let mut rh = RouteHealth::new(&destination(1), false, false);
+        rh.apply_walk(walk_with_paths(now));
+        rh.apply_quick_probe(&Ok(outcome(&["v1"])), now);
+        assert_eq!(inputs(&rh, now).expect("walked").status_rtt_ms, Some(120.0));
+        assert_eq!(inputs(&rh, now).expect("walked").free_slots_share, Some(0.9));
+        let later = now + ExitQualityConfig::default().quick_probe_max_age + Duration::from_secs(1);
+        assert_eq!(inputs(&rh, later).expect("walked").status_rtt_ms, None);
     }
 
     #[test]
-    fn a_shared_link_moving_changes_no_percent() {
-        let values = [(1, 0.9, 0.8), (2, 0.6, 0.7), (3, 0.35, 0.9), (4, 0.1, 0.5)];
-        let before = graded(&values);
-        let scaled = values.map(|(id, forward, back)| (id, forward * 0.3, back * 0.3));
-        let after = graded(&scaled);
-        for id in 1..=4 {
-            assert_eq!(percent_of(&before, id), percent_of(&after, id), "exit {id}");
-        }
+    fn exits_without_a_path_have_no_inputs() {
+        let mut rh = RouteHealth::new(&destination(1), false, false);
+        assert_eq!(inputs(&rh, SystemTime::now()), None);
+        rh.apply_walk(no_path(3, 0));
+        assert_eq!(inputs(&rh, SystemTime::now()), None);
     }
 
     #[test]
-    fn exits_without_paths_get_no_percent() {
-        let mut healths = graded(&[(1, 0.8, 0.8)]);
-        let mut no_route = RouteHealth::new(&destination(1), false, false);
-        no_route.key.address = Address::from([2u8; 20]);
-        no_route.apply_walk(no_path(3, 0));
-        healths.insert(no_route.key, no_route);
-        let mut unwalked = RouteHealth::new(&destination(1), false, false);
-        unwalked.key.address = Address::from([3u8; 20]);
-        healths.insert(unwalked.key, unwalked);
-
-        assert_eq!(percent_of(&healths, 1), Some(100));
-        assert_eq!(percent_of(&healths, 2), None);
-        assert_eq!(percent_of(&healths, 3), None);
-    }
-
-    #[test]
-    fn a_not_allowed_exit_neither_gets_a_percent_nor_sets_the_best() {
-        let mut healths = graded(&[(1, 0.5, 0.5)]);
+    fn only_phases_that_can_connect_carry_a_quality() {
+        let now = SystemTime::now();
         let mut not_allowed = RouteHealth::new(&destination(0), false, false);
-        not_allowed.key.address = Address::from([2u8; 20]);
-        not_allowed.apply_walk(walk_with_paths(SystemTime::now()));
-        healths.insert(not_allowed.key, not_allowed);
-
-        assert_eq!(percent_of(&healths, 1), Some(100));
-        assert_eq!(percent_of(&healths, 2), None);
+        not_allowed.apply_walk(walk_with_paths(now));
+        let quality = crate::exit_quality::score(&ExitQualityConfig::default(), &QualityInputs::default());
+        assert_eq!(not_allowed.view(None, Some(quality.clone())).quality, None);
+        let mut routable = RouteHealth::new(&destination(1), false, false);
+        routable.apply_walk(walk_with_paths(now));
+        assert_eq!(routable.view(None, Some(quality.clone())).quality, Some(quality));
     }
 }

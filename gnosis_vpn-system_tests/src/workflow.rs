@@ -96,22 +96,22 @@ impl SystemTestWorkflow {
             "destinations ready to be used",
         );
 
-        let mut readiness_report = ReportTable::new("destination", &["% of best"]);
+        let mut readiness_report = ReportTable::new("destination", &["quality"]);
         for ranked in readiness.ready() {
             readiness_report.add_row(
                 ranked.destination.id.to_string(),
                 RowStatus::Ready,
-                vec![ranked.percent_of_best.to_string()],
+                vec![ranked.quality.to_string()],
             );
         }
         for destination in readiness.not_ready() {
             readiness_report.add_row(destination.id.to_string(), RowStatus::NotReady, vec!["-".to_string()]);
         }
         info!("\n\n{}", readiness_report.render());
-        summary.add_section("Exit ranking (path value, % of best)", readiness_report.render());
+        summary.add_section("Exit ranking (quality 0-100)", readiness_report.render());
 
         summary.begin(Step::ProbeExits);
-        let destination = self.select_best_probed(readiness.ready(), summary).await?;
+        let destination = self.select_best_probed(summary).await?;
 
         summary.begin(Step::Connect);
         let baseline_ip = lib::public_ipv4().await.context("no public ip before connecting")?;
@@ -220,57 +220,84 @@ impl SystemTestWorkflow {
         summary.add_section("PIX", section);
     }
 
-    /// Quick-probes ready destinations best path first, a batch at a time, and picks the fastest of the first batch with an answer.
-    async fn select_best_probed(&self, ready: &[RankedDestination], summary: &mut JobSummary) -> Result<Destination> {
-        let mut report = ReportTable::new("destination", &["status rtt"]);
-        let mut best: Option<(&Destination, Duration)> = None;
-        for batch in ready.chunks(QUICK_PROBE_BATCH) {
-            for RankedDestination { destination, .. } in batch {
-                // A registered exit can still be routable after it stopped serving
-                let check = match self.client.quick_probe(destination, QUICK_PROBE_TIMEOUT).await {
-                    Ok(check) => check,
+    /// Quick-probes the client's top unprobed exits until its leader is one that answered, since a probe can reorder the ranking.
+    async fn select_best_probed(&self, summary: &mut JobSummary) -> Result<Destination> {
+        // (destination, status rtt or failure, score before the probe), in probe order
+        let mut probed: Vec<(Destination, Result<Duration, String>, u8)> = Vec::new();
+        let chosen = loop {
+            let readiness = self.client.readiness().await?;
+            let ready = readiness.ready();
+            let answered = |dest: &Destination| {
+                probed
+                    .iter()
+                    .any(|(probed_dest, rtt, _)| probed_dest.id == dest.id && rtt.is_ok())
+            };
+            let Some(leader) = ready.first() else {
+                break None;
+            };
+            if answered(&leader.destination) {
+                break Some(leader.clone());
+            }
+            let unprobed: Vec<&RankedDestination> = ready
+                .iter()
+                .filter(|ranked| !probed.iter().any(|(dest, _, _)| dest.id == ranked.destination.id))
+                .take(QUICK_PROBE_BATCH)
+                .collect();
+            if unprobed.is_empty() {
+                // Every ready exit was tried and the leader refused one: the best that answered.
+                break ready.iter().find(|ranked| answered(&ranked.destination)).cloned();
+            }
+            for ranked in unprobed {
+                let destination = &ranked.destination;
+                let rtt = match self.client.quick_probe(destination, QUICK_PROBE_TIMEOUT).await {
+                    Ok(check) => {
+                        info!(dest = %destination, rtt = ?check.status_rtt, "quick probe succeeded");
+                        Ok(check.status_rtt)
+                    }
                     Err(error) => {
                         warn!(dest = %destination, %error, "quick probe failed");
-                        report.add_row(
-                            destination.id.to_string(),
-                            RowStatus::Failure(error.to_string()),
-                            vec!["-".to_string()],
-                        );
-                        continue;
+                        Err(error.to_string())
                     }
                 };
-                info!(dest = %destination, rtt = ?check.status_rtt, "quick probe succeeded");
-                report.add_row(
-                    destination.id.to_string(),
-                    RowStatus::Success,
-                    vec![summary::ms(check.status_rtt)],
-                );
+                probed.push((destination.clone(), rtt, ranked.quality));
+            }
+        };
 
-                let is_fastest = best.is_none_or(|(_, rtt)| check.status_rtt < rtt);
-                if is_fastest {
-                    best = Some((destination, check.status_rtt));
-                }
-            }
-            if best.is_some() {
-                break;
-            }
+        let after = self.client.readiness().await?;
+        let score_now = |dest: &Destination| {
+            after
+                .ready()
+                .iter()
+                .find(|ranked| ranked.destination.id == dest.id)
+                .map_or("-".to_string(), |ranked| ranked.quality.to_string())
+        };
+        let mut report = ReportTable::new("destination", &["status rtt", "quality before", "quality after"]);
+        for (destination, rtt, before) in &probed {
+            let (status, rtt) = match rtt {
+                Ok(rtt) => (RowStatus::Success, summary::ms(*rtt)),
+                Err(error) => (RowStatus::Failure(error.clone()), "-".to_string()),
+            };
+            report.add_row(
+                destination.id.to_string(),
+                status,
+                vec![rtt, before.to_string(), score_now(destination)],
+            );
         }
         info!("\n\n{}", report.render());
 
-        let Some((destination, rtt)) = best else {
+        let Some(chosen) = chosen else {
             summary.add_section("Quick probes", report.render());
             return Err(anyhow!(
-                "no quick probe succeeded on any of {} ready destinations",
-                ready.len()
+                "no quick probe succeeded on any of {} probed destinations",
+                probed.len()
             ));
         };
-        let chosen = format!(
-            "**Chosen:** `{}`, fastest status RTT ({}) in the first batch with an answer.",
-            destination.id,
-            summary::ms(rtt)
+        let line = format!(
+            "**Chosen:** `{}`, the client's top-ranked exit among those that answered (quality {}).",
+            chosen.destination.id, chosen.quality
         );
-        summary.add_section("Quick probes", format!("{}\n{chosen}", report.render()));
-        Ok(destination.clone())
+        summary.add_section("Quick probes", format!("{}\n{line}", report.render()));
+        Ok(chosen.destination)
     }
 
     async fn establish_connection(&self, destination: &Destination, summary: &mut JobSummary) -> Result<()> {

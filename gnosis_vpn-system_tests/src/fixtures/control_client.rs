@@ -13,7 +13,7 @@ use tracing::{debug, error, info, warn};
 use crate::fixtures::lib::{self, ConditionCheck};
 
 const STRONG_DESTINATIONS: usize = 3;
-const STRONG_PERCENT_OF_BEST: u8 = 60;
+const STRONG_QUALITY: u8 = 60;
 // Fine enough to time the connect steps, which take seconds each.
 const CONNECT_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -70,6 +70,11 @@ impl ControlClient {
             Ok(resp) => Err(anyhow::anyhow!("unexpected status response {resp:?}")),
             Err(e) => Err(e),
         }
+    }
+
+    pub async fn readiness(&self) -> anyhow::Result<DestinationReadiness> {
+        let status = self.status().await?.ok_or(anyhow::anyhow!("no status yet"))?;
+        Ok(DestinationReadiness::from_states(status.destinations))
     }
 
     /// The live connection's PIX counters, if a session is open.
@@ -251,11 +256,11 @@ impl ControlClient {
                 let strong = readiness
                     .ready()
                     .iter()
-                    .filter(|ranked| ranked.percent_of_best >= STRONG_PERCENT_OF_BEST)
+                    .filter(|ranked| ranked.quality >= STRONG_QUALITY)
                     .count();
 
                 if strong >= STRONG_DESTINATIONS {
-                    info!(strong, "enough destinations close to the best");
+                    info!(strong, "enough destinations of strong quality");
                     return Ok(ConditionCheck::Ready(readiness));
                 }
 
@@ -533,12 +538,12 @@ pub enum ConnectOutcome {
 #[derive(Debug, Clone)]
 pub struct RankedDestination {
     pub destination: Destination,
-    pub percent_of_best: u8,
+    pub quality: u8,
 }
 
 #[derive(Debug, Clone)]
 pub struct DestinationReadiness {
-    /// Closest to the best exit first, then by id.
+    /// In the client's order: best quality first, then by id.
     ready: Vec<RankedDestination>,
     not_ready: Vec<Destination>,
 }
@@ -550,21 +555,15 @@ impl DestinationReadiness {
 
         for state in states {
             let is_routable = state.route_health.as_ref().is_some_and(|rh| rh.state.has_route());
-            let percent_of_best = state.route_health.and_then(|rh| rh.percent_of_best);
-            match percent_of_best {
-                Some(percent_of_best) if is_routable => ready.push(RankedDestination {
+            let quality = state.route_health.and_then(|rh| rh.quality).map(|q| q.score);
+            match quality {
+                Some(quality) if is_routable => ready.push(RankedDestination {
                     destination: state.destination,
-                    percent_of_best,
+                    quality,
                 }),
                 _ => not_ready.push(state.destination),
             }
         }
-        ready.sort_by(|a, b| {
-            b.percent_of_best
-                .cmp(&a.percent_of_best)
-                .then_with(|| a.destination.id.to_string().cmp(&b.destination.id.to_string()))
-        });
-
         Self { ready, not_ready }
     }
 

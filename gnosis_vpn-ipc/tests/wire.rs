@@ -393,21 +393,51 @@ fn an_incompatible_exit_names_its_api_labels() {
 }
 
 #[test]
-fn route_health_reports_a_share_of_the_best_exit() {
+fn route_health_reports_the_exit_quality() {
     round_trips(
         &RouteHealthView {
             state: RouteHealthState::Routable,
             last_error: None,
             walked_at: Some(at(5_000)),
-            percent_of_best: Some(72),
+            quality: Some(ExitQuality {
+                score: 72,
+                confidence: 36,
+                inputs: vec![
+                    QualityInput {
+                        kind: QualityInputKind::PathValue,
+                        weight: 36,
+                        value: Some(0.5),
+                        points: 100,
+                        measured_points: Some(100),
+                        measured_at: None,
+                    },
+                    QualityInput {
+                        kind: QualityInputKind::ExitChannels,
+                        weight: 0,
+                        value: None,
+                        points: 50,
+                        measured_points: None,
+                        measured_at: None,
+                    },
+                ],
+            }),
             quick_probe: None,
+            quick_probing_since: None,
         },
         json!({
             "state": {"type": "routable"},
             "last_error": null,
             "walked_at": 5_000,
-            "percent_of_best": 72,
-            "quick_probe": null
+            "quality": {
+                "score": 72,
+                "confidence": 36,
+                "inputs": [
+                    {"kind": {"type": "path_value"}, "weight": 36, "value": 0.5, "points": 100, "measured_points": 100, "measured_at": null},
+                    {"kind": {"type": "exit_channels"}, "weight": 0, "value": null, "points": 50, "measured_points": null, "measured_at": null}
+                ]
+            },
+            "quick_probe": null,
+            "quick_probing_since": null
         }),
     );
 }
