@@ -766,6 +766,8 @@ impl Core {
                         self.connect_issue = None;
                         self.pix_hold_failures = PixHoldFailures::default();
                         self.abandon_resume(results_sender).await;
+                        // A reconnect gap without a resume has no connection left to end it.
+                        self.recent_exits.end_session();
                         match self.phase.clone() {
                             Phase::Connected(conn) | Phase::Connecting(conn) => {
                                 tracing::info!(current = %conn.destination, "disconnecting");
@@ -6322,6 +6324,38 @@ mod tests {
         assert!(
             core.recent_exits.last_session(key).is_some(),
             "44 s busy in one session"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_disconnect_without_a_connection_or_resume_ends_the_session() {
+        let TestCore { mut core, results, .. } = fresh_core().await;
+        let key = destination("exit").key();
+        for n in 0..12 {
+            core.recent_exits.add_sample(
+                key,
+                &crate::wg_tunnel::TunnelStatsSample {
+                    at: SystemTime::UNIX_EPOCH + Duration::from_secs(4 * n),
+                    rx_bytes: n * 1024 * 1024,
+                    tx_bytes: n * 64 * 1024,
+                    ..Default::default()
+                },
+            );
+        }
+        let (resp, reply) = oneshot::channel();
+        core.on_event(
+            WorkerToCore::WorkerCommand {
+                cmd: WorkerCommand::Disconnect,
+                resp,
+            },
+            &results,
+        )
+        .await;
+        reply.await.expect("disconnect answered");
+
+        assert!(
+            core.recent_exits.last_session(key).is_some(),
+            "a reconnect gap the user ends is recorded now, not merged into a later session"
         );
     }
 
