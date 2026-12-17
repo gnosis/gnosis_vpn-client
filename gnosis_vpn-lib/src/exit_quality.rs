@@ -1,4 +1,4 @@
-//! One weighted score per exit on absolute curves, so exits compare whether or not their optional data exists.
+//! One weighted score per exit on absolute curves; settled trade-offs are in `docs/exit-quality.md`.
 use std::time::{Duration, SystemTime};
 
 use gnosis_vpn_ipc::{ExitQuality, QualityInput, QualityInputKind, QuickProbeCheck};
