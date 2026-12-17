@@ -499,7 +499,7 @@ mod tests {
         assert!(out.contains("Quality: 37/100 (60% measured)\n"), "{out}");
         assert!(out.contains("  status rtt: 0/100 (weight 24%, 310 ms)\n"), "{out}");
         assert!(
-            out.contains("  last session: 37/100 (weight 40%, 0.05 MiB/s, fading from 0/100)\n"),
+            out.contains("  last session: 37/100 (weight 40%, 0.05 MiB/s, was 0/100 when fresh)\n"),
             "{out}"
         );
         assert!(

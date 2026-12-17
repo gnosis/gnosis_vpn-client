@@ -563,7 +563,7 @@ impl Display for QualityInput {
             None => write!(f, "{name}: {points}/100 assumed (weight {weight}%, {value})"),
             Some(measured) if measured != points => write!(
                 f,
-                "{name}: {points}/100 (weight {weight}%, {value}, fading from {measured}/100)"
+                "{name}: {points}/100 (weight {weight}%, {value}, was {measured}/100 when fresh)"
             ),
             Some(_) => write!(f, "{name}: {points}/100 (weight {weight}%, {value})"),
         }
