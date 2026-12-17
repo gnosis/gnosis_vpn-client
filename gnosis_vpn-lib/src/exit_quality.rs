@@ -229,19 +229,22 @@ pub(crate) fn score(config: &ExitQualityConfig, inputs: &QualityInputs) -> ExitQ
         } else {
             1.0
         };
+        let measured_value = input.map(|i| curve.value(i));
+        let value = match measured_value {
+            Some(v) => curve.missing + trusted * (v - curve.missing),
+            None => curve.missing,
+        };
+        weighted += curve.weight * value;
+        if measured_value.is_some() {
+            measured += curve.weight * trusted;
+        }
         shown.push(QualityInput {
             kind,
             weight: percent(curve.weight / total),
             value: input,
-            points: input.map(|i| percent(curve.value(i))),
+            points: percent(value),
+            measured_points: measured_value.map(percent),
         });
-        let Some(input) = input else {
-            weighted += curve.weight * curve.missing;
-            continue;
-        };
-        let value = curve.missing + trusted * (curve.value(input) - curve.missing);
-        weighted += curve.weight * value;
-        measured += curve.weight * trusted;
     }
     ExitQuality {
         score: percent(weighted / total),
@@ -343,7 +346,10 @@ mod tests {
         assert_eq!(quality.score, 72);
         assert_eq!(quality.confidence, 36);
         let status_rtt = quality.inputs.iter().find(|i| i.kind == QualityInputKind::StatusRttMs);
-        assert_eq!(status_rtt.map(|i| (i.weight, i.points)), Some((24, None)));
+        assert_eq!(
+            status_rtt.map(|i| (i.weight, i.points, i.measured_points)),
+            Some((24, 25, None))
+        );
         assert_eq!(quality.inputs.len(), 6, "weight-0 inputs are listed too");
     }
 
@@ -363,7 +369,29 @@ mod tests {
             .inputs
             .iter()
             .find(|i| i.kind == QualityInputKind::LastSessionMibPerSec);
-        assert_eq!(last_session.and_then(|i| i.points), Some(0));
+        assert_eq!(last_session.map(|i| (i.points, i.measured_points)), Some((0, Some(0))));
+    }
+
+    #[test]
+    fn shown_points_add_up_to_the_score() {
+        let config = ExitQualityConfig::default();
+        let inputs = QualityInputs {
+            status_rtt_ms: Some(200.0),
+            last_session_mib_per_sec: Some(0.2),
+            last_session_age: Some(config.last_session_half_life),
+            ..walk_only(0.3)
+        };
+        let quality = score(&config, &inputs);
+        let sum: f64 = quality
+            .inputs
+            .iter()
+            .map(|i| f64::from(i.weight) * f64::from(i.points) / 100.0)
+            .sum();
+        assert!(
+            (sum - f64::from(quality.score)).abs() <= 1.0,
+            "{sum} vs {}",
+            quality.score
+        );
     }
 
     #[test]
@@ -393,6 +421,14 @@ mod tests {
         // 0.36 * 1.0 + 0.24 * 0.25 + 0.40 * (0.75 + 0.5 * 0.25)
         assert_eq!(quality.score, 77);
         assert_eq!(quality.confidence, 56);
+        let last_session = quality
+            .inputs
+            .iter()
+            .find(|i| i.kind == QualityInputKind::LastSessionMibPerSec);
+        assert_eq!(
+            last_session.map(|i| (i.points, i.measured_points)),
+            Some((88, Some(100)))
+        );
         let month_old = SessionSummary {
             ended_at: now - Duration::from_secs(30 * 24 * 60 * 60),
             ..session

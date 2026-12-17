@@ -21,6 +21,7 @@ exists. Weights, curves and ages are set in `[exit_quality]` (see `documented-co
 - A check older than `quick_probe_max_age` no longer feeds the score.
 - The last session fades toward its `missing` value with `last_session_half_life`.
 - `confidence` is the share of weight that was measured rather than assumed.
+- Each input shows the points it counts, assumed or faded included, so the lines add up to the score.
 
 ## Design decisions
 

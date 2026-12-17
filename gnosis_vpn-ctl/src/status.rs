@@ -311,7 +311,8 @@ mod tests {
                         kind: ipc::QualityInputKind::PathValue,
                         weight: 36,
                         value: Some(0.5),
-                        points: Some(100),
+                        points: 100,
+                        measured_points: Some(100),
                     }],
                 }),
                 quick_probe: None,
@@ -468,13 +469,22 @@ mod tests {
                     kind: ipc::QualityInputKind::StatusRttMs,
                     weight: 24,
                     value: Some(310.0),
-                    points: Some(0),
+                    points: 0,
+                    measured_points: Some(0),
+                },
+                ipc::QualityInput {
+                    kind: ipc::QualityInputKind::LastSessionMibPerSec,
+                    weight: 40,
+                    value: Some(0.05),
+                    points: 37,
+                    measured_points: Some(0),
                 },
                 ipc::QualityInput {
                     kind: ipc::QualityInputKind::ExitChannels,
                     weight: 0,
                     value: None,
-                    points: None,
+                    points: 50,
+                    measured_points: None,
                 },
             ],
         };
@@ -488,7 +498,14 @@ mod tests {
         let out = destination_details(&status, berlin);
         assert!(out.contains("Quality: 37/100 (60% measured)\n"), "{out}");
         assert!(out.contains("  status rtt: 0/100 (weight 24%, 310 ms)\n"), "{out}");
-        assert!(out.contains("  exit channels: -- (weight 0%, not measured)\n"), "{out}");
+        assert!(
+            out.contains("  last session: 37/100 (weight 40%, 0.05 MiB/s, fading from 0/100)\n"),
+            "{out}"
+        );
+        assert!(
+            out.contains("  exit channels: 50/100 assumed (weight 0%, not measured)\n"),
+            "{out}"
+        );
     }
 
     #[test]

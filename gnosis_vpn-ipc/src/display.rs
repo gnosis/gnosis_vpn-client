@@ -547,7 +547,6 @@ impl Display for QualityInput {
             QualityInputKind::LoadPerCore => "load per core",
             QualityInputKind::ExitChannels => "exit channels",
         };
-        let points = self.points.map_or("--".to_string(), |p| format!("{p}/100"));
         let value = match (self.kind, self.value) {
             (_, None) => "not measured".to_string(),
             (QualityInputKind::PathValue, Some(v)) => format!("{v:.2}"),
@@ -557,7 +556,17 @@ impl Display for QualityInput {
             (QualityInputKind::LoadPerCore, Some(v)) => format!("{v:.2}"),
             (QualityInputKind::ExitChannels, Some(v)) => format!("{v:.0} open"),
         };
-        write!(f, "{name}: {points} (weight {}%, {value})", self.weight)
+        let points = self.points;
+        let weight = self.weight;
+        // Counted points always show, so the lines add up to the score.
+        match self.measured_points {
+            None => write!(f, "{name}: {points}/100 assumed (weight {weight}%, {value})"),
+            Some(measured) if measured != points => write!(
+                f,
+                "{name}: {points}/100 (weight {weight}%, {value}, fading from {measured}/100)"
+            ),
+            Some(_) => write!(f, "{name}: {points}/100 (weight {weight}%, {value})"),
+        }
     }
 }
 

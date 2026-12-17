@@ -621,8 +621,10 @@ pub struct QualityInput {
     pub weight: u8,
     /// In the kind's unit; None means the score used the input's missing value.
     pub value: Option<f64>,
-    /// 0–100 on the input's curve, before an old last session fades toward its missing value.
-    pub points: Option<u8>,
+    /// 0–100 counted toward the score: the missing value, a faded last session or the curve value.
+    pub points: u8,
+    /// 0–100 on the input's curve, before an old last session fades.
+    pub measured_points: Option<u8>,
 }
 
 /// Named like the `[exit_quality]` config keys.
