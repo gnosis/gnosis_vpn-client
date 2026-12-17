@@ -625,6 +625,9 @@ pub struct QualityInput {
     pub points: u8,
     /// 0–100 on the input's curve, before an old last session fades.
     pub measured_points: Option<u8>,
+    /// Set only for the last session, the one input that ages.
+    #[serde(with = "unix_ms::option")]
+    pub measured_at: Option<SystemTime>,
 }
 
 /// Named like the `[exit_quality]` config keys.

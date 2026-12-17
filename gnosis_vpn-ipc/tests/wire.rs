@@ -409,6 +409,7 @@ fn route_health_reports_the_exit_quality() {
                         value: Some(0.5),
                         points: 100,
                         measured_points: Some(100),
+                        measured_at: None,
                     },
                     QualityInput {
                         kind: QualityInputKind::ExitChannels,
@@ -416,6 +417,7 @@ fn route_health_reports_the_exit_quality() {
                         value: None,
                         points: 50,
                         measured_points: None,
+                        measured_at: None,
                     },
                 ],
             }),
@@ -430,8 +432,8 @@ fn route_health_reports_the_exit_quality() {
                 "score": 72,
                 "confidence": 36,
                 "inputs": [
-                    {"kind": {"type": "path_value"}, "weight": 36, "value": 0.5, "points": 100, "measured_points": 100},
-                    {"kind": {"type": "exit_channels"}, "weight": 0, "value": null, "points": 50, "measured_points": null}
+                    {"kind": {"type": "path_value"}, "weight": 36, "value": 0.5, "points": 100, "measured_points": 100, "measured_at": null},
+                    {"kind": {"type": "exit_channels"}, "weight": 0, "value": null, "points": 50, "measured_points": null, "measured_at": null}
                 ]
             },
             "quick_probe": null,

@@ -166,6 +166,7 @@ pub(crate) struct QualityInputs {
     pub exit_channels: Option<u32>,
     pub last_session_mib_per_sec: Option<f64>,
     pub last_session_age: Option<Duration>,
+    pub last_session_ended_at: Option<SystemTime>,
 }
 
 impl QualityInputs {
@@ -196,6 +197,7 @@ impl QualityInputs {
                 .map(|(count, _)| count),
             last_session_mib_per_sec: last_session.map(|s| s.p90_rx_bytes_per_sec as f64 / MIB),
             last_session_age: last_session.map(|s| age_of(s.ended_at)),
+            last_session_ended_at: last_session.map(|s| s.ended_at),
         }
     }
 
@@ -224,11 +226,8 @@ pub(crate) fn score(config: &ExitQualityConfig, inputs: &QualityInputs) -> ExitQ
     for (kind, curve) in config.curves() {
         let input = inputs.value(kind);
         // Only the last session fades; stale quick-probe inputs are already dropped as missing.
-        let trusted = if kind == QualityInputKind::LastSessionMibPerSec {
-            history
-        } else {
-            1.0
-        };
+        let is_last_session = kind == QualityInputKind::LastSessionMibPerSec;
+        let trusted = if is_last_session { history } else { 1.0 };
         let measured_value = input.map(|i| curve.value(i));
         let value = match measured_value {
             Some(v) => curve.missing + trusted * (v - curve.missing),
@@ -244,6 +243,7 @@ pub(crate) fn score(config: &ExitQualityConfig, inputs: &QualityInputs) -> ExitQ
             value: input,
             points: percent(value),
             measured_points: measured_value.map(percent),
+            measured_at: inputs.last_session_ended_at.filter(|_| is_last_session),
         });
     }
     ExitQuality {
@@ -426,8 +426,8 @@ mod tests {
             .iter()
             .find(|i| i.kind == QualityInputKind::LastSessionMibPerSec);
         assert_eq!(
-            last_session.map(|i| (i.points, i.measured_points)),
-            Some((88, Some(100)))
+            last_session.map(|i| (i.points, i.measured_points, i.measured_at)),
+            Some((88, Some(100), Some(session.ended_at)))
         );
         let month_old = SessionSummary {
             ended_at: now - Duration::from_secs(30 * 24 * 60 * 60),

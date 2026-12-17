@@ -313,6 +313,7 @@ mod tests {
                         value: Some(0.5),
                         points: 100,
                         measured_points: Some(100),
+                        measured_at: None,
                     }],
                 }),
                 quick_probe: None,
@@ -471,6 +472,7 @@ mod tests {
                     value: Some(310.0),
                     points: 0,
                     measured_points: Some(0),
+                    measured_at: None,
                 },
                 ipc::QualityInput {
                     kind: ipc::QualityInputKind::LastSessionMibPerSec,
@@ -478,6 +480,7 @@ mod tests {
                     value: Some(0.05),
                     points: 37,
                     measured_points: Some(0),
+                    measured_at: Some(SystemTime::now() - std::time::Duration::from_secs(2 * 24 * 60 * 60)),
                 },
                 ipc::QualityInput {
                     kind: ipc::QualityInputKind::ExitChannels,
@@ -485,6 +488,7 @@ mod tests {
                     value: None,
                     points: 50,
                     measured_points: None,
+                    measured_at: None,
                 },
             ],
         };
@@ -499,9 +503,10 @@ mod tests {
         assert!(out.contains("Quality: 37/100 (60% measured)\n"), "{out}");
         assert!(out.contains("  status rtt: 0/100 (weight 24%, 310 ms)\n"), "{out}");
         assert!(
-            out.contains("  last session: 37/100 (weight 40%, 0.05 MiB/s, was 0/100 when fresh)\n"),
+            out.contains("  last session: 37/100 (weight 40%, 0.05 MiB/s measured 2days "),
             "{out}"
         );
+        assert!(out.contains(" ago, recovering from 0/100)\n"), "{out}");
         assert!(
             out.contains("  exit channels: 50/100 assumed (weight 0%, not measured)\n"),
             "{out}"

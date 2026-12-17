@@ -558,15 +558,21 @@ impl Display for QualityInput {
         };
         let points = self.points;
         let weight = self.weight;
-        // Counted points always show, so the lines add up to the score.
-        match self.measured_points {
-            None => write!(f, "{name}: {points}/100 assumed (weight {weight}%, {value})"),
-            Some(measured) if measured != points => write!(
-                f,
-                "{name}: {points}/100 (weight {weight}%, {value}, was {measured}/100 when fresh)"
-            ),
-            Some(_) => write!(f, "{name}: {points}/100 (weight {weight}%, {value})"),
+        let Some(measured) = self.measured_points else {
+            return write!(f, "{name}: {points}/100 assumed (weight {weight}%, {value})");
+        };
+        // Counted points always lead, so the lines add up to the score.
+        write!(f, "{name}: {points}/100 (weight {weight}%, {value}")?;
+        if let Some(measured_at) = &self.measured_at {
+            write!(f, " measured {} ago", elapsed(measured_at))?;
         }
+        if points > measured {
+            write!(f, ", recovering from {measured}/100")?;
+        }
+        if points < measured {
+            write!(f, ", fading from {measured}/100")?;
+        }
+        write!(f, ")")
     }
 }
 
