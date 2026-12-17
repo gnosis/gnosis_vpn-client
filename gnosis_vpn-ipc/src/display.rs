@@ -604,13 +604,6 @@ impl Display for QuickProbeCheck {
 impl Display for QuickProbeState {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
-            QuickProbeState::Checking { since, last } => {
-                write!(f, "checking (since {})", elapsed(since))?;
-                match last {
-                    Some(check) => write!(f, " - last {check}"),
-                    None => Ok(()),
-                }
-            }
             QuickProbeState::Checked(check) => write!(f, "{check}"),
             QuickProbeState::Failed { checked_at, error } => {
                 write!(f, "failed {} ago: {error}", elapsed(checked_at))

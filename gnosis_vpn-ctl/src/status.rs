@@ -128,10 +128,7 @@ fn destination_line(
         Some(_) => rh.is_some_and(|rh| matches!(rh.state, ipc::RouteHealthState::CheckFailed { .. })),
         None => matches!(quick, Some(ipc::QuickProbeState::Failed { .. })),
     };
-    let has_check = matches!(
-        quick,
-        Some(ipc::QuickProbeState::Checked(_)) | Some(ipc::QuickProbeState::Checking { last: Some(_), .. })
-    );
+    let has_check = matches!(quick, Some(ipc::QuickProbeState::Checked(_)));
     let marker = if is_connection {
         '*'
     } else if has_failed {
@@ -190,7 +187,7 @@ fn exit_version(probe: Option<&ipc::ProbeView>, quick: Option<&ipc::QuickProbeSt
         return versions_word(versions);
     }
     match quick {
-        Some(ipc::QuickProbeState::Checked(check)) | Some(ipc::QuickProbeState::Checking { last: Some(check), .. }) => {
+        Some(ipc::QuickProbeState::Checked(check)) => {
             format!(
                 "{} ({} ago)",
                 versions_word(&check.versions),
@@ -198,7 +195,7 @@ fn exit_version(probe: Option<&ipc::ProbeView>, quick: Option<&ipc::QuickProbeSt
             )
         }
         Some(ipc::QuickProbeState::Failed { checked_at, .. }) => format!("failed ({} ago)", ipc::elapsed(checked_at)),
-        Some(ipc::QuickProbeState::Checking { last: None, .. }) | None => "--".to_string(),
+        None => "--".to_string(),
     }
 }
 
@@ -239,6 +236,9 @@ pub fn destination_details(status: &ipc::Status, dest_state: &ipc::DestinationSt
             }
             if let Some(quick) = &rh.quick_probe {
                 out.push_str(&format!("Quick check: {quick}\n"));
+            }
+            if let Some(since) = &rh.quick_probing_since {
+                out.push_str(&format!("Quick check running for {}\n", ipc::elapsed(since)));
             }
         }
         None => out.push_str("Route health: not tracked yet\n"),
@@ -315,6 +315,7 @@ mod tests {
                     }],
                 }),
                 quick_probe: None,
+                quick_probing_since: None,
             }),
         }
     }

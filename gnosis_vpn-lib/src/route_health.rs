@@ -52,6 +52,7 @@ pub(crate) struct RouteHealth {
     last_error: Option<String>,
     last_walk: Option<RouteWalk>,
     quick_probe: Option<QuickProbeState>,
+    quick_probing_since: Option<SystemTime>,
     /// From the last quick probe that read it, with the read time, so it goes stale like the check.
     exit_channels: Option<(u32, SystemTime)>,
 }
@@ -65,6 +66,7 @@ impl RouteHealth {
             last_error: None,
             last_walk: None,
             quick_probe: None,
+            quick_probing_since: None,
             exit_channels: None,
         }
     }
@@ -77,6 +79,7 @@ impl RouteHealth {
             last_error: self.last_error().map(str::to_owned),
             walked_at: self.last_walk.as_ref().map(RouteWalk::walked_at),
             quick_probe: self.quick_probe().cloned(),
+            quick_probing_since: self.quick_probing_since,
         }
     }
 
@@ -92,9 +95,7 @@ impl RouteHealth {
         // A running live probe is newer than any kept check, since quick checks are refused while it runs.
         let live = probe.and_then(Probe::last_check);
         let kept = match &self.quick_probe {
-            Some(QuickProbeState::Checked(check)) | Some(QuickProbeState::Checking { last: Some(check), .. }) => {
-                Some(check)
-            }
+            Some(QuickProbeState::Checked(check)) => Some(check),
             _ => None,
         };
         let check = live.as_ref().or(kept);
@@ -128,8 +129,8 @@ impl RouteHealth {
             Some(QuickProbeState::Failed { error, .. }) => {
                 return RouteHealthState::CheckFailed { error: error.clone() };
             }
-            Some(QuickProbeState::Checked(check)) | Some(QuickProbeState::Checking { last: Some(check), .. }) => check,
-            Some(QuickProbeState::Checking { last: None, .. }) | None => return RouteHealthState::Routable,
+            Some(QuickProbeState::Checked(check)) => check,
+            None => return RouteHealthState::Routable,
         };
         if check.api_version.is_none() {
             return RouteHealthState::Incompatible {
@@ -166,7 +167,7 @@ impl RouteHealth {
     }
 
     pub(crate) fn is_quick_probing(&self) -> bool {
-        matches!(self.quick_probe, Some(QuickProbeState::Checking { .. }))
+        self.quick_probing_since.is_some()
     }
 
     /// Claims the exit for one quick probe; false while another is still running against it.
@@ -174,12 +175,7 @@ impl RouteHealth {
         if self.is_quick_probing() {
             return false;
         }
-        // A re-check must not blank the exit it refreshes; `checked_at` still says how stale it is.
-        let last = match self.quick_probe.take() {
-            Some(QuickProbeState::Checked(check)) => Some(check),
-            _ => None,
-        };
-        self.quick_probe = Some(QuickProbeState::Checking { since: now, last });
+        self.quick_probing_since = Some(now);
         true
     }
 
@@ -191,6 +187,7 @@ impl RouteHealth {
         {
             self.exit_channels = Some((*count, now));
         }
+        self.quick_probing_since = None;
         self.quick_probe = Some(match outcome {
             Ok(found) => QuickProbeState::Checked(QuickProbeCheck {
                 checked_at: now,
@@ -206,23 +203,14 @@ impl RouteHealth {
         });
     }
 
-    /// An ended live probe's failure stands like a failed quick check; an in-flight quick check answers for itself.
+    /// An ended live probe's failure stands like a failed quick check, until a running quick check reports.
     pub(crate) fn keep_probe_failure(&mut self, error: String, now: SystemTime) {
-        if self.is_quick_probing() {
-            return;
-        }
         self.quick_probe = Some(QuickProbeState::Failed { checked_at: now, error });
     }
 
-    /// An ended live probe's checks become the exit's quick-probe result; an in-flight quick check keeps them as its `last`.
+    /// An ended live probe's checks become the exit's quick-probe result, until a running quick check reports.
     pub(crate) fn keep_probe_check(&mut self, check: QuickProbeCheck) {
-        self.quick_probe = Some(match self.quick_probe.take() {
-            Some(QuickProbeState::Checking { since, .. }) => QuickProbeState::Checking {
-                since,
-                last: Some(check),
-            },
-            _ => QuickProbeState::Checked(check),
-        });
+        self.quick_probe = Some(QuickProbeState::Checked(check));
     }
 
     pub(crate) fn last_error(&self) -> Option<&str> {
@@ -436,7 +424,13 @@ mod tests {
             }
         );
         assert!(rh.start_quick_probe(now));
-        assert_eq!(phase(&rh), RouteHealthState::Routable, "re-checking");
+        assert_eq!(
+            phase(&rh),
+            RouteHealthState::CheckFailed {
+                error: "boom".to_string()
+            },
+            "a re-check keeps the failure until it reports"
+        );
         rh.apply_quick_probe(&Ok(outcome(&["v99"])), now);
         assert!(matches!(phase(&rh), RouteHealthState::Incompatible { .. }));
         let mut full = outcome(&["v1"]);
@@ -448,20 +442,15 @@ mod tests {
     }
 
     #[test]
-    fn a_stopped_probe_s_failure_stands_unless_a_quick_check_is_running() {
+    fn a_stopped_probe_s_failure_stands_until_a_running_quick_check_reports() {
         let now = SystemTime::now();
         let mut rh = RouteHealth::new(&destination(1), false, false);
         rh.set_routable(true);
         assert!(rh.start_quick_probe(now));
         rh.keep_probe_failure("dead".to_string(), now);
-        assert_eq!(
-            phase(&rh),
-            RouteHealthState::Routable,
-            "the quick check answers for itself"
-        );
-        rh.apply_quick_probe(&Ok(outcome(&["v1"])), now);
-        rh.keep_probe_failure("dead".to_string(), now);
         assert!(matches!(phase(&rh), RouteHealthState::CheckFailed { .. }));
+        rh.apply_quick_probe(&Ok(outcome(&["v1"])), now);
+        assert_eq!(phase(&rh), RouteHealthState::Routable);
     }
 
     #[test]
@@ -473,18 +462,15 @@ mod tests {
         assert!(rh.start_quick_probe(now));
         assert!(!rh.start_quick_probe(now), "still checking");
         assert!(rh.is_quick_probing());
-        assert!(matches!(
-            rh.quick_probe(),
-            Some(QuickProbeState::Checking { last: None, .. })
-        ));
+        assert!(rh.quick_probe().is_none(), "nothing reported yet");
 
         rh.apply_quick_probe(&Err("boom".to_string()), now);
         assert!(!rh.is_quick_probing(), "a failed check is no longer in flight");
         assert!(matches!(rh.quick_probe(), Some(QuickProbeState::Failed { error, .. }) if error == "boom"));
         assert!(rh.start_quick_probe(now), "a finished check can be redone");
         assert!(
-            matches!(rh.quick_probe(), Some(QuickProbeState::Checking { last: None, .. })),
-            "a failed check leaves nothing to carry forward"
+            matches!(rh.quick_probe(), Some(QuickProbeState::Failed { .. })),
+            "a re-check keeps the failure it refreshes"
         );
 
         rh.apply_quick_probe(&Ok(outcome(&["v1"])), now);
@@ -501,8 +487,8 @@ mod tests {
         rh.apply_quick_probe(&Ok(outcome(&["v1"])), now);
 
         assert!(rh.start_quick_probe(now));
-        let Some(QuickProbeState::Checking { last: Some(last), .. }) = rh.quick_probe() else {
-            panic!("a re-check must carry the previous result");
+        let Some(QuickProbeState::Checked(last)) = rh.quick_probe() else {
+            panic!("a re-check must keep the previous result");
         };
         assert_eq!(last.status_rtt, Duration::from_millis(120));
         assert_eq!(last.checked_at, now);
@@ -543,7 +529,7 @@ mod tests {
 
         assert!(rh.is_quick_probing(), "the quick check still owns the exit");
         assert!(
-            matches!(rh.quick_probe(), Some(QuickProbeState::Checking { last: Some(check), .. }) if check.status_rtt == Duration::from_millis(50))
+            matches!(rh.quick_probe(), Some(QuickProbeState::Checked(check)) if check.status_rtt == Duration::from_millis(50))
         );
     }
 

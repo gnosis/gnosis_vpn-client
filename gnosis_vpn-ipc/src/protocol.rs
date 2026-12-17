@@ -561,6 +561,9 @@ pub struct RouteHealthView {
     pub quality: Option<ExitQuality>,
     /// Informational only; connecting needs a probe session.
     pub quick_probe: Option<QuickProbeState>,
+    /// Some while a quick probe runs; `quick_probe` keeps the result it refreshes until it reports.
+    #[serde(with = "unix_ms::option")]
+    pub quick_probing_since: Option<SystemTime>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -637,12 +640,6 @@ pub enum QualityInputKind {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum QuickProbeState {
-    Checking {
-        #[serde(with = "unix_ms")]
-        since: SystemTime,
-        /// The result this check refreshes, so a re-check does not blank the exit's data.
-        last: Option<QuickProbeCheck>,
-    },
     Checked(QuickProbeCheck),
     Failed {
         #[serde(with = "unix_ms")]

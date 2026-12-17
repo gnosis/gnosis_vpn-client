@@ -418,6 +418,7 @@ fn route_health_reports_the_exit_quality() {
                 ],
             }),
             quick_probe: None,
+            quick_probing_since: None,
         },
         json!({
             "state": {"type": "routable"},
@@ -431,7 +432,8 @@ fn route_health_reports_the_exit_quality() {
                     {"kind": {"type": "exit_channels"}, "weight": 0, "value": null, "points": null}
                 ]
             },
-            "quick_probe": null
+            "quick_probe": null,
+            "quick_probing_since": null
         }),
     );
 }
