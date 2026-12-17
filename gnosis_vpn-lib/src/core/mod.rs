@@ -712,12 +712,8 @@ impl Core {
                                     }));
                                 } else if let Some(rh) = self.route_healths.get(&dest.key()) {
                                     let phase = rh.phase(self.probes().find(|p| probe_is_current(p, &dest)));
-                                    // Only a config change or an exit upgrade fixes these; everything else the connection's probe waits out.
-                                    let unrecoverable = matches!(
-                                        phase,
-                                        ipc::RouteHealthState::NotAllowed | ipc::RouteHealthState::Incompatible { .. }
-                                    );
-                                    if unrecoverable {
+                                    // Only a config change fixes this; a kept verdict can predate an exit upgrade, so the connection's probe re-checks the rest.
+                                    if phase == ipc::RouteHealthState::NotAllowed {
                                         tracing::info!(destination = %dest, ?phase, "refusing connect - the exit cannot be used");
                                         let _ = resp.send(Response::Connect(ipc::ConnectResponse::UnableToConnect {
                                             destination: command::destination(&dest),
@@ -7288,6 +7284,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn connect_to_an_exit_a_quick_check_found_incompatible_waits_for_the_connections_probe() {
+        let TestCore { mut core, results, .. } = core_with_routable_exit().await;
+        let key = destination("exit").key();
+        let mut incompatible = quick_check(3);
+        if let Ok(found) = &mut incompatible {
+            found.api_version = None;
+        }
+        let rh = core.route_healths.get_mut(&key).expect("tracked");
+        rh.apply_quick_probe(&incompatible, SystemTime::now());
+
+        let reply = connect_reply(&mut core, &results).await;
+
+        assert!(
+            matches!(reply, Response::Connect(ipc::ConnectResponse::WaitingToConnect { .. })),
+            "the exit may have upgraded since, got {reply:?}"
+        );
+        assert_eq!(core.target.as_deref(), Some("exit"));
+    }
+
+    #[tokio::test]
     async fn connect_without_a_route_waits_and_names_the_phase() {
         let TestCore { mut core, results, .. } = core_with_routable_exit().await;
         let key = destination("exit").key();
@@ -7302,18 +7318,6 @@ mod tests {
         let status = core.build_status();
         let view = status.destinations[0].route_health.as_ref().expect("tracked");
         assert_eq!(view.state, ipc::RouteHealthState::NoRoute);
-    }
-
-    fn incompatible_probe(dest: Destination) -> Probe {
-        let mut probe = Probe::without_task(dest, 1);
-        probe.apply(probe::Event::Version {
-            checked_at: SystemTime::UNIX_EPOCH,
-            versions: probe::ExitVersions {
-                api: vec![probe::ApiVersion::new(99)],
-                server: None,
-            },
-        });
-        probe
     }
 
     fn ready_probe(dest: Destination) -> Probe {
@@ -7352,14 +7356,16 @@ mod tests {
         let resume = connection::up::Resume::try_from(&connected_with_key("other")).expect("has a key");
         core.resume = Some(resume);
         core.reconnecting_since = Some(SystemTime::now());
-        core.user_probe = Some(incompatible_probe(destination("exit")));
+        let not_allowed = not_allowed_destination("exit");
+        core.route_healths = HashMap::from([(not_allowed.key(), tracker(&not_allowed))]);
+        core.config.destinations = destination::Destinations::from_iter([not_allowed]);
 
         let reply = connect_reply(&mut core, &results).await;
 
-        assert!(matches!(
-            reply,
-            Response::Connect(ipc::ConnectResponse::UnableToConnect { .. })
-        ));
+        assert!(
+            matches!(reply, Response::Connect(ipc::ConnectResponse::UnableToConnect { .. })),
+            "got {reply:?}"
+        );
         assert!(core.resume.is_some(), "the kept registration survives");
         assert!(core.reconnecting_since.is_some());
         assert!(from_core.try_recv().is_err(), "no tunnel teardown requested");
