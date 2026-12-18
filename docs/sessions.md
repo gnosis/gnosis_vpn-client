@@ -51,3 +51,67 @@ A connection uses three HOPR sessions, all through the same exit. The connect or
 
 A deposit already inside the pool's `allocate` is past the hold: if the attempt fails, it can
 still pay for the closed session once the next side-car is up.
+
+## Rules
+
+- **Close what you open.** Every path that opens a session (bridge, WireGuard, ping) reaches its
+  close on success, failure and timeout. A timeout may bound a call made _through_ a session,
+  never the future that also owns its close. Dangling sessions take long to be collected at the
+  exit.
+- **Tear down on the snapshot.** Only `connection::up::Up` and `connection::down::Down` hold a
+  `Destination`; teardown uses that copy, not a fresh lookup. Everything else holds an id and
+  resolves the current entry when it acts.
+
+## Destinations
+
+- Identity is `ExitKey { address, routing }`
+  ([destination.rs](../gnosis_vpn-lib/src/connection/destination.rs)); `same_exit()` compares
+  it. `meta` and `source` are display state a discovery tick rewrites: keep them out of identity
+  and reconnect decisions.
+- Discovery and config meet on `(address, path)`. A discovered exit sits at `DEFAULT_HOPS`; a
+  configured entry at another path is a separate destination beside it.
+- Values resolve per key: destination config, then the exit's published value, then the global
+  `[connection.*]` default. `(c)` in `status` marks an overridden value.
+- `connect_id` is the handle `status` shows and `connect` takes. Configured: the TOML key, always.
+  Discovered: the slugged published name plus `-<discriminator>` (FNV-1a over the key, pinned by
+  a golden test, never `DefaultHasher`). A published rename moves the id; the address stays a
+  stable handle.
+- Daemon and ctl ship as one version and the socket negotiates none: new wire fields need no
+  `#[serde(default)]`.
+
+## Disconnect
+
+- `UNREGISTER_BUDGET` (15 s, [down/runner.rs](../gnosis_vpn-lib/src/connection/down/runner.rs))
+  bounds only the unregister, so the bridge still closes.
+- A failed unregister is kept as `PendingUnregister` and re-run as a down runner on its stored
+  `Down` at the next connect to the same exit, for `PENDING_UNREGISTER_TTL` (8 min, the server's
+  GC window). The disconnect stays in `ongoing_disconnections` meanwhile.
+
+## Reconnect in place
+
+`Core::reconnect_in_place` ([core/mod.rs](../gnosis_vpn-lib/src/core/mod.rs)) is the one path
+for client-triggered reconnects.
+
+- `Resume` carries the destination, the WireGuard key and the paid pseudonym. Re-registering a
+  known key returns the exit's existing peer and address, so nothing else is carried. User
+  actions (connect, disconnect, switch) rotate the key; client triggers keep it.
+- Only `wg_tunnel::Error::Tun` drops the device; session and engine errors keep it.
+- Device reuse leaves peer bypass routes to the announced-peers loop.
+- Flows survive a resume if the outage stays under the server's send timeout (about 60 s);
+  measured blackouts of 45 s kept a download alive, 75 s killed it.
+
+## Stall detection
+
+- WireGuard counters are sampled every 4 s (`STATS_SAMPLE_PERIOD`,
+  [pump.rs](../gnosis_vpn-lib/src/wg_tunnel/pump.rs)).
+- Inbound flat while outbound grew for `COUNTER_STALL_RECONNECT` (20 s) reconnects in place
+  ([up/mod.rs](../gnosis_vpn-lib/src/connection/up/mod.rs)). About 12 h of 1 s field pings showed
+  every gap ≥ 26 s was an outage and every gap ≤ 15.6 s healed itself.
+- Runs past `COUNTER_STALL_MARKER` (16 s) log `inbound stall ended on its own … crossed_marker`;
+  count those before lowering the trigger.
+- The ping-strike path (10 s interval, 15 s timeout, 3 failures) stays as the idle-tunnel
+  fallback.
+- neptun (pinned in [Cargo.toml](../Cargo.toml)) counts handshake bytes in `rx_bytes` and starts
+  its own handshake 15 s after an unanswered packet, which ends a stall on a healthy path before
+  the 20 s trigger. Persistent keepalive is 25 s
+  ([tunnel.rs](../gnosis_vpn-lib/src/wg_tunnel/tunnel.rs)).
