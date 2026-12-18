@@ -5,7 +5,7 @@ pub use gnosis_vpn_ipc::{ExitQuality, QuickProbeCheck, QuickProbeState, RouteHea
 
 use crate::connection::destination::{Destination, ExitKey, HopRouting};
 use crate::exit_quality::{ExitQualityConfig, QualityInputs};
-use crate::probe::{Probe, QuickProbeOutcome, free_slots};
+use crate::probe::{OurSlot, Probe, QuickProbeOutcome, free_slots};
 use crate::recent_exits::SessionSummary;
 
 /// The last graph walk for an exit; planner internals, kept off the wire.
@@ -74,10 +74,10 @@ impl RouteHealth {
     pub(crate) fn view(
         &self,
         probe: Option<&Probe>,
-        holds_slot: bool,
+        our_slot: OurSlot,
         quality: Option<ExitQuality>,
     ) -> RouteHealthView {
-        let state = self.phase(probe, holds_slot);
+        let state = self.phase(probe, our_slot);
         RouteHealthView {
             quality: quality.filter(|_| state.has_quality()),
             state,
@@ -93,7 +93,7 @@ impl RouteHealth {
         &self,
         config: &ExitQualityConfig,
         probe: Option<&Probe>,
-        holds_slot: bool,
+        our_slot: OurSlot,
         last_session: Option<&SessionSummary>,
         now: SystemTime,
     ) -> Option<QualityInputs> {
@@ -110,14 +110,14 @@ impl RouteHealth {
             path_value,
             self.exit_channels,
             check,
-            holds_slot,
+            our_slot,
             last_session,
             now,
         ))
     }
 
     /// The first phase the exit fails decides; `probe` is this exit's probe session, if any.
-    pub(crate) fn phase(&self, probe: Option<&Probe>, holds_slot: bool) -> RouteHealthState {
+    pub(crate) fn phase(&self, probe: Option<&Probe>, our_slot: OurSlot) -> RouteHealthState {
         if !self.allowed {
             return RouteHealthState::NotAllowed;
         }
@@ -125,13 +125,13 @@ impl RouteHealth {
             return RouteHealthState::NoRoute;
         }
         match probe {
-            Some(probe) => probe.phase(holds_slot),
-            None => self.checked_phase(holds_slot),
+            Some(probe) => probe.phase(our_slot),
+            None => self.checked_phase(our_slot),
         }
     }
 
     /// Without a live probe the latest check stands until the next one, so a failed exit doesn't look unchecked.
-    fn checked_phase(&self, holds_slot: bool) -> RouteHealthState {
+    fn checked_phase(&self, our_slot: OurSlot) -> RouteHealthState {
         let check = match &self.quick_probe {
             Some(QuickProbeState::Failed { error, .. }) => {
                 return RouteHealthState::CheckFailed { error: error.clone() };
@@ -144,7 +144,7 @@ impl RouteHealth {
                 offered: check.versions.api.clone(),
             };
         }
-        if free_slots(&check.load.slots, holds_slot) == 0 {
+        if free_slots(&check.load.slots, our_slot) == 0 {
             return RouteHealthState::Full;
         }
         RouteHealthState::Routable
@@ -331,7 +331,7 @@ mod tests {
     }
 
     fn phase(rh: &RouteHealth) -> RouteHealthState {
-        rh.phase(None, false)
+        rh.phase(None, OurSlot::NotHeld)
     }
 
     #[test]
@@ -554,7 +554,7 @@ mod tests {
     }
 
     fn inputs(rh: &RouteHealth, now: SystemTime) -> Option<QualityInputs> {
-        rh.quality_inputs(&ExitQualityConfig::default(), None, false, None, now)
+        rh.quality_inputs(&ExitQualityConfig::default(), None, OurSlot::NotHeld, None, now)
     }
 
     #[test]
@@ -593,13 +593,18 @@ mod tests {
         let mut last_slot_ours = outcome(&["v1"]);
         last_slot_ours.health.slots.available = 0;
         rh.apply_quick_probe(&Ok(last_slot_ours), now);
-        assert_eq!(rh.phase(None, false), RouteHealthState::Full);
-        assert_eq!(rh.phase(None, true), RouteHealthState::Routable);
+        assert_eq!(rh.phase(None, OurSlot::NotHeld), RouteHealthState::Full);
+        assert_eq!(rh.phase(None, OurSlot::Held), RouteHealthState::Routable);
         let config = ExitQualityConfig::default();
-        let held = rh.quality_inputs(&config, None, true, None, now).expect("walked");
+        let held = rh
+            .quality_inputs(&config, None, OurSlot::Held, None, now)
+            .expect("walked");
         assert_eq!(held.free_slots_share, Some(0.1));
         let quality = crate::exit_quality::score(&config, &held);
-        assert_eq!(rh.view(None, true, Some(quality.clone())).quality, Some(quality));
+        assert_eq!(
+            rh.view(None, OurSlot::Held, Some(quality.clone())).quality,
+            Some(quality)
+        );
     }
 
     #[test]
@@ -616,9 +621,15 @@ mod tests {
         let mut not_allowed = RouteHealth::new(&destination(0), false, false);
         not_allowed.apply_walk(walk_with_paths(now));
         let quality = crate::exit_quality::score(&ExitQualityConfig::default(), &QualityInputs::default());
-        assert_eq!(not_allowed.view(None, false, Some(quality.clone())).quality, None);
+        assert_eq!(
+            not_allowed.view(None, OurSlot::NotHeld, Some(quality.clone())).quality,
+            None
+        );
         let mut routable = RouteHealth::new(&destination(1), false, false);
         routable.apply_walk(walk_with_paths(now));
-        assert_eq!(routable.view(None, false, Some(quality.clone())).quality, Some(quality));
+        assert_eq!(
+            routable.view(None, OurSlot::NotHeld, Some(quality.clone())).quality,
+            Some(quality)
+        );
     }
 }

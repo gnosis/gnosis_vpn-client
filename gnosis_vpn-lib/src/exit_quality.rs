@@ -5,7 +5,7 @@ use gnosis_vpn_ipc::{ExitQuality, QualityInput, QualityInputKind, QuickProbeChec
 use serde::{Deserialize, Serialize};
 
 use crate::connection::destination::ExitKey;
-use crate::probe::free_slots;
+use crate::probe::{OurSlot, free_slots};
 use crate::recent_exits::SessionSummary;
 
 const MIB: f64 = 1024.0 * 1024.0;
@@ -178,7 +178,7 @@ impl QualityInputs {
         path_value: f64,
         exit_channels: Option<(u32, SystemTime)>,
         check: Option<&QuickProbeCheck>,
-        holds_slot: bool,
+        our_slot: OurSlot,
         last_session: Option<&SessionSummary>,
         now: SystemTime,
     ) -> Self {
@@ -190,7 +190,7 @@ impl QualityInputs {
             status_rtt_ms: check.map(|c| c.status_rtt.as_secs_f64() * 1000.0),
             free_slots_share: check.and_then(|c| {
                 let slots = &c.load.slots;
-                (slots.total > 0).then(|| f64::from(free_slots(slots, holds_slot)) / f64::from(slots.total))
+                (slots.total > 0).then(|| f64::from(free_slots(slots, our_slot)) / f64::from(slots.total))
             }),
             load_per_core: check.and_then(|c| {
                 let load = &c.load.load_avg;
@@ -419,7 +419,15 @@ mod tests {
             ended_at: now - config.last_session_half_life,
             p90_rx_bytes_per_sec: 2 << 20,
         };
-        let inputs = QualityInputs::gather(&config, 0.5, Some((9, now)), None, false, Some(&session), now);
+        let inputs = QualityInputs::gather(
+            &config,
+            0.5,
+            Some((9, now)),
+            None,
+            OurSlot::NotHeld,
+            Some(&session),
+            now,
+        );
         assert_eq!(inputs.last_session_mib_per_sec, Some(2.0));
         let quality = score(&config, &inputs);
         // 0.36 * 1.0 + 0.24 * 0.25 + 0.40 * (0.75 + 0.5 * 0.25)
@@ -437,7 +445,7 @@ mod tests {
             ended_at: now - Duration::from_secs(30 * 24 * 60 * 60),
             ..session
         };
-        let inputs = QualityInputs::gather(&config, 0.5, None, None, false, Some(&month_old), now);
+        let inputs = QualityInputs::gather(&config, 0.5, None, None, OurSlot::NotHeld, Some(&month_old), now);
         let quality = score(&config, &inputs);
         assert_eq!((quality.score, quality.confidence), (72, 36));
     }
