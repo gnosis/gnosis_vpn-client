@@ -6,7 +6,8 @@ ladder where every phase passed the ones above it:
 `not_allowed` → `no_route` → `routable` → `probing` → `check_failed` / `incompatible` / `full` →
 `ready`
 
-- Only a live probe of the exit moves it past `routable`. A quick probe is informational.
+- Only a live probe reaches `ready`. Without one, the last quick probe still sets `check_failed`,
+  `incompatible` or `full`; a passing quick probe leaves the exit `routable` (`checked_phase`).
 - A connect is refused only in `not_allowed`; otherwise it waits for a route, then for a `ready`
   probe, and registers over that probe's session (`connect_step`,
   [core/mod.rs](../gnosis_vpn-lib/src/core/mod.rs)). Resumes are not gated.

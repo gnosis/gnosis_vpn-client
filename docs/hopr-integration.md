@@ -17,7 +17,8 @@ pinned rev: take the sha from `Cargo.lock`, then `git show <rev>:<path>` in a lo
   usage cannot be linked to SURB upstream.
 - `update_surb_balancer_config` fails only when the session is gone (manager dropped, session
   evicted, or opened without balancing). Its warning is unthrottled on purpose: the tunnel-ping
-  reconnect ends it within about 30 s.
+  reconnect ends it within about 30 s. The ramp ticker also stops after its duration plus
+  `RAMP_RETRY_SLACK_TICKS` (about 23 s by default), so silence alone doesn't mean recovery.
 - `HoprSessionConfigurator` has no public constructor or trait, so code taking it cannot be
   unit-tested; keep the decision logic in free functions over plain values.
 
@@ -66,10 +67,13 @@ at 20 s with nothing in either log while the free TCP registration session still
 To check:
 
 1. `gnosis_vpn-infrastructure` `inventory/<network>/group_vars/gnosisvpn_{exit,relayer}_nodes/vars.yaml`
-   → `hoprd_version: …-commit.<sha>`, a commit in the **hoprd** repo.
-2. hoprd's `Cargo.toml` at that sha pins `hopr-lib` at a hoprnet rev.
-3. In hoprnet: `git log <exit rev>..<client rev> -- protocols/start protocols/pix transport/session`.
-   Empty means wire-identical.
+   → `hoprd_version`, a release tag or `…-commit.<sha>` in the **hoprd** repo.
+2. hoprd's `Cargo.toml` at that ref pins `hopr-lib` at a hoprnet rev.
+3. In hoprnet, diff both directions:
+   `git log <exit rev>...<client rev> -- protocols/start protocols/pix transport/session`. Empty
+   means those paths match; it doesn't prove wire identity on its own.
+
+The [`bump-hopr-stack`](../.agents/skills/bump-hopr-stack/SKILL.md) skill walks through this.
 
 PIX: the exit adopts the geometry the client offers while its quota sits inside the exit's
 `quota_range`; otherwise the entry logs `UnacceptablePixParams`. `[connection.pix.dimensions]`

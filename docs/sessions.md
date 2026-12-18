@@ -85,7 +85,7 @@ still pay for the closed session once the next side-car is up.
   bounds only the unregister, so the bridge still closes.
 - A failed unregister is kept as `PendingUnregister` and re-run as a down runner on its stored
   `Down` at the next connect to the same exit, for `PENDING_UNREGISTER_TTL` (8 min, the server's
-  GC window). The disconnect stays in `ongoing_disconnections` meanwhile.
+  GC window). It leaves `ongoing_disconnections`, so status doesn't show it until the retry runs.
 
 ## Reconnect in place
 
