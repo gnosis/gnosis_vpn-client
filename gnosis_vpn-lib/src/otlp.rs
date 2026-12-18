@@ -24,6 +24,8 @@ pub enum Error {
     Exporter(#[from] ExporterBuildError),
     #[error("hopr metrics are already initialized")]
     AlreadyInitialized,
+    #[error("unable to spawn the OTLP setup thread: {0}")]
+    SetupThread(#[from] std::io::Error),
     #[error("the OTLP setup thread panicked")]
     SetupPanicked,
 }
@@ -82,8 +84,8 @@ fn protocol_supported(env: &dyn Fn(&str) -> Option<String>) -> Result<(), Error>
 /// On its own thread: the blocking HTTP client must not be built or dropped inside the async runtime.
 fn start(explicit: Option<(&str, Duration)>) -> Result<Guard, Error> {
     std::thread::scope(|scope| {
-        scope
-            .spawn(|| build(explicit))
+        std::thread::Builder::new()
+            .spawn_scoped(scope, || build(explicit))?
             .join()
             .map_err(|_| Error::SetupPanicked)?
     })
