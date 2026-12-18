@@ -35,10 +35,8 @@ fi
 jq -r '.data.services.services[] | [.node, .safe, .updatedAt, (.metadata | ltrimstr("0x"))] | @tsv' <<<"$response" |
     while IFS=$'\t' read -r node safe updated_at metadata_hex; do
         echo "== node $node  safe $safe  updated $(date -u -d "@$updated_at" +%FT%TZ)"
-        # Metadata is hex-encoded JSON; a publisher writing invalid JSON is only visible once decoded.
-        metadata=""
-        for ((i = 0; i < ${#metadata_hex}; i += 2)); do
-            metadata+=$(printf '%b' "\\x${metadata_hex:i:2}")
-        done
-        jq . <<<"$metadata" 2>/dev/null || echo "invalid JSON: $metadata"
+        # Decode as a byte stream: command substitution would drop newlines and NULs and hide invalid JSON.
+        if ! xxd -r -p <<<"$metadata_hex" | jq -s 'if length == 1 then .[0] else error end' 2>/dev/null; then
+            echo "invalid JSON: $(xxd -r -p <<<"$metadata_hex" | tr '\0' '?')"
+        fi
     done

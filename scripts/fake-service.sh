@@ -13,7 +13,7 @@ cargo build --quiet -p gnosis_vpn-ctl
 target_dir=$(cargo metadata --format-version 1 --no-deps | jq -r .target_directory)
 "$target_dir/debug/examples/fake_service" 60 &
 service_pid=$!
-trap 'kill "$service_pid" 2>/dev/null; rm -rf "$socket_dir"' EXIT
+trap 'kill "$service_pid" 2>/dev/null || true; rm -rf "$socket_dir"' EXIT
 
 for _ in $(seq 50); do
     [[ -S $GNOSISVPN_SOCKET_PATH ]] && break
