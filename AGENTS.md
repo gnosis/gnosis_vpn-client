@@ -5,7 +5,7 @@ Root service (`gnosis_vpn-root`), unprivileged worker (`gnosis_vpn-worker`), CLI
 ## Invariants
 
 - **Killswitch never auto-lifts.** Only `disable_killswitch` (Disconnect, StopClient, daemon shutdown) lowers it. No timeouts, stall limits or keepalive disarm; recovery runs with it armed. Never arm a partial policy ahead of the peer lookup: on macOS the first arm flushes PF states.
-- **Target id is the user's intent.** `target_dest_id` (root) and `target` (core) hold the connect id, set when the worker accepts a Connect and cleared only by Disconnect/StopClient. Resolve it live via `by_connect_id`; never cache it as a key or `Destination`.
+- **Target id is the user's intent.** `target_dest_id` (root) and `target` (core) hold the connect id, set when the worker accepts a Connect and cleared only by Disconnect/StopClient, owner loss or keepalive expiry; never by connection trouble. Resolve it live via `by_connect_id`; never cache it as a key or `Destination`.
 - **Close what you open.** Every HOPR session reaches its close on success, failure and timeout. Bound the remote call, never the future that owns the close.
 - **Tear down on the snapshot.** Teardown uses the `Destination` stored on `connection::up::Up` / `connection::down::Down`, not a fresh lookup.
 - **Answer every socket command.** Each worker-ending path drains `pending_responses` with `answer_pending`, using the response that matches what happens next (`WorkerRestarting` vs `WorkerOffline`). Callers wait without a timeout.
