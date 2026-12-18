@@ -120,6 +120,52 @@ sudo apparmor_parser -r /etc/apparmor.d/wg-quick`
 gasless xDAI refuel talks to. Defaults to `https://api.cow.fi/xdai/api/v1`; point
 it at `https://barn.api.cow.fi/xdai/api/v1` for CoW's staging orderbook.
 
+### OpenTelemetry metrics export
+
+The worker can push the node's metrics to an OTLP collector. It is off unless one of the
+endpoint variables below is set in root's environment, which root hands on to the worker.
+Without them the metrics are only available through `gnosis_vpn-ctl telemetry`, which
+prints the same metrics as Prometheus text whether or not the export is on.
+
+| Variable                              | Meaning                                                                                |
+| ------------------------------------- | -------------------------------------------------------------------------------------- |
+| `OTEL_EXPORTER_OTLP_ENDPOINT`         | Collector base URL, for example `http://localhost:4318`. Enables the export.           |
+| `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` | Metrics-only endpoint, used as given. Enables the export.                              |
+| `OTEL_EXPORTER_OTLP_PROTOCOL`         | Only `http/protobuf` (the default) is supported; anything else disables the export.    |
+| `OTEL_EXPORTER_OTLP_METRICS_PROTOCOL` | Same, for metrics only. Takes precedence over the generic one.                         |
+| `OTEL_EXPORTER_OTLP_HEADERS`          | Extra request headers, such as `authorization=Bearer ...`.                             |
+| `OTEL_EXPORTER_OTLP_TIMEOUT`          | Export request timeout in milliseconds.                                                |
+| `OTEL_METRIC_EXPORT_INTERVAL`         | Push interval in milliseconds. Defaults to 60000.                                      |
+| `OTEL_SERVICE_NAME`                   | `service.name` resource attribute. The SDK reports `unknown_service` when it is unset. |
+| `OTEL_RESOURCE_ATTRIBUTES`            | Extra resource attributes, as `key=value,key=value`.                                   |
+| `OTEL_SDK_DISABLED`                   | `true` turns the export off even when an endpoint is set.                              |
+
+With `OTEL_EXPORTER_OTLP_ENDPOINT` the SDK appends `/v1/metrics`. The node address is
+deliberately not attached as a resource attribute. A setup problem is logged as a warning
+in the worker log and the worker runs on without the export.
+
+The variables live in root's environment, so a package upgrade or service-unit rewrite can
+drop them. That is by design: the export is an internal feature for end-to-end test
+environments, which set them in a way the installer does not touch.
+
+#### Killswitch
+
+The export is ordinary worker traffic, so the killswitch applies to it:
+
+- A collector on a private address (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`,
+  link-local or IPv6 ULA) stays reachable while the killswitch is armed, as long as
+  `lan_lockdown` is `false` (the default). This is the setup to use for a collector in the
+  same network or Kubernetes cluster. Use its IP address, or a name that a
+  resolver on a private address can answer (such as the cluster DNS): while the killswitch is
+  armed, DNS queries to resolvers outside the private ranges are blocked.
+- Any other collector is blocked while the killswitch is armed and no tunnel is up. Once the
+  tunnel is open its traffic goes through the VPN, so the collector sees the exit's address.
+  There is no setting to allow an extra public address.
+- With `lan_lockdown = true` the private ranges are blocked too, and the export fails.
+
+While the collector is unreachable the export fails and retries on the next interval; nothing
+else in the worker is affected.
+
 ## Testing
 
 ### Unit tests
