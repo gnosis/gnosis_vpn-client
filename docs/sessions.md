@@ -94,8 +94,10 @@ for client-triggered reconnects.
 
 - `Resume` carries the destination, the WireGuard key and the paid pseudonym. Re-registering a
   known key returns the exit's existing peer and address, so nothing else is carried. User
-  actions (connect, disconnect, switch) rotate the key; client triggers keep it.
-- Only `wg_tunnel::Error::Tun` drops the device; session and engine errors keep it.
+  actions (connect, disconnect, switch) rotate the key; client triggers keep it. A connect to the
+  active destination answers `AlreadyConnected` and keeps it too.
+- `wg_tunnel::Error::Tun`, `PumpExit::TunClosed` and a pump that misses `PUMP_STOP_BUDGET` (5 s)
+  drop the device; session and engine errors keep it.
 - Device reuse leaves peer bypass routes to the announced-peers loop.
 - Flows survive a resume if the outage stays under the server's send timeout (about 60 s);
   measured blackouts of 45 s kept a download alive, 75 s killed it.
@@ -107,6 +109,9 @@ for client-triggered reconnects.
 - Inbound flat while outbound grew for `COUNTER_STALL_RECONNECT` (20 s) reconnects in place
   ([up/mod.rs](../gnosis_vpn-lib/src/connection/up/mod.rs)). About 12 h of 1 s field pings showed
   every gap ≥ 26 s was an outage and every gap ≤ 15.6 s healed itself.
+- Two exceptions keep the tunnel up instead (`judge_stall`, [core/mod.rs](../gnosis_vpn-lib/src/core/mod.rs)):
+  a stall while the exit awaits PIX payment and still answers is held, and nothing reconnects
+  while the node is out of data.
 - Runs past `COUNTER_STALL_MARKER` (16 s) log `inbound stall ended on its own … crossed_marker`;
   count those before lowering the trigger.
 - The ping-strike path (10 s interval, 15 s timeout, 3 failures) stays as the idle-tunnel
