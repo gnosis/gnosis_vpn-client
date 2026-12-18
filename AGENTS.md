@@ -29,7 +29,5 @@ Root service (`gnosis_vpn-root`), unprivileged worker (`gnosis_vpn-worker`), CLI
 
 - Justfile recipes stay thin and call `scripts/<name>.sh`, since treefmt only lints `.sh` files.
 - Per-network client configs live in the installer repo (`gnosis/gnosis_vpn`, `linux/resources/config-<network>.toml`). Copy from there, not from `documented-config.toml`.
-- `main` merges by squash only, with code-owner approval and all threads resolved. Copilot reviews every push and CodeRabbit reviews too, so a push can open new blocking threads.
-- PR CI builds x86_64-linux only. Add `binary:aarch64-linux`, `binary:aarch64-darwin` or `binary:all` for the others; `merge.yaml` builds everything after merge.
 - On an `outputHashes` merge conflict in `nix/gnosisvpn.nix`, keep the entries that match the merged `Cargo.lock`, since both sides already hold valid hashes. Prefetch (`scripts/update-nix-git-hashes.sh`) only for a rev that exists nowhere in the tree. Check every key against the lock afterwards: a stale key only shows up as an evaluation warning.
 - Hoprnet stack bumps follow the [`bump-hopr-stack`](.agents/skills/bump-hopr-stack/SKILL.md) skill.
