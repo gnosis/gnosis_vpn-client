@@ -711,10 +711,8 @@ impl Core {
                                         destination: command::destination(&dest),
                                     }));
                                 } else if let Some(rh) = self.route_healths.get(&dest.key()) {
-                                    let phase = rh.phase(
-                                        self.probes().find(|p| probe_is_current(p, &dest)),
-                                        self.holds_slot(&dest),
-                                    );
+                                    // The reset below abandons any resume, so no slot is ours by the time we connect.
+                                    let phase = rh.phase(self.probes().find(|p| probe_is_current(p, &dest)), false);
                                     // Only a config change fixes this; a kept verdict can predate an exit upgrade, so the connection's probe re-checks the rest.
                                     if phase == ipc::RouteHealthState::NotAllowed {
                                         tracing::info!(destination = %dest, ?phase, "refusing connect - the exit cannot be used");
@@ -7406,6 +7404,28 @@ mod tests {
         assert!(core.resume.is_some(), "the kept registration survives");
         assert!(core.reconnecting_since.is_some());
         assert!(from_core.try_recv().is_err(), "no tunnel teardown requested");
+    }
+
+    #[tokio::test]
+    async fn a_connect_abandoning_the_resume_waits_on_a_full_exit() {
+        let TestCore { mut core, results, .. } = core_with_routable_exit().await;
+        let resume = connection::up::Resume::try_from(&connected_with_key("exit")).expect("has a key");
+        core.resume = Some(resume);
+        let mut full = ready_probe(destination("exit"));
+        let Ok(mut check) = quick_check(0) else { unreachable!() };
+        check.health.slots.available = 0;
+        full.apply(probe::Event::Load {
+            checked_at: SystemTime::UNIX_EPOCH,
+            health: check.health,
+        });
+        core.user_probe = Some(full);
+
+        let reply = connect_reply(&mut core, &results).await;
+
+        let Response::Connect(ipc::ConnectResponse::WaitingToConnect { route_health, .. }) = reply else {
+            panic!("got {reply:?}");
+        };
+        assert_eq!(route_health, ipc::RouteHealthState::Full);
     }
 
     #[tokio::test]
