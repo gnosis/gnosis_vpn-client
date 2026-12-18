@@ -16,7 +16,7 @@ flowchart
     - spawns worker
     `" ]
     Worker["`**Worker Process**
-    - runs as gnosisvpn (unprivileged)
+    - runs as the requesting user (unprivileged)
     - contains all application logic
     - owns WG keys and NepTUN data plane
     - runs hopr edge client
