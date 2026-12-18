@@ -18,7 +18,7 @@ exit ranking, probes, connect timeline, smoke test, PIX stats) renders only ther
 
 Phases and their timeouts are constants at the top of
 [workflow.rs](../gnosis_vpn-system_tests/src/workflow.rs): service → safe → node running → run
-funding → exit discovery → readiness and quick probes → connect → PIX funded → smoke test →
+funding → exit discovery → readiness and quick probes → connect → smoke test → PIX funded →
 disconnect.
 
 Reading a red run:
