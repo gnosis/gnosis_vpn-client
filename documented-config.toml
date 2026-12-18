@@ -437,9 +437,9 @@ path    = { hops = 1 }
 # last-session inputs count half after this long and fade toward their missing value; default: 48h
 # last_session_half_life = "48h"
 # the weaker of the forward and return path values; default below
-# path_value = { weight = 0.36, zero_at = 0.1, full_at = 0.5, missing = 0.0 }
+# path_value = { weight = 0.36, zero_at = 0.0, full_at = 0.25, missing = 0.0 }
 # quick-probe round trip to the exit's status endpoint
-# status_rtt_ms = { weight = 0.24, zero_at = 300, full_at = 150, missing = 0.25 }
+# status_rtt_ms = { weight = 0.24, zero_at = 250, full_at = 175, missing = 0.25 }
 # the 90th percentile of the last session's 4 s receive rates over its last hour of busy time, across reconnects
 # last_session_mib_per_sec = { weight = 0.40, zero_at = 0.1, full_at = 0.5, missing = 0.75 }
 # free slots as a share of the exit's total
