@@ -141,8 +141,29 @@ prints the same metrics as Prometheus text whether or not the export is on.
 | `OTEL_SDK_DISABLED`                   | `true` turns the export off even when an endpoint is set.                           |
 
 With `OTEL_EXPORTER_OTLP_ENDPOINT` the SDK appends `/v1/metrics`. The node address is
-deliberately not attached as a resource attribute. A setup problem is printed to the
-worker's stderr and the worker runs on without the export.
+deliberately not attached as a resource attribute. A setup problem is logged as a warning
+in the worker log and the worker runs on without the export.
+
+The variables live in root's environment, so a package upgrade or service-unit rewrite can
+drop them. That is by design: the export is an internal feature for end-to-end test
+environments, which set them in a way the installer does not touch.
+
+#### Killswitch
+
+The export is ordinary worker traffic, so the killswitch applies to it:
+
+- A collector on a private address (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`,
+  link-local or IPv6 ULA) stays reachable while the killswitch is armed, as long as
+  `lan_lockdown` is `false` (the default). This is the setup to use for a collector in the
+  same network or Kubernetes cluster. Point the endpoint at its IP address or at a name that
+  resolves without leaving the machine, since the killswitch also blocks DNS to the internet.
+- Any other collector is blocked while the killswitch is armed and no tunnel is up. Once the
+  tunnel is open its traffic goes through the VPN, so the collector sees the exit's address.
+  There is no setting to allow an extra public address.
+- With `lan_lockdown = true` the private ranges are blocked too, and the export fails.
+
+While the collector is unreachable the export fails and retries on the next interval; nothing
+else in the worker is affected.
 
 ## Testing
 

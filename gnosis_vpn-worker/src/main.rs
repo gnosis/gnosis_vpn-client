@@ -220,6 +220,9 @@ async fn daemon(args: cli::Cli) -> Result<(), exitcode::ExitCode> {
         env!("CARGO_PKG_NAME")
     );
 
+    // Before the node exists, as hopr's metrics hook only works until its first metric; flushes on drop.
+    let _otlp = gnosis_vpn_lib::otlp::init();
+
     // set up signal swallower
     let cancel_signal_swallower = signal_swallower().await?;
 
@@ -273,8 +276,6 @@ async fn send_to_root(
 }
 
 fn main() {
-    // Before the runtime and before any hopr metric exists; flushes on drop.
-    let _otlp = gnosis_vpn_lib::otlp::init();
     match hopr_lib::prepare_tokio_runtime(None, None, None) {
         Ok(rt) => {
             rt.block_on(main_inner());

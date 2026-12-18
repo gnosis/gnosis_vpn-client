@@ -48,12 +48,12 @@ humantime = "~2.4.0"
 humantime-serde = "~1.1.1"
 ipnetwork = "~0.21.1"
 libc = "~0.2.190"
-# Must match the versions behind edgli's hopr-types, whose metric registry the OTLP reader joins.
 maxminddb = "~0.33.0"
 mnl = "~0.3.1"
 neptun = { git = "https://github.com/NordSecurity/neptun.git", tag = "v3.0.8" }
 nftnl = "~0.9.4"
 notify = "~8.2.0"
+# Must match the versions behind edgli's hopr-types, whose metric registry the OTLP reader joins.
 opentelemetry = { version = "~0.33.1", default-features = false, features = [
   "metrics",
 ] }

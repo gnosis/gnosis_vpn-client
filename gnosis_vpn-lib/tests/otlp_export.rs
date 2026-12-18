@@ -1,5 +1,5 @@
 //! A hopr metric recorded after `otlp::init` reaches the collector, and `ctl telemetry`'s text
-//! keeps rendering. Own test binary: the hook only works once per process.
+//! keeps rendering. Own test binary: hopr's hook works once per process.
 
 use edgli::hopr_lib::api::types::telemetry::{SimpleCounter, gather_all_metrics};
 
@@ -8,8 +8,8 @@ use std::net::TcpListener;
 use std::sync::mpsc;
 use std::time::Duration;
 
-#[test]
-fn hopr_metrics_are_pushed_over_otlp_and_stay_scrapable() {
+#[tokio::test(flavor = "multi_thread")]
+async fn hopr_metrics_are_pushed_over_otlp_and_stay_scrapable() {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
     let port = listener.local_addr().expect("addr").port();
     let (tx, rx) = mpsc::channel::<(String, Vec<u8>)>();
@@ -47,30 +47,12 @@ fn hopr_metrics_are_pushed_over_otlp_and_stay_scrapable() {
         }
     });
 
-    // SAFETY: single test in this binary, nothing else reads the environment concurrently.
-    // Everything the SDK reads is set or cleared, so a developer's own OTEL variables cannot
-    // redirect, disable or reconfigure the export.
-    unsafe {
-        for key in [
-            "OTEL_EXPORTER_OTLP_ENDPOINT",
-            "OTEL_SDK_DISABLED",
-            "OTEL_EXPORTER_OTLP_PROTOCOL",
-            "OTEL_EXPORTER_OTLP_METRICS_PROTOCOL",
-            "OTEL_EXPORTER_OTLP_HEADERS",
-            "OTEL_EXPORTER_OTLP_METRICS_HEADERS",
-            "OTEL_EXPORTER_OTLP_TIMEOUT",
-            "OTEL_EXPORTER_OTLP_METRICS_TIMEOUT",
-        ] {
-            std::env::remove_var(key);
-        }
-        // the signal-specific endpoint is used as given, and wins over the generic one
-        std::env::set_var(
-            "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT",
-            format!("http://127.0.0.1:{port}/v1/metrics"),
-        );
-        std::env::set_var("OTEL_METRIC_EXPORT_INTERVAL", "200");
-    }
-    let guard = gnosis_vpn_lib::otlp::init().expect("export set up");
+    // inside a runtime, as the worker calls it
+    let guard = gnosis_vpn_lib::otlp::init_with(
+        &format!("http://127.0.0.1:{port}/v1/metrics"),
+        Duration::from_millis(200),
+    )
+    .expect("export set up");
 
     let counter = SimpleCounter::new("gvpn_otlp_probe_total", "probe").expect("counter");
     counter.increment_by(7);
