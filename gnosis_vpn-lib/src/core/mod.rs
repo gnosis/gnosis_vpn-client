@@ -3094,11 +3094,12 @@ impl Core {
         }
     }
 
-    /// The exit counts our registration as a taken slot, while connected and when resuming it.
+    /// The exit counts our registration as a taken slot, while connecting, connected and resuming.
     fn holds_slot(&self, dest: &Destination) -> bool {
-        let connected_here = matches!(&self.phase, Phase::Connected(conn) if conn.destination.same_exit(dest));
+        let ours_here =
+            matches!(&self.phase, Phase::Connecting(conn) | Phase::Connected(conn) if conn.destination.same_exit(dest));
         let resumes_here = self.resume.as_ref().is_some_and(|r| r.destination.same_exit(dest));
-        connected_here || resumes_here
+        ours_here || resumes_here
     }
 
     /// An ending probe's checks outlive it as the exit's quick-probe result, so status keeps showing them.
@@ -7678,6 +7679,18 @@ mod tests {
     async fn status_scores_the_exit_we_hold_the_last_slot_of() {
         let mut core = core_on_full_walked_exit().await;
         core.phase = Phase::Connected(connected_with_key("exit"));
+
+        let status = core.build_status();
+
+        let view = status.destinations[0].route_health.as_ref().expect("tracked");
+        assert_eq!(view.state, ipc::RouteHealthState::Ready);
+        assert!(view.quality.is_some());
+    }
+
+    #[tokio::test]
+    async fn status_scores_the_exit_we_reconnect_to_at_its_last_slot() {
+        let mut core = core_on_full_walked_exit().await;
+        core.phase = Phase::Connecting(connected_with_key("exit"));
 
         let status = core.build_status();
 
