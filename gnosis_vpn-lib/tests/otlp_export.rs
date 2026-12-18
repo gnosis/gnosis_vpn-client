@@ -48,8 +48,26 @@ fn hopr_metrics_are_pushed_over_otlp_and_stay_scrapable() {
     });
 
     // SAFETY: single test in this binary, nothing else reads the environment concurrently.
+    // Everything the SDK reads is set or cleared, so a developer's own OTEL variables cannot
+    // redirect, disable or reconfigure the export.
     unsafe {
-        std::env::set_var("OTEL_EXPORTER_OTLP_ENDPOINT", format!("http://127.0.0.1:{port}"));
+        for key in [
+            "OTEL_EXPORTER_OTLP_ENDPOINT",
+            "OTEL_SDK_DISABLED",
+            "OTEL_EXPORTER_OTLP_PROTOCOL",
+            "OTEL_EXPORTER_OTLP_METRICS_PROTOCOL",
+            "OTEL_EXPORTER_OTLP_HEADERS",
+            "OTEL_EXPORTER_OTLP_METRICS_HEADERS",
+            "OTEL_EXPORTER_OTLP_TIMEOUT",
+            "OTEL_EXPORTER_OTLP_METRICS_TIMEOUT",
+        ] {
+            std::env::remove_var(key);
+        }
+        // the signal-specific endpoint is used as given, and wins over the generic one
+        std::env::set_var(
+            "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT",
+            format!("http://127.0.0.1:{port}/v1/metrics"),
+        );
         std::env::set_var("OTEL_METRIC_EXPORT_INTERVAL", "200");
     }
     let guard = gnosis_vpn_lib::otlp::init().expect("export set up");
