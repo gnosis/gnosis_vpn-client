@@ -2457,7 +2457,7 @@ exit_channels = { weight = 0.1, full_at = 12 }
 version = 7
 
 [exit_quality]
-path_value = { zero_at = 0.5 }
+path_value = { zero_at = 0.5, full_at = 0.5 }
 "#####,
         );
         let result: Result<crate::config::Config, _> = cfg.try_into();

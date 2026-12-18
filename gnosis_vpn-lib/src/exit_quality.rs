@@ -52,8 +52,10 @@ pub struct ExitQualityConfig {
 impl Default for ExitQualityConfig {
     fn default() -> Self {
         Self {
-            path_value: Curve::new(0.36, 0.1, 0.5, 0.0),
-            status_rtt_ms: Curve::new(0.24, 300.0, 150.0, 0.25),
+            // Round 6: above 0.25 the path value no longer tells connectable exits apart.
+            path_value: Curve::new(0.36, 0.0, 0.25, 0.0),
+            // Round 6: full points from 175 ms; a ramp steeper than 75 ms adds jitter near the knee.
+            status_rtt_ms: Curve::new(0.24, 250.0, 175.0, 0.25),
             // Only a near-dead session scores low: how an exit was used moves the stored rate by up to half.
             last_session_mib_per_sec: Curve::new(0.40, 0.1, 0.5, 0.75),
             free_slots_share: Curve::new(0.0, 0.0, 0.5, 0.5),
@@ -321,9 +323,9 @@ mod tests {
     #[test]
     fn curves_ramp_both_ways_and_clamp() {
         let config = ExitQualityConfig::default();
-        assert!((config.path_value.value(0.3) - 0.5).abs() < 1e-9);
+        assert!((config.path_value.value(0.125) - 0.5).abs() < 1e-9);
         assert_eq!(config.path_value.value(0.9), 1.0);
-        assert_eq!(config.status_rtt_ms.value(225.0), 0.5);
+        assert!((config.status_rtt_ms.value(212.5) - 0.5).abs() < 1e-9);
         assert_eq!(config.status_rtt_ms.value(100.0), 1.0);
         assert_eq!(config.status_rtt_ms.value(400.0), 0.0);
     }
@@ -334,7 +336,7 @@ mod tests {
         let before = score(&config, &walk_only(0.6));
         let jittered = score(&config, &walk_only(0.61));
         assert!(!is_logged_change(Some(&before), &jittered));
-        assert!(is_logged_change(Some(&before), &score(&config, &walk_only(0.3))));
+        assert!(is_logged_change(Some(&before), &score(&config, &walk_only(0.1))));
         assert!(is_logged_change(None, &before));
     }
 
