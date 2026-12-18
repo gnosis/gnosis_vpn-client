@@ -15,10 +15,6 @@ pub const ENV_METRICS_ENDPOINT: &str = "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT";
 const ENV_PROTOCOL: &str = "OTEL_EXPORTER_OTLP_PROTOCOL";
 const ENV_METRICS_PROTOCOL: &str = "OTEL_EXPORTER_OTLP_METRICS_PROTOCOL";
 const ENV_SDK_DISABLED: &str = "OTEL_SDK_DISABLED";
-const ENV_SERVICE_NAME: &str = "OTEL_SERVICE_NAME";
-const ENV_RESOURCE_ATTRIBUTES: &str = "OTEL_RESOURCE_ATTRIBUTES";
-
-const DEFAULT_SERVICE_NAME: &str = "gnosis_vpn-worker";
 
 #[derive(Debug, Error)]
 pub enum Error {
@@ -108,13 +104,8 @@ fn build(explicit: Option<(&str, Duration)>) -> Result<Guard, Error> {
         .without_scope_info()
         .build();
 
-    let mut resource = Resource::builder().with_attribute(KeyValue::new("service.version", env!("CARGO_PKG_VERSION")));
-    if !service_name_configured(
-        std::env::var(ENV_SERVICE_NAME).ok().as_deref(),
-        std::env::var(ENV_RESOURCE_ATTRIBUTES).ok().as_deref(),
-    ) {
-        resource = resource.with_service_name(DEFAULT_SERVICE_NAME);
-    }
+    // `service.name` is left to the SDK: OTEL_SERVICE_NAME, OTEL_RESOURCE_ATTRIBUTES, else `unknown_service`.
+    let resource = Resource::builder().with_attribute(KeyValue::new("service.version", env!("CARGO_PKG_VERSION")));
     let provider = SdkMeterProvider::builder().with_reader(prometheus.clone());
     let provider = match explicit {
         Some((_, interval)) => provider.with_reader(PeriodicReader::builder(exporter).with_interval(interval).build()),
@@ -127,17 +118,6 @@ fn build(explicit: Option<(&str, Duration)>) -> Result<Guard, Error> {
         return Err(Error::AlreadyInitialized);
     }
     Ok(Guard(provider))
-}
-
-/// Whether the environment names the service itself; the default applies only when it doesn't.
-fn service_name_configured(service_name: Option<&str>, resource_attributes: Option<&str>) -> bool {
-    service_name.is_some()
-        || resource_attributes.is_some_and(|attrs| {
-            attrs
-                .split(',')
-                .filter_map(|pair| pair.split_once('='))
-                .any(|(key, value)| key.trim() == "service.name" && !value.trim().is_empty())
-        })
 }
 
 #[cfg(test)]
@@ -174,14 +154,5 @@ mod tests {
         ));
         // the metrics-specific protocol wins
         assert!(protocol_supported(&env(&[(ENV_PROTOCOL, "grpc"), (ENV_METRICS_PROTOCOL, "http/protobuf")])).is_ok());
-    }
-
-    #[test]
-    fn the_default_service_name_yields_to_either_environment_source() {
-        assert!(!service_name_configured(None, None));
-        assert!(!service_name_configured(None, Some("deployment.environment=prod")));
-        assert!(service_name_configured(Some("a"), None));
-        assert!(service_name_configured(None, Some("k=v, service.name=my-vpn")));
-        assert!(!service_name_configured(None, Some("service.name=")));
     }
 }
