@@ -74,8 +74,8 @@ still pay for the closed session once the next side-car is up.
   `[connection.*]` default. `(c)` in `status` marks an overridden value.
 - `connect_id` is the handle `status` shows and `connect` takes. Configured: the TOML key, always.
   Discovered: the slugged published name plus `-<discriminator>` (FNV-1a over the key, pinned by
-  a golden test, never `DefaultHasher`). A published rename moves the id; the address stays a
-  stable handle.
+  a golden test, never `DefaultHasher`). A published rename moves the id. A bare exit address also
+  resolves while it names exactly one destination; the target is always stored as the connect id.
 - Daemon and ctl ship as one version and the socket negotiates none: new wire fields need no
   `#[serde(default)]`.
 
