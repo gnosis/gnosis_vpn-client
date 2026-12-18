@@ -65,6 +65,12 @@ pub(crate) fn select_api_version(offered: &[ApiVersion]) -> Option<ApiVersion> {
     SUPPORTED.iter().copied().filter(|v| offered.contains(v)).max()
 }
 
+/// Slots open to us: the exit counts a slot we hold as taken.
+pub(crate) fn free_slots(slots: &Slots, holds_slot: bool) -> u32 {
+    let ours = u32::from(holds_slot);
+    slots.available.saturating_add(ours).min(slots.total)
+}
+
 /// For short-lived unbalanced sessions; retransmission is off as an ACK would spend the one SURB the reply needs.
 pub(crate) fn one_shot_capabilities() -> SessionCapabilities {
     SessionCapability::Segmentation | SessionCapability::NoRateControl
@@ -253,7 +259,7 @@ impl Probe {
     }
 
     /// The route-health phases a probe decides; the route ones above them are Core's.
-    pub(crate) fn phase(&self) -> RouteHealthState {
+    pub(crate) fn phase(&self, holds_slot: bool) -> RouteHealthState {
         // Before the Ready gate: an exit without our API version also fails the versioned ping and load checks.
         if let Some(versions) = &self.versions
             && select_api_version(&versions.api).is_none()
@@ -269,7 +275,7 @@ impl Probe {
                 None => RouteHealthState::Probing,
             };
         };
-        if load.slots.available == 0 {
+        if free_slots(&load.slots, holds_slot) == 0 {
             return RouteHealthState::Full;
         }
         RouteHealthState::Ready
@@ -942,13 +948,13 @@ mod tests {
     #[test]
     fn phase_is_probing_until_every_check_passed() {
         let mut p = opened();
-        assert_eq!(p.phase(), RouteHealthState::Probing);
+        assert_eq!(p.phase(false), RouteHealthState::Probing);
         p.apply(Event::Version {
             checked_at: now(),
             versions: versions(),
         });
-        assert_eq!(p.phase(), RouteHealthState::Probing);
-        assert_eq!(ready().phase(), RouteHealthState::Ready);
+        assert_eq!(p.phase(false), RouteHealthState::Probing);
+        assert_eq!(ready().phase(false), RouteHealthState::Ready);
     }
 
     #[test]
@@ -958,21 +964,21 @@ mod tests {
             check: Check::Version,
             error: "timed out".to_string(),
         });
-        assert_eq!(p.phase(), RouteHealthState::Ready);
+        assert_eq!(p.phase(false), RouteHealthState::Ready);
         p.apply(Event::Reopening {
             error: "too many failed checks".to_string(),
         });
-        assert!(matches!(p.phase(), RouteHealthState::CheckFailed { .. }));
+        assert!(matches!(p.phase(false), RouteHealthState::CheckFailed { .. }));
     }
 
     #[test]
     fn phase_fails_while_no_session_opens() {
         let mut p = probe();
-        assert_eq!(p.phase(), RouteHealthState::Probing);
+        assert_eq!(p.phase(false), RouteHealthState::Probing);
         p.apply(Event::OpenFailed {
             error: "no path".to_string(),
         });
-        assert!(matches!(p.phase(), RouteHealthState::CheckFailed { .. }));
+        assert!(matches!(p.phase(false), RouteHealthState::CheckFailed { .. }));
     }
 
     #[test]
@@ -989,7 +995,7 @@ mod tests {
             check: Check::Ping,
             error: "404".to_string(),
         });
-        assert!(matches!(p.phase(), RouteHealthState::Incompatible { .. }));
+        assert!(matches!(p.phase(false), RouteHealthState::Incompatible { .. }));
     }
 
     #[test]
@@ -1001,7 +1007,7 @@ mod tests {
             checked_at: now(),
             health,
         });
-        assert_eq!(full.phase(), RouteHealthState::Full);
+        assert_eq!(full.phase(false), RouteHealthState::Full);
 
         let mut incompatible = ready();
         incompatible.apply(Event::Version {
@@ -1011,7 +1017,22 @@ mod tests {
                 server: None,
             },
         });
-        assert!(matches!(incompatible.phase(), RouteHealthState::Incompatible { .. }));
+        assert!(matches!(
+            incompatible.phase(false),
+            RouteHealthState::Incompatible { .. }
+        ));
+    }
+
+    #[test]
+    fn a_full_exit_is_ready_while_we_hold_its_last_slot() {
+        let mut ours = ready();
+        let mut health = health();
+        health.slots.available = 0;
+        ours.apply(Event::Load {
+            checked_at: now(),
+            health,
+        });
+        assert_eq!(ours.phase(true), RouteHealthState::Ready);
     }
 
     #[test]

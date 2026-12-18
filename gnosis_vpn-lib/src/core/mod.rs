@@ -711,7 +711,10 @@ impl Core {
                                         destination: command::destination(&dest),
                                     }));
                                 } else if let Some(rh) = self.route_healths.get(&dest.key()) {
-                                    let phase = rh.phase(self.probes().find(|p| probe_is_current(p, &dest)));
+                                    let phase = rh.phase(
+                                        self.probes().find(|p| probe_is_current(p, &dest)),
+                                        self.holds_slot(&dest),
+                                    );
                                     // Only a config change fixes this; a kept verdict can predate an exit upgrade, so the connection's probe re-checks the rest.
                                     if phase == ipc::RouteHealthState::NotAllowed {
                                         tracing::info!(destination = %dest, ?phase, "refusing connect - the exit cannot be used");
@@ -2819,7 +2822,7 @@ impl Core {
         if !rh.is_routable() {
             return ipc::ProbeResponse::UnableToProbe {
                 destination: command::destination(&dest),
-                route_health: rh.phase(None),
+                route_health: rh.phase(None, false),
             };
         }
         let is_connection_exit = self.connection_probe.as_ref().is_some_and(|p| p.key() == dest.key());
@@ -2903,7 +2906,7 @@ impl Core {
             return;
         };
         if !route_health.is_routable() {
-            let state = route_health.phase(None);
+            let state = route_health.phase(None, false);
             let _ = resp.send(Response::QuickProbe(ipc::QuickProbeResponse::UnableToProbe {
                 destination: command::destination(&dest),
                 route_health: state,
@@ -2967,7 +2970,7 @@ impl Core {
             return false;
         };
         self.route_healths.get(&dest.key()).is_some_and(|rh| {
-            connect_step(rh, self.connection_probe.as_ref(), dest, self.resumes(dest)) != ConnectStep::Refuse
+            connect_step(rh, self.connection_probe.as_ref(), dest, self.holds_slot(dest)) != ConnectStep::Refuse
         })
     }
 
@@ -3093,9 +3096,11 @@ impl Core {
         }
     }
 
-    /// A resume reuses our own registration, which the exit's slot count already includes.
-    fn resumes(&self, dest: &Destination) -> bool {
-        self.resume.as_ref().is_some_and(|r| r.destination.same_exit(dest))
+    /// The exit counts our registration as a taken slot, while connected and when resuming it.
+    fn holds_slot(&self, dest: &Destination) -> bool {
+        let connected_here = matches!(&self.phase, Phase::Connected(conn) if conn.destination.same_exit(dest));
+        let resumes_here = self.resume.as_ref().is_some_and(|r| r.destination.same_exit(dest));
+        connected_here || resumes_here
     }
 
     /// An ending probe's checks outlive it as the exit's quick-probe result, so status keeps showing them.
@@ -3103,7 +3108,7 @@ impl Core {
         let Some(rh) = self.route_healths.get_mut(&probe.key()) else {
             return;
         };
-        let phase = probe.phase();
+        let phase = probe.phase(false);
         if let ipc::RouteHealthState::CheckFailed { error } = phase {
             rh.keep_probe_failure(error, SystemTime::now());
             return;
@@ -3495,6 +3500,7 @@ impl Core {
                 route_health: self.route_healths.get(&v.key()).map(|rh| {
                     rh.view(
                         self.probes().find(|p| probe_is_current(p, v)),
+                        self.holds_slot(v),
                         qualities.remove(&v.key()),
                     )
                 }),
@@ -3646,11 +3652,12 @@ impl Core {
             .filter_map(|dest| {
                 let rh = self.route_healths.get(&dest.key())?;
                 let probe = self.probes().find(|p| probe_is_current(p, dest));
-                if !rh.phase(probe).has_quality() {
+                let holds_slot = self.holds_slot(dest);
+                if !rh.phase(probe, holds_slot).has_quality() {
                     return None;
                 }
                 let last_session = self.recent_exits.last_session(dest.key());
-                let inputs = rh.quality_inputs(&self.config.exit_quality, probe, last_session, now)?;
+                let inputs = rh.quality_inputs(&self.config.exit_quality, probe, holds_slot, last_session, now)?;
                 let quality = exit_quality::score(&self.config.exit_quality, &inputs);
                 Some((dest, inputs, quality))
             })
@@ -3769,12 +3776,12 @@ impl Core {
                     tracing::warn!(destination = %dest, "refusing connection: destination has no route health tracker");
                     return;
                 };
-                match connect_step(rh, self.connection_probe.as_ref(), &dest, self.resumes(&dest)) {
+                match connect_step(rh, self.connection_probe.as_ref(), &dest, self.holds_slot(&dest)) {
                     ConnectStep::Refuse => {
-                        tracing::error!(destination = %dest, route_health = ?rh.phase(None), "refusing connection because of route health");
+                        tracing::error!(destination = %dest, route_health = ?rh.phase(None, false), "refusing connection because of route health");
                     }
                     ConnectStep::WaitRoutable => {
-                        tracing::warn!(destination = %dest, route_health = ?rh.phase(None), "waiting for a route before connecting");
+                        tracing::warn!(destination = %dest, route_health = ?rh.phase(None, false), "waiting for a route before connecting");
                     }
                     ConnectStep::WaitProbe => {
                         tracing::debug!(destination = %dest, "waiting for the probe's initial checks before connecting");
@@ -4279,7 +4286,7 @@ fn peer_ipv4_addrs(
         .collect()
 }
 
-fn connect_step(rh: &RouteHealth, probe: Option<&Probe>, dest: &Destination, resuming: bool) -> ConnectStep {
+fn connect_step(rh: &RouteHealth, probe: Option<&Probe>, dest: &Destination, holds_slot: bool) -> ConnectStep {
     if !rh.is_allowed() {
         return ConnectStep::Refuse;
     }
@@ -4289,12 +4296,8 @@ fn connect_step(rh: &RouteHealth, probe: Option<&Probe>, dest: &Destination, res
     let Some(probe) = probe.filter(|p| probe_is_current(p, dest)) else {
         return ConnectStep::WaitProbe;
     };
-    // A session can be up while the exit is full or speaks no API version of ours; a full exit still counts our own slot.
-    let usable = match rh.phase(Some(probe)) {
-        ipc::RouteHealthState::Ready => true,
-        ipc::RouteHealthState::Full => resuming,
-        _ => false,
-    };
+    // A session can be up while the exit is full or speaks no API version of ours.
+    let usable = rh.phase(Some(probe), holds_slot) == ipc::RouteHealthState::Ready;
     match (usable, probe.ready_session()) {
         (true, Some(session)) => ConnectStep::Connect(session.clone()),
         _ => ConnectStep::WaitProbe,
@@ -6485,7 +6488,7 @@ mod tests {
         assert_eq!(connect_step(&rh, Some(&full), &dest, false), ConnectStep::WaitProbe);
         assert!(
             matches!(connect_step(&rh, Some(&full), &dest, true), ConnectStep::Connect(_)),
-            "a resume already holds its slot"
+            "a slot we hold counts as free"
         );
     }
 
@@ -7634,6 +7637,38 @@ mod tests {
         );
         assert!(matches!(view.quick_probe, Some(ipc::QuickProbeState::Checked(_))));
         assert!(status.probes.is_empty());
+    }
+
+    #[tokio::test]
+    async fn status_scores_the_exit_we_hold_the_last_slot_of() {
+        let TestCore { mut core, .. } = core_with_routable_exit().await;
+        let dest = destination("exit");
+        let rh = core.route_healths.get_mut(&dest.key()).expect("tracked");
+        rh.apply_walk(crate::route_health::RouteWalk::Paths {
+            walked_at: SystemTime::now(),
+            count: 1,
+            distinct_first_relays: 1,
+            best_relays: vec![],
+            best_value: 0.5,
+            return_count: 1,
+            return_best_relays: vec![],
+            return_best_value: 0.5,
+        });
+        let mut full = ready_probe(dest.clone());
+        let Ok(mut check) = quick_check(0) else { unreachable!() };
+        check.health.slots.available = 0;
+        full.apply(probe::Event::Load {
+            checked_at: SystemTime::UNIX_EPOCH,
+            health: check.health,
+        });
+        core.connection_probe = Some(full);
+        core.phase = Phase::Connected(connected_with_key("exit"));
+
+        let status = core.build_status();
+
+        let view = status.destinations[0].route_health.as_ref().expect("tracked");
+        assert_eq!(view.state, ipc::RouteHealthState::Ready);
+        assert!(view.quality.is_some());
     }
 
     async fn unprobe_reply(core: &mut Core, results: &mpsc::Sender<Results>) -> Response {
