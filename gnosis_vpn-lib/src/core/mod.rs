@@ -6476,13 +6476,7 @@ mod tests {
             ConnectStep::Connect(_)
         ));
 
-        let mut full = ready_probe(dest.clone());
-        let Ok(mut check) = quick_check(0) else { unreachable!() };
-        check.health.slots.available = 0;
-        full.apply(probe::Event::Load {
-            checked_at: SystemTime::UNIX_EPOCH,
-            health: check.health,
-        });
+        let full = full_probe(dest.clone());
         assert_eq!(connect_step(&rh, Some(&full), &dest, false), ConnectStep::WaitProbe);
         assert!(
             matches!(connect_step(&rh, Some(&full), &dest, true), ConnectStep::Connect(_)),
@@ -7380,6 +7374,16 @@ mod tests {
         probe
     }
 
+    fn full_probe(dest: Destination) -> Probe {
+        let mut probe = ready_probe(dest);
+        let Ok(check) = quick_check(0) else { unreachable!() };
+        probe.apply(probe::Event::Load {
+            checked_at: SystemTime::UNIX_EPOCH,
+            health: check.health,
+        });
+        probe
+    }
+
     #[tokio::test]
     async fn a_refused_connect_keeps_the_pending_reconnect() {
         let TestCore {
@@ -7411,14 +7415,7 @@ mod tests {
         let TestCore { mut core, results, .. } = core_with_routable_exit().await;
         let resume = connection::up::Resume::try_from(&connected_with_key("exit")).expect("has a key");
         core.resume = Some(resume);
-        let mut full = ready_probe(destination("exit"));
-        let Ok(mut check) = quick_check(0) else { unreachable!() };
-        check.health.slots.available = 0;
-        full.apply(probe::Event::Load {
-            checked_at: SystemTime::UNIX_EPOCH,
-            health: check.health,
-        });
-        core.user_probe = Some(full);
+        core.user_probe = Some(full_probe(destination("exit")));
 
         let reply = connect_reply(&mut core, &results).await;
 
@@ -7659,8 +7656,7 @@ mod tests {
         assert!(status.probes.is_empty());
     }
 
-    #[tokio::test]
-    async fn status_scores_the_exit_we_hold_the_last_slot_of() {
+    async fn core_on_full_walked_exit() -> Core {
         let TestCore { mut core, .. } = core_with_routable_exit().await;
         let dest = destination("exit");
         let rh = core.route_healths.get_mut(&dest.key()).expect("tracked");
@@ -7674,14 +7670,13 @@ mod tests {
             return_best_relays: vec![],
             return_best_value: 0.5,
         });
-        let mut full = ready_probe(dest.clone());
-        let Ok(mut check) = quick_check(0) else { unreachable!() };
-        check.health.slots.available = 0;
-        full.apply(probe::Event::Load {
-            checked_at: SystemTime::UNIX_EPOCH,
-            health: check.health,
-        });
-        core.connection_probe = Some(full);
+        core.connection_probe = Some(full_probe(dest));
+        core
+    }
+
+    #[tokio::test]
+    async fn status_scores_the_exit_we_hold_the_last_slot_of() {
+        let mut core = core_on_full_walked_exit().await;
         core.phase = Phase::Connected(connected_with_key("exit"));
 
         let status = core.build_status();
