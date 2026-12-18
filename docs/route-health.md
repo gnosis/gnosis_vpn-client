@@ -43,7 +43,10 @@ Implemented in [probe.rs](../gnosis_vpn-lib/src/probe.rs). Core holds at most tw
 `connection_probe` (the target's exit) and `user_probe` (`gnosis_vpn-ctl probe <id>`).
 
 - A live probe checks version (1 h), ping (10 s) and load (15 s); `[connection.health_check_intervals]`
-  configures them. Repeated failures reopen it; it never stops on its own.
+  configures them. Repeated check failures reopen it.
+- If opening the session keeps failing, a user probe gives up after `OPEN_RETRIES` (about 40 s) and
+  Core removes it. A connection probe retries without bound, and so does a user probe a connection
+  took over.
 - A reopened probe must pass every check again before it reads `ready`.
 - `unprobe` closes only the user probe; the connection's probe ends with disconnect.
 - A probe whose exit's endpoints moved under it is stale (`probe_is_stale`): `ExitKey` excludes
