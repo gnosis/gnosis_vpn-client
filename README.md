@@ -155,8 +155,9 @@ The export is ordinary worker traffic, so the killswitch applies to it:
 - A collector on a private address (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`,
   link-local or IPv6 ULA) stays reachable while the killswitch is armed, as long as
   `lan_lockdown` is `false` (the default). This is the setup to use for a collector in the
-  same network or Kubernetes cluster. Point the endpoint at its IP address or at a name that
-  resolves without leaving the machine, since the killswitch also blocks DNS to the internet.
+  same network or Kubernetes cluster. Use its IP address, or a name that a
+  resolver on a private address can answer (such as the cluster DNS): while the killswitch is
+  armed, DNS queries to resolvers outside the private ranges are blocked.
 - Any other collector is blocked while the killswitch is armed and no tunnel is up. Once the
   tunnel is open its traffic goes through the VPN, so the collector sees the exit's address.
   There is no setting to allow an extra public address.
