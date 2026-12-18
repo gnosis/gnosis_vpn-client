@@ -165,3 +165,8 @@ system-tests test_binary="gnosis_vpn-system_tests":
 
     # Run the test binary with the appropriate environment variables
     sudo CARGO_BIN_EXE_GNOSIS_VPN_ROOT="${SYSTEM_TEST_ROOT_BINARY}" CARGO_BIN_EXE_GNOSIS_VPN_CTL="${ctl_binary}" SYSTEM_TEST_WORKER_USER="${worker_user}" GNOSISVPN_WORKER_BINARY="${worker_binary}" RUST_LOG="debug" {{ test_binary }} --blokliUrl "${blokli_url}" --smokeTest "${SYSTEM_TEST_SMOKE_TEST_SCRIPT}" "${summary_args[@]}"
+
+# smoke-test ctl output against the ipc fake service, no root needed; args go to ctl (default: status)
+[positional-arguments]
+fake-service *args:
+    scripts/fake-service.sh "$@"

@@ -197,6 +197,7 @@
                 pkgs.just
                 pkgs.nix-prefetch-git
                 pkgs.rust-analyzer
+                pkgs.xxd
               ]
               ++ lib.attrValues config.treefmt.build.programs;
 
