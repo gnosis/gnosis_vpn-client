@@ -1,10 +1,5 @@
 #!/usr/bin/env bash
-#
-# fake-service.sh - smoke-test gnosis_vpn-ctl output against the ipc fake_service example, no root needed.
-#
-# Usage: fake-service.sh [ctl args...]   (default: status)
-#
-# The fake service serves canned replies only: it exercises formatting, not real data.
+# Usage: fake-service.sh [ctl args...] (default: status); see scripts/README.md
 
 set -euo pipefail
 

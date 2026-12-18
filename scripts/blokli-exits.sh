@@ -1,8 +1,5 @@
 #!/usr/bin/env bash
-#
-# blokli-exits.sh - list the live gvpn:exit entries in a network's service registry, metadata decoded.
-#
-# Usage: blokli-exits.sh <network-name | blokli-url>   (or set GNOSISVPN_HOPR_BLOKLI_URL)
+# Usage: blokli-exits.sh <network-name | blokli-url> (or GNOSISVPN_HOPR_BLOKLI_URL); see scripts/README.md
 
 set -euo pipefail
 

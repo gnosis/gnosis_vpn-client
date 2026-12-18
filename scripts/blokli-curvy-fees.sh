@@ -1,10 +1,5 @@
 #!/usr/bin/env bash
-#
-# blokli-curvy-fees.sh - print the live Curvy fees that size a PIX float.
-#
-# Usage: blokli-curvy-fees.sh <network-name | blokli-url>   (or set GNOSISVPN_HOPR_BLOKLI_URL)
-#
-# A direct shield nets gross - gross*depositFee/10000 - pendingNoteCommitment (wei).
+# Usage: blokli-curvy-fees.sh <network-name | blokli-url> (or GNOSISVPN_HOPR_BLOKLI_URL); see scripts/README.md
 
 set -euo pipefail
 
