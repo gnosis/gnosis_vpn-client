@@ -32,6 +32,9 @@ use gnosis_vpn_lib::{dirs, hopr, logging, ping, socket};
 
 mod cli;
 mod device_monitor;
+// Wired into the daemon with the C1 implementation.
+#[cfg(test)]
+mod killswitch_policy;
 mod network_info;
 mod routing;
 mod routing_actor;
