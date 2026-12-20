@@ -108,7 +108,7 @@ stays on tmpfs.
 | ---------------- | ------------ | -------------- | ---------------------------------- | ------------------------------------ |
 | Disconnect       | lift → Off   | lift → Blocked | IPC                                | IPC                                  |
 | User stop        | lift → Off   | lift → Blocked | SIGTERM, system running, no marker | SIGTERM, `willshutdown=0`, no marker |
-| Uninstall        | lift → Off   | lift → Off     | package remove path                | `uninstall.sh`                       |
+| Uninstall        | lift → Off   | lift → Off     | SIGTERM + uninstall marker         | SIGTERM + uninstall marker           |
 | Root crash       | keep         | keep           | no handler runs                    | no handler runs                      |
 | Worker crash     | keep         | keep           | worker exit status                 | worker exit status                   |
 | Service restart  | keep         | keep           | SIGUSR1 (`RestartKillSignal`)      | no product path                      |
@@ -116,7 +116,10 @@ stays on tmpfs.
 | Reboot, poweroff | keep         | keep           | SIGTERM, system stopping           | SIGTERM, `willshutdown=1`            |
 
 Root classifies at SIGTERM, before any teardown. A failed lookup means keep: lifting needs positive
-evidence.
+evidence. The uninstall marker wins over every other input, the upgrade marker over the system state.
+
+- **User stop under lockdown** clears `secured` and stays Blocked. The next start does not
+  reconnect; only switching lockdown off or uninstall reaches Off.
 
 ### Linux
 
@@ -135,18 +138,23 @@ evidence.
   `shutdown -r` and on an Apple-menu restart, 0 on `launchctl bootout`, `kickstart -k` and `kill`.
 - `kickstart -k` therefore reads as a user stop and lifts. No product path restarts the service.
 
-### Upgrade marker
+### Installer markers
 
-| Item     | Linux                                  | macOS                                |
-| -------- | -------------------------------------- | ------------------------------------ |
-| Path     | `/var/lib/gnosisvpn/upgrade-pending`   | `/var/db/gnosisvpn/upgrade-pending`  |
-| Writer   | deb prerm on upgrade; rpm `%pre`       | pkg `preinstall`                     |
-| When     | before the package stops the service   | before the package stops the service |
-| Content  | installer version, one line            | same                                 |
-| Reader   | root's SIGTERM handler: present = keep | same                                 |
-| Consumer | root deletes it at every start         | same                                 |
+| Item         | Upgrade marker                                  | Uninstall marker                             |
+| ------------ | ----------------------------------------------- | -------------------------------------------- |
+| File         | `upgrade-pending`                               | `uninstall-pending`                          |
+| Dir          | `/var/lib/gnosisvpn`, macOS `/var/db/gnosisvpn` | same                                         |
+| Linux writer | deb prerm `upgrade`; rpm `%pre`                 | deb prerm `remove`; rpm `%preun` when `$1=0` |
+| macOS writer | pkg `preinstall`                                | `uninstall.sh`                               |
+| When         | before the package stops the service            | before the uninstaller stops the service     |
+| Content      | installer version, one line                     | same                                         |
+| Reader       | root's SIGTERM handler                          | same                                         |
+| Consumer     | root deletes it at every start                  | same                                         |
 
-- Deleting at start means a stale marker never turns a later user stop into a keep.
+- Upgrade marker present: keep. Uninstall marker present: lift to Off, lockdown or not, and clear
+  `secured`; settings stay unless the uninstall purges.
+- Deleting at start means a stale marker never turns a later stop into a keep or a reboot into a
+  lift.
 - Mullvad's installers send an IPC `prepare-restart` instead. A file works whether or not root is
   up and needs no IPC client in the package scripts.
 
@@ -157,7 +165,7 @@ Replaces the unconditional reset in
 (called at
 [`main.rs#L520`](https://github.com/gnosis/gnosis_vpn-client/blob/9c5464d1fc73c6c08ece8ed67cc8ecff93e810b8/gnosis_vpn-root/src/main.rs#L520)).
 
-1. Take the daemon lock, consume the upgrade marker, read `killswitch.json`.
+1. Take the daemon lock, consume both installer markers, read `killswitch.json`.
 2. Secured or lockdown: apply Blocked at once, worker identity included. Otherwise reset leftovers
    as today.
 3. Sweep routing leftovers as today (bypass routes, blackholes, DNS). They belong to a dead tunnel;
@@ -306,8 +314,8 @@ identity (unprivileged `IP_BOUND_IF` is open to any process).
 | `allow_tailnet` | –               | tailnet blocked | tailnet blocked | tailnet allowed |
 
 - **Lockdown** is Blocked while disconnected, with the same worker identity, so a reconnect needs no
-  extra hole. Disconnect and a user stop leave Blocked. Only switching lockdown off, or uninstall,
-  reaches Off.
+  extra hole. Disconnect and a user stop leave Blocked and clear `secured`. Only switching lockdown
+  off, or uninstall, reaches Off.
 - C2 comes before C3: lockdown with IP holes would keep the GNO-972 surface open while
   disconnected.
 - **LAN lockdown** drops the LAN accept rules
@@ -431,7 +439,7 @@ pub enum BlockReason { Lockdown, Reconnecting, WorkerFailed, StateUnreadable }
 
 - **C1 and C2 ship in one release.** C1 alone would have to persist the IP pins to reconnect while
   DNS is blocked; together it needs none.
-- C1: persisted state, startup, lift matrix, upgrade marker, early-boot unit,
+- C1: persisted state, startup, lift matrix, installer markers, early-boot unit,
   `RuntimeDirectoryPreserve=yes`, `StateDirectory=`, worker respawn, SIGUSR1, `Policy` in `Status`.
 - C2: BPF mark and fwmark table, `Delegate=yes`, worker hardening, macOS gid and pf `group`, IP set
   and pins removed. CORE-1581 later removes the macOS `/32` routes.
