@@ -57,8 +57,12 @@ pub struct KillswitchSettings {
 }
 
 impl KillswitchSettings {
-    pub fn changed(self, _lockdown: Option<bool>, _lan_lockdown: Option<bool>) -> Self {
-        self
+    pub fn changed(self, lockdown: Option<bool>, lan_lockdown: Option<bool>) -> Self {
+        KillswitchSettings {
+            lockdown: lockdown.unwrap_or(self.lockdown),
+            lan_lockdown: lan_lockdown.unwrap_or(self.lan_lockdown),
+            ..self
+        }
     }
 
     pub fn reported(self) -> ipc::KillswitchSettings {
@@ -76,16 +80,36 @@ pub enum LockdownEffect {
     Keep,
 }
 
-pub fn lockdown_effect(_policy: &ipc::Policy, _lockdown: bool) -> LockdownEffect {
-    LockdownEffect::Keep
+/// Lockdown only decides between Off and Blocked; a connection or another block reason holds its own policy.
+pub fn lockdown_effect(policy: &ipc::Policy, lockdown: bool) -> LockdownEffect {
+    let blocked_by_lockdown = *policy
+        == ipc::Policy::Blocked {
+            reason: ipc::BlockReason::Lockdown,
+        };
+    match (policy, lockdown) {
+        (ipc::Policy::Off, true) => LockdownEffect::Block,
+        (_, false) if blocked_by_lockdown => LockdownEffect::Lift,
+        _ => LockdownEffect::Keep,
+    }
 }
 
-pub fn policy_after_lift(_settings: &KillswitchSettings) -> ipc::Policy {
+/// Where Disconnect, StopClient and a lifting stop leave the firewall.
+pub fn policy_after_lift(settings: &KillswitchSettings) -> ipc::Policy {
+    if settings.lockdown {
+        return ipc::Policy::Blocked {
+            reason: ipc::BlockReason::Lockdown,
+        };
+    }
     ipc::Policy::Off
 }
 
-pub fn lan_lockdown_in_force(_persisted: &Result<Option<PersistedKillswitch>, StateError>) -> bool {
-    false
+/// A file root cannot trust must not open the LAN.
+pub fn lan_lockdown_in_force(persisted: &Result<Option<PersistedKillswitch>, StateError>) -> bool {
+    match persisted {
+        Ok(Some(persisted)) => persisted.settings.lan_lockdown,
+        Ok(None) => false,
+        Err(_) => true,
+    }
 }
 
 #[derive(Debug, Error)]

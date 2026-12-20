@@ -78,6 +78,13 @@ fn node_lines(status: &ipc::Status) -> String {
     if let Some(line) = killswitch_line(&status.killswitch.policy) {
         out.push_str(&line);
     }
+    // Off is the default and stays silent.
+    if status.killswitch.settings.lockdown {
+        out.push_str("Lockdown: on\n");
+    }
+    if status.killswitch.settings.lan_lockdown {
+        out.push_str("LAN lockdown: on\n");
+    }
     out
 }
 

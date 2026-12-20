@@ -14,7 +14,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use ipnetwork::{IpNetwork, Ipv6Network};
 
-use super::{LAN_MULTICAST_NETS, LAN_NETS, TunnelAccess};
+use super::{DNS_PORTS, LAN_MULTICAST_NETS, LAN_NETS, TunnelAccess};
 use crate::worker_identity::WORKER_MARK;
 use nftnl::{
     Batch, Chain, FinalizedBatch, Hook, MsgType, Policy, ProtoFamily, Rule, Table,
@@ -62,6 +62,7 @@ enum End {
 
 #[derive(Clone, Copy)]
 enum Protocol {
+    Tcp,
     Udp,
 }
 
@@ -175,6 +176,7 @@ impl<'a> PolicyBatch<'a> {
             TunnelAccess::GatewayOnly { interface, gateway } => self.add_gateway_rules(interface, *gateway),
             TunnelAccess::Open { interface } => self.add_tunnel_rules(interface),
         }
+        self.add_dns_drop_rules();
         self.add_dhcp_client_rules();
         self.add_ndp_rules();
         if !lan_lockdown {
@@ -209,6 +211,20 @@ impl<'a> PolicyBatch<'a> {
         in_rule.add_expr(&nft_expr!(cmp == WORKER_MARK));
         in_rule.add_expr(&Verdict::Accept);
         self.batch.add(&in_rule, MsgType::Add);
+    }
+
+    /// After the tunnel verdict, so the open tunnel's resolver still answers; before the LAN accepts, so LAN resolvers do not.
+    fn add_dns_drop_rules(&mut self) {
+        for chain in &[&self.out_chain, &self.forward_chain] {
+            for protocol in [Protocol::Tcp, Protocol::Udp] {
+                for port in DNS_PORTS {
+                    let mut rule = Rule::new(chain);
+                    check_port(&mut rule, protocol, End::Dst, port);
+                    rule.add_expr(&Verdict::Drop);
+                    self.batch.add(&rule, MsgType::Add);
+                }
+            }
+        }
     }
 
     fn add_dhcp_client_rules(&mut self) {
@@ -450,6 +466,8 @@ fn check_net(rule: &mut Rule<'_>, end: End, net: impl Into<IpNetwork>) {
 fn check_port(rule: &mut Rule<'_>, protocol: Protocol, end: End, port: u16) {
     check_l4proto(rule, protocol);
     rule.add_expr(&match (protocol, end) {
+        (Protocol::Tcp, End::Src) => nft_expr!(payload tcp sport),
+        (Protocol::Tcp, End::Dst) => nft_expr!(payload tcp dport),
         (Protocol::Udp, End::Src) => nft_expr!(payload udp sport),
         (Protocol::Udp, End::Dst) => nft_expr!(payload udp dport),
     });
@@ -480,6 +498,7 @@ fn check_l3proto(rule: &mut Rule<'_>, ip: IpAddr) {
 
 fn check_l4proto(rule: &mut Rule<'_>, protocol: Protocol) {
     let proto = match protocol {
+        Protocol::Tcp => libc::IPPROTO_TCP as u8,
         Protocol::Udp => libc::IPPROTO_UDP as u8,
     };
     rule.add_expr(&nft_expr!(meta l4proto));

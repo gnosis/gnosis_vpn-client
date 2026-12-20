@@ -24,7 +24,7 @@ use std::os::fd::{AsFd, BorrowedFd};
 
 use super::route_ops::{RouteOps, WanRoute};
 use super::route_ops_macos::DarwinRouteOps;
-use super::{Error, RFC1918_BYPASS_NETS, Routing, VPN_TUNNEL_SUBNET, dns, ipv6_blackhole, sweep, tun};
+use super::{Error, Routing, VPN_TUNNEL_SUBNET, bypass_nets, dns, ipv6_blackhole, sweep, tun};
 
 /// VPN split routes: two /1 halves cover all IPv4 space.
 /// More specific than the WAN /0 default, routing all non-bypass internet traffic into the tunnel.
@@ -37,6 +37,7 @@ pub fn static_router(
     dns: Option<String>,
     peer_ips: Vec<Ipv4Addr>,
     blokli_ip: Ipv4Addr,
+    lan_lockdown: bool,
 ) -> Result<impl Routing, Error> {
     Ok(StaticRouter {
         interface_address,
@@ -45,6 +46,7 @@ pub fn static_router(
         dns_mechanism: None,
         peer_ips,
         blokli_ip,
+        lan_lockdown,
         route_ops: DarwinRouteOps,
         active_bypass_routes: Vec::new(),
         blackholes_added: false,
@@ -71,6 +73,7 @@ struct StaticRouter {
     peer_ips: Vec<Ipv4Addr>,
     /// Real WAN-bound destination whose route picks the bypass device; a lookup key, never contacted.
     blokli_ip: Ipv4Addr,
+    lan_lockdown: bool,
     route_ops: DarwinRouteOps,
     /// Bypass routes currently installed: (dest_cidr, wan_device).
     active_bypass_routes: Vec<(String, String)>,
@@ -206,7 +209,7 @@ impl Routing for StaticRouter {
             self.active_bypass_routes.push((dest, device.clone()));
             self.persist_teardown_state();
         }
-        for (net, prefix) in RFC1918_BYPASS_NETS {
+        for (net, prefix) in bypass_nets(self.lan_lockdown) {
             let cidr = format!("{}/{}", net, prefix);
             let _ = self.route_ops.route_del(&cidr, &device).await;
             match self.route_ops.route_add(&cidr, gateway.as_deref(), &device).await {

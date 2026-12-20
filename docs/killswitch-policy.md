@@ -81,7 +81,8 @@ struct KillswitchSettings { lockdown: bool, lan_lockdown: bool, allow_tailnet: b
 - **File deleted** only by a purge uninstall.
 - **Trust:** root ignores the file unless it is root-owned, 0600, in a root-owned dir.
 - **Unreadable or untrusted file:** Blocked, no worker, `Status` names the reason. Disconnect lifts
-  and rewrites it; any other stop but uninstall keeps the block.
+  and rewrites it; any other stop but uninstall keeps the block. A settings change is refused
+  until then: rewriting the file would end the block at the next start.
 - `mode` is new state: today it is not persisted
   ([`main.rs#L81-L82`](https://github.com/gnosis/gnosis_vpn-client/blob/9c5464d1fc73c6c08ece8ed67cc8ecff93e810b8/gnosis_vpn-root/src/main.rs#L81-L82)).
 - **Settings source:** `lockdown`, `lan_lockdown` and `allow_tailnet` live only in this file and
@@ -527,53 +528,54 @@ Acceptance list for GNO-672. Decisions are unit-tested in `gnosis_vpn-root/src/k
 
 **Settings** (see [IPC and Status](#ipc-and-status))
 
-- [ ] `lockdown` and `lan_lockdown` live only in `killswitch.json` and change only over IPC; a
+- [x] `lockdown` and `lan_lockdown` live only in `killswitch.json` and change only over IPC; a
       change touches only the fields given. `a_settings_change_touches_only_the_given_fields`
-- [ ] `SetKillswitch` and `Status.killswitch.settings` keep protocol 12. `killswitch_settings_travel_in_status_and_requests` (ipc)
-- [ ] ctl sends only the flags given and shows settings that are on.
+- [x] `SetKillswitch` and `Status.killswitch.settings` keep protocol 12. `killswitch_settings_travel_in_status_and_requests` (ipc)
+- [x] ctl sends only the flags given and shows settings that are on.
       `killswitch_sends_only_the_given_settings`, `lockdown_settings_show_in_status` (ctl)
-- [ ] `connection.lan_lockdown` leaves the config schema; a leftover key is reported, not applied.
+- [x] `connection.lan_lockdown` leaves the config schema; a leftover key is reported, not applied.
       `lan_lockdown_is_reported_as_an_unsupported_key` (lib config)
 
 **Lockdown** (see [Lockdown and LAN lockdown](#lockdown-and-lan-lockdown))
 
-- [ ] Lockdown on while Off blocks. `turning_lockdown_on_while_off_blocks`
-- [ ] Lockdown off while blocked by lockdown goes Off. `turning_lockdown_off_while_blocked_by_lockdown_goes_off`
-- [ ] Lockdown changes leave a connection, a reconnect and an unreadable state alone.
+- [x] Lockdown on while Off blocks. `turning_lockdown_on_while_off_blocks`
+- [x] Lockdown off while blocked by lockdown goes Off. `turning_lockdown_off_while_blocked_by_lockdown_goes_off`
+- [x] Lockdown changes leave a connection, a reconnect and an unreadable state alone.
       `lockdown_changes_leave_a_connection_alone`
-- [ ] Disconnect and StopClient under lockdown return to Blocked, not Off; without lockdown Off.
+- [x] Disconnect and StopClient under lockdown return to Blocked, not Off; without lockdown Off.
       `disconnect_under_lockdown_returns_to_blocked`, `disconnect_without_lockdown_goes_off`
 - [ ] Connect works from Blocked by lockdown: the worker's `KillswitchLockdown` moves it to
       Connecting. VM
-- [ ] A session drop under lockdown stays on the one reconnect path with the block up; a worker
+- [x] A session drop under lockdown stays on the one reconnect path with the block up; a worker
       crash keeps its target. `lockdown_keeps_a_crashed_worker_on_the_reconnect_path`
 
 **LAN lockdown** (requirement: with `lan_lockdown` on, no traffic but the worker's, loopback, DHCP and
 NDP reaches a LAN address outside the tunnel, the gateway included, while armed or connected)
 
-- [ ] No LAN bypass routes under LAN lockdown, Linux and macOS. `lan_lockdown_installs_no_lan_bypass_routes`
-- [ ] A LAN lockdown change never reuses a device built for the other value.
+- [x] No LAN bypass routes under LAN lockdown, Linux and macOS. `lan_lockdown_installs_no_lan_bypass_routes`
+- [x] A LAN lockdown change never reuses a device built for the other value.
       `a_lan_lockdown_change_rebuilds_the_device`
-- [ ] nft: unmarked LAN traffic is dropped, the worker's passes; LAN passes without LAN lockdown.
+- [x] nft: unmarked LAN traffic is dropped, the worker's passes; LAN passes without LAN lockdown.
       `netns_lan_lockdown_drops_unmarked_lan_traffic`, `netns_marked_worker_reaches_the_lan_under_lan_lockdown`,
       `netns_lan_traffic_passes_without_lan_lockdown`
-- [ ] pf: no LAN pass rule under LAN lockdown; the loopback pass is bound to `lo0`.
+- [x] pf: no LAN pass rule under LAN lockdown; the loopback pass is bound to `lo0`.
       `lan_lockdown_passes_nothing_to_or_from_the_lan`, `loopback_pass_is_bound_to_lo0` (macOS)
-- [ ] The value in force comes from `killswitch.json`, at service start and in the early-boot block;
+- [x] The value in force comes from `killswitch.json`, at service start and in the early-boot block;
       an unreadable file locks the LAN. `lan_lockdown_comes_from_the_persisted_settings`,
       `unreadable_state_locks_the_lan`, `nothing_persisted_leaves_the_lan_open`
 - [ ] A change applies at once and, with a tunnel up, rebuilds the routes through the network-change
-      reconnect. VM, officemac
+      reconnect; on macOS locking the LAN flushes pf states.
+      `locking_the_lan_flushes_pf_states_like_closing_the_tunnel` (macOS); live: VM, officemac
 
 **DNS** (see [DNS](#dns))
 
-- [ ] TCP and UDP to 53 and 853 are dropped outside the tunnel, after the tunnel verdict and before
+- [x] TCP and UDP to 53 and 853 are dropped outside the tunnel, after the tunnel verdict and before
       DHCP, NDP and LAN, in both LAN modes; the open tunnel and the worker still pass.
       `netns_dns_to_a_lan_resolver_is_dropped_with_lan_allowed`, `netns_dns_through_the_open_tunnel_passes`,
       `dns_is_dropped_after_the_tunnel_and_before_dhcp` (macOS)
-- [ ] resolv.conf restore writes the backup back only while the file carries our marker.
+- [x] resolv.conf restore writes the backup back only while the file carries our marker.
       `restore_leaves_a_file_another_writer_owns`
-- [ ] A re-apply takes a foreign-written file, minus our lines, as the new backup.
+- [x] A re-apply takes a foreign-written file, minus our lines, as the new backup.
       `reapply_backs_up_a_foreign_file_without_our_lines`
 
 **Not in this PR:** the `gnosis_vpn-migrate` row that carries `connection.lan_lockdown` over

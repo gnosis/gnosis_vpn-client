@@ -31,6 +31,9 @@ pub(super) const LAN_NETS: [IpNetwork; 6] = [
     IpNetwork::V6(Ipv6Network::new_checked(Ipv6Addr::new(0xfc00, 0, 0, 0, 0, 0, 0, 0), 7).unwrap()),
 ];
 
+/// Plain DNS and DNS over TLS; dropped outside the tunnel so no resolver but the tunnel's or the worker's is asked.
+pub(super) const DNS_PORTS: [u16; 2] = [53, 853];
+
 /// Multicast/broadcast ranges allowed alongside LAN traffic.
 /// Mirrors Mullvad's ALLOWED_LAN_MULTICAST_NETS.
 pub(super) const LAN_MULTICAST_NETS: [IpNetwork; 8] = [

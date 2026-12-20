@@ -102,12 +102,6 @@ path    = { hops = 1 }
 # because a lost reply is retried and a retry normally answers in milliseconds
 # register_timeout = "10s"
 
-# lan_lockdown - when true, the killswitch blocks all local network traffic (192.168.x.x,
-# 10.x.x.x, 172.16.x.x, etc.) while the VPN is active. Defaults to false, which lets
-# you reach devices on your local network (printers, NAS, etc.) while still routing all
-# internet traffic through the VPN.
-# lan_lockdown = false
-
 # probe_local_addresses - when true, allows probing/trusting announced peer addresses
 # that are private/local IPs (loopback, 192.168.x.x, 10.x.x.x, etc.) instead of filtering
 # them out. Defaults to false. Enable for test/dev clusters whose nodes announce local

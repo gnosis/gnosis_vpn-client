@@ -27,6 +27,12 @@ pub enum Switch {
     Off,
 }
 
+impl From<Switch> for bool {
+    fn from(val: Switch) -> Self {
+        val == Switch::On
+    }
+}
+
 #[derive(Clone, Copy, Debug, ValueEnum)]
 pub enum OutputFormat {
     Plain,
@@ -196,9 +202,9 @@ impl From<Command> for Request {
             },
             Command::StopClient {} => Request::StopClient,
             Command::Mode { mode } => Request::SetMode { mode: mode.into() },
-            Command::Killswitch { .. } => Request::SetKillswitch {
-                lockdown: None,
-                lan_lockdown: None,
+            Command::Killswitch { lockdown, lan_lockdown } => Request::SetKillswitch {
+                lockdown: lockdown.map(bool::from),
+                lan_lockdown: lan_lockdown.map(bool::from),
             },
             Command::Destinations {} => Request::Destinations,
             Command::Completions { .. } => unreachable!("Completions is handled before socket dispatch"),

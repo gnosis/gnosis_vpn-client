@@ -73,28 +73,19 @@ pub struct Cli {
     pub worker_gid: u32,
 }
 
-/// The early-boot oneshot runs without the service's environment, so it takes only the config path.
+/// The early-boot oneshot runs without the service's environment; everything it needs is in root's state.
 #[cfg(target_os = "linux")]
 #[derive(Clone, Debug, Parser)]
 pub struct EarlyBootCli {
     /// Apply the Blocked firewall before the network comes up, then exit
     #[arg(long, required = true)]
     pub early_boot_block: bool,
-
-    /// General configuration file
-    #[arg(
-        short,
-        long,
-        env = config::ENV_VAR,
-        default_value = config::DEFAULT_PATH,
-        )]
-    pub config_path: PathBuf,
 }
 
 pub enum Invocation {
     Service(Box<Cli>),
     #[cfg(target_os = "linux")]
-    EarlyBootBlock(EarlyBootCli),
+    EarlyBootBlock,
 }
 
 #[cfg(target_os = "linux")]
@@ -103,7 +94,9 @@ pub const EARLY_BOOT_FLAG: &str = "--early-boot-block";
 pub fn parse() -> Invocation {
     #[cfg(target_os = "linux")]
     if std::env::args().any(|arg| arg == EARLY_BOOT_FLAG) {
-        return Invocation::EarlyBootBlock(EarlyBootCli::parse());
+        // Parsed only to refuse service arguments next to the flag.
+        EarlyBootCli::parse();
+        return Invocation::EarlyBootBlock;
     }
     Invocation::Service(Box::new(Cli::parse()))
 }

@@ -68,7 +68,7 @@ pub(super) fn backup_exists() -> bool {
     Path::new(BACKUP).exists()
 }
 
-/// Write the backup back and delete it; true when no backup is left, including when there was none.
+/// Write the backup back over our own file only, then delete it; true when no backup is left, including when there was none.
 pub(super) fn restore_backup() -> bool {
     restore_backup_at(Path::new(RESOLV_CONF), Path::new(BACKUP))
 }
@@ -82,7 +82,18 @@ fn restore_backup_at(resolv_conf: &Path, backup: &Path) -> bool {
             return false;
         }
     };
-    if let Err(e) = std::fs::write(resolv_conf, original) {
+    let current = match read_optional(resolv_conf) {
+        Ok(content) => content.unwrap_or_default(),
+        Err(e) => {
+            tracing::warn!(%e, path = %resolv_conf.display(), "cannot read resolv.conf before restoring (continuing)");
+            return false;
+        }
+    };
+    let we_own_the_file = current.lines().any(|line| line == MARKER);
+    if !we_own_the_file {
+        tracing::info!("resolv.conf was rewritten by another program - leaving it and dropping our backup");
+    }
+    if we_own_the_file && let Err(e) = std::fs::write(resolv_conf, original) {
         tracing::warn!(%e, path = %resolv_conf.display(), "cannot restore resolv.conf (continuing)");
         return false;
     }
@@ -126,6 +137,20 @@ pub(super) fn with_nameservers(original: &str, servers: &[String]) -> String {
     for server in servers {
         out.push_str("nameserver ");
         out.push_str(server);
+        out.push('\n');
+    }
+    out
+}
+
+/// A rewrite that copied our file keeps our lines; they must not pose as the host's original.
+fn without_our_lines(content: &str, servers: &[String]) -> String {
+    let mut out = String::new();
+    for line in content.lines() {
+        let is_our_server = nameservers(line).iter().any(|server| servers.contains(server));
+        if line == MARKER || is_our_server {
+            continue;
+        }
+        out.push_str(line);
         out.push('\n');
     }
     out
@@ -219,7 +244,7 @@ fn reapply_at(resolv_conf: &Path, backup: &Path, servers: &[String]) {
     }
     tracing::info!("resolv.conf was rewritten by another program - re-applying tunnel DNS");
     // The newcomer is what the host wants once we disconnect, so it becomes the backup.
-    if let Err(e) = write_backup(backup, &current) {
+    if let Err(e) = write_backup(backup, &without_our_lines(&current, servers)) {
         tracing::warn!(%e, path = %backup.display(), "cannot update resolv.conf backup (continuing)");
         return;
     }

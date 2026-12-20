@@ -53,7 +53,11 @@ pub(crate) const RFC1918_BYPASS_NETS: &[(&str, u8)] = &[
     ("169.254.0.0", 16), // Link-local (APIPA)
 ];
 
-pub(crate) fn bypass_nets(_lan_lockdown: bool) -> &'static [(&'static str, u8)] {
+/// Under LAN lockdown no LAN route may lead around the tunnel; the firewall drops what the connected subnet still routes.
+pub(crate) fn bypass_nets(lan_lockdown: bool) -> &'static [(&'static str, u8)] {
+    if lan_lockdown {
+        return &[];
+    }
     RFC1918_BYPASS_NETS
 }
 

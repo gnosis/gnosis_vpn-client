@@ -43,8 +43,11 @@ pub enum Msg {
     },
     ApplyPolicy {
         tunnel: TunnelAccess,
-        lan_lockdown: bool,
         reply: oneshot::Sender<Result<(), String>>,
+    },
+    /// Fire-and-forget: rules follow at once, a live tunnel reconnects to rebuild its routes.
+    SetLanLockdown {
+        lan_lockdown: bool,
     },
     DisableKillswitch,
     /// Fire-and-forget: update the peer bypass routes from a snapshot of announced peer IPv4 addresses.
@@ -74,18 +77,18 @@ enum MonitorAction {
 #[cfg(target_os = "macos")]
 const PEER_IP_HYSTERESIS_SECS: u64 = 300;
 
-struct AppliedPolicy {
-    tunnel: TunnelAccess,
-    lan_lockdown: bool,
-}
-
 /// Source of truth for routing state: owns the static router and the firewall.
 /// All routing and killswitch mutations are serialized through this actor's
 /// message queue, so setup, teardown and policy changes cannot interleave.
 struct Actor {
     firewall: Firewall,
     router: Option<Box<dyn Routing + Send>>,
-    applied_policy: Option<AppliedPolicy>,
+    /// The tunnel access of the armed killswitch; None while it is down.
+    applied_policy: Option<TunnelAccess>,
+    /// Shapes both the firewall and the routes.
+    lan_lockdown: bool,
+    /// Asks root for the one reconnect path after a network change.
+    reconnect_tx: mpsc::Sender<()>,
     /// The only gid the killswitch lets out.
     #[cfg(target_os = "macos")]
     worker_gid: u32,
@@ -122,13 +125,20 @@ fn can_reuse(last_setup: Option<&SetupRequest>, request: &SetupRequest, wan_chan
 }
 
 impl Actor {
-    fn new(kept_recovery_state: Option<bool>, #[cfg(target_os = "macos")] worker_gid: u32) -> Result<Self, String> {
+    fn new(
+        kept_recovery_state: Option<bool>,
+        lan_lockdown: bool,
+        reconnect_tx: mpsc::Sender<()>,
+        #[cfg(target_os = "macos")] worker_gid: u32,
+    ) -> Result<Self, String> {
         let mut firewall = Firewall::new().map_err(|e| e.to_string())?;
         firewall.adopt_recovery_state(kept_recovery_state);
         Ok(Actor {
             firewall,
             router: None,
             applied_policy: None,
+            lan_lockdown,
+            reconnect_tx,
             #[cfg(target_os = "macos")]
             worker_gid,
             #[cfg(target_os = "macos")]
@@ -170,12 +180,8 @@ impl Actor {
                 let _ = reply.send(());
                 None
             }
-            Msg::ApplyPolicy {
-                tunnel,
-                lan_lockdown,
-                reply,
-            } => {
-                let result = self.apply_policy(tunnel, lan_lockdown);
+            Msg::ApplyPolicy { tunnel, reply } => {
+                let result = self.apply_policy(tunnel);
                 let start_monitor = result.is_ok();
                 let _ = reply.send(result);
                 if start_monitor {
@@ -183,6 +189,10 @@ impl Actor {
                 } else {
                     None
                 }
+            }
+            Msg::SetLanLockdown { lan_lockdown } => {
+                self.set_lan_lockdown(lan_lockdown);
+                None
             }
             Msg::DisableKillswitch => {
                 self.applied_policy = None;
@@ -265,7 +275,7 @@ impl Actor {
             interface_address,
             mtu,
             dns,
-            lan_lockdown: false,
+            lan_lockdown: self.lan_lockdown,
         };
         if let Some(reused) = self.reuse_live_device(&request).await {
             return Ok(reused);
@@ -278,12 +288,19 @@ impl Actor {
             interface_address,
             mtu,
             dns,
-            ..
+            lan_lockdown,
         } = request.clone();
         #[cfg(target_os = "linux")]
-        let built = routing::static_router(interface_address, mtu, dns, blokli_ip);
+        let built = routing::static_router(interface_address, mtu, dns, blokli_ip, lan_lockdown);
         #[cfg(target_os = "macos")]
-        let built = routing::static_router(interface_address, mtu, dns, self.setup_remotes.clone(), blokli_ip);
+        let built = routing::static_router(
+            interface_address,
+            mtu,
+            dns,
+            self.setup_remotes.clone(),
+            blokli_ip,
+            lan_lockdown,
+        );
         let mut router = match built {
             Ok(router) => router,
             Err(error) => {
@@ -417,18 +434,17 @@ impl Actor {
         self.active_bypass = reconciled;
     }
 
-    fn apply_policy(&mut self, tunnel: TunnelAccess, lan_lockdown: bool) -> Result<(), String> {
+    fn apply_policy(&mut self, tunnel: TunnelAccess) -> Result<(), String> {
         let recovery_state = self
             .firewall
             .capture_recovery_state()
             .map_err(|error| error.to_string())?;
         routing::sweep::record_killswitch(recovery_state);
-        let policy = AppliedPolicy { tunnel, lan_lockdown };
         // Flushing PF states again would cut the HOPR flows opened while the killswitch was already up.
         let is_first_arm = self.applied_policy.is_none();
-        match self.send_rules(&policy, is_first_arm) {
+        match self.send_rules(&tunnel, is_first_arm) {
             Ok(()) => {
-                self.applied_policy = Some(policy);
+                self.applied_policy = Some(tunnel);
                 Ok(())
             }
             Err(error) => {
@@ -439,30 +455,49 @@ impl Actor {
     }
 
     fn reapply_policy(&mut self) {
-        let Some(policy) = self.applied_policy.take() else {
+        let Some(tunnel) = self.applied_policy.take() else {
             return;
         };
         tracing::info!("re-applying killswitch after network change");
-        if let Err(error) = self.send_rules(&policy, false) {
+        if let Err(error) = self.send_rules(&tunnel, false) {
             tracing::warn!(%error, "failed to re-apply killswitch after network change");
         }
-        self.applied_policy = Some(policy);
+        self.applied_policy = Some(tunnel);
+    }
+
+    fn set_lan_lockdown(&mut self, lan_lockdown: bool) {
+        if self.lan_lockdown == lan_lockdown {
+            return;
+        }
+        self.lan_lockdown = lan_lockdown;
+        if let Some(tunnel) = self.applied_policy.take() {
+            if let Err(error) = self.send_rules(&tunnel, false) {
+                tracing::warn!(%error, lan_lockdown, "failed to apply the LAN lockdown change");
+            }
+            self.applied_policy = Some(tunnel);
+        }
+        if self.router.is_some() {
+            tracing::info!(
+                lan_lockdown,
+                "LAN lockdown changed - reconnecting to rebuild the routes"
+            );
+            // Never wait on root here: root may be waiting on this actor; a pending reconnect rebuilds the routes too.
+            let _ = self.reconnect_tx.try_send(());
+        }
     }
 
     #[cfg(target_os = "linux")]
-    fn send_rules(&mut self, policy: &AppliedPolicy, first_arm: bool) -> Result<(), killswitch::Error> {
+    fn send_rules(&mut self, tunnel: &TunnelAccess, first_arm: bool) -> Result<(), killswitch::Error> {
         if first_arm {
-            return self.firewall.apply_policy(&policy.tunnel, policy.lan_lockdown);
+            return self.firewall.apply_policy(tunnel, self.lan_lockdown);
         }
-        self.firewall.reapply_policy(&policy.tunnel, policy.lan_lockdown)
+        self.firewall.reapply_policy(tunnel, self.lan_lockdown)
     }
 
     #[cfg(target_os = "macos")]
-    fn send_rules(&mut self, policy: &AppliedPolicy, first_arm: bool) -> Result<(), killswitch::Error> {
+    fn send_rules(&mut self, tunnel: &TunnelAccess, first_arm: bool) -> Result<(), killswitch::Error> {
         if first_arm {
-            return self
-                .firewall
-                .apply_policy(&policy.tunnel, self.worker_gid, policy.lan_lockdown);
+            return self.firewall.apply_policy(tunnel, self.worker_gid, self.lan_lockdown);
         }
         let worker_remotes: Vec<std::net::IpAddr> = self
             .setup_remotes
@@ -471,7 +506,7 @@ impl Actor {
             .map(|ip| std::net::IpAddr::V4(*ip))
             .collect();
         self.firewall
-            .reapply_policy(&policy.tunnel, self.worker_gid, policy.lan_lockdown, &worker_remotes)
+            .reapply_policy(tunnel, self.worker_gid, self.lan_lockdown, &worker_remotes)
     }
 
     async fn teardown(&mut self, firewall: ExitFirewall) {
@@ -492,24 +527,22 @@ pub fn start(
     cancel: CancellationToken,
     reconnect_tx: mpsc::Sender<()>,
     kept_recovery_state: Option<bool>,
+    lan_lockdown: bool,
     #[cfg(target_os = "macos")] worker_gid: u32,
 ) -> Result<(mpsc::Sender<Msg>, tokio::task::JoinHandle<()>), String> {
     let actor = Actor::new(
         kept_recovery_state,
+        lan_lockdown,
+        reconnect_tx,
         #[cfg(target_os = "macos")]
         worker_gid,
     )?;
     let (sender, receiver) = mpsc::channel(32);
-    let handle = tokio::spawn(run(actor, receiver, cancel, reconnect_tx));
+    let handle = tokio::spawn(run(actor, receiver, cancel));
     Ok((sender, handle))
 }
 
-async fn run(
-    mut actor: Actor,
-    mut receiver: mpsc::Receiver<Msg>,
-    cancel: CancellationToken,
-    reconnect_tx: mpsc::Sender<()>,
-) {
+async fn run(mut actor: Actor, mut receiver: mpsc::Receiver<Msg>, cancel: CancellationToken) {
     tracing::info!("routing actor started");
 
     let (network_tx, mut network_rx) = mpsc::unbounded_channel::<NetworkEvent>();
@@ -593,7 +626,7 @@ async fn run(
                 burst_affects_firewall = false;
                 if actor.should_reconnect(removed_link.take()).await {
                     tracing::info!("network changed — notifying daemon to reconnect");
-                    let _ = reconnect_tx.send(()).await;
+                    let _ = actor.reconnect_tx.send(()).await;
                 } else {
                     tracing::debug!("network event burst, no reconnect needed");
                 }

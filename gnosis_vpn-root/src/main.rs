@@ -34,7 +34,8 @@ use gnosis_vpn_lib::worker_identity;
 use gnosis_vpn_lib::{dirs, hopr, logging, ping, socket};
 
 use killswitch_policy::{
-    Markers, PersistedKillswitch, Secured, StartupPlan, StopOutcome, StopSignal, SystemState, WorkerExitAction,
+    LockdownEffect, Markers, PersistedKillswitch, Secured, StartupPlan, StopOutcome, StopSignal, SystemState,
+    WorkerExitAction,
 };
 use routing_actor::ExitFirewall;
 
@@ -574,6 +575,7 @@ async fn daemon(args: cli::Cli) -> Result<(), exitcode::ExitCode> {
         tracing::error!(%error, "persisted killswitch state is unreadable - staying blocked until Disconnect");
     }
     let startup_plan = killswitch_policy::startup_plan(&loaded);
+    let lan_lockdown = killswitch_policy::lan_lockdown_in_force(&loaded);
     let persisted = loaded.ok().flatten().unwrap_or_default();
     let leftover_killswitch = match startup_plan {
         StartupPlan::Reset => routing::sweep::LeftoverKillswitch::Reset,
@@ -622,6 +624,7 @@ async fn daemon(args: cli::Cli) -> Result<(), exitcode::ExitCode> {
         cancel_routing_actor.clone(),
         reconnect_tx,
         kept_recovery_state,
+        lan_lockdown,
         #[cfg(target_os = "macos")]
         worker_gid,
     )
@@ -884,8 +887,8 @@ async fn main() {
     let args = match cli::parse() {
         cli::Invocation::Service(args) => *args,
         #[cfg(target_os = "linux")]
-        cli::Invocation::EarlyBootBlock(args) => {
-            if let Err(code) = early_boot_block(&args.config_path).await {
+        cli::Invocation::EarlyBootBlock => {
+            if let Err(code) = early_boot_block().await {
                 process::exit(code);
             }
             return;
@@ -904,7 +907,7 @@ async fn main() {
 
 /// Runs before `network-pre.target`: no socket, no worker; the service start takes the table over.
 #[cfg(target_os = "linux")]
-async fn early_boot_block(config_path: &Path) -> Result<(), exitcode::ExitCode> {
+async fn early_boot_block() -> Result<(), exitcode::ExitCode> {
     logging::setup_stdout();
     let loaded = killswitch_policy::load_at(&killswitch_policy::state_dir());
     if let Err(error) = &loaded {
@@ -914,14 +917,7 @@ async fn early_boot_block(config_path: &Path) -> Result<(), exitcode::ExitCode> 
         tracing::info!("killswitch not secured - leaving the firewall alone");
         return Ok(());
     }
-    // An unreadable config must not open the LAN.
-    let lan_lockdown = match config::read(config_path).await {
-        Ok(config) => config.connection.lan_lockdown,
-        Err(error) => {
-            tracing::error!(?error, "unable to read configuration - blocking the LAN too");
-            true
-        }
-    };
+    let lan_lockdown = killswitch_policy::lan_lockdown_in_force(&loaded);
     let mut firewall = gnosis_vpn_lib::killswitch::Firewall::new().map_err(|error| {
         tracing::error!(%error, "failed to open the firewall for the early-boot block");
         exitcode::OSERR
@@ -1221,7 +1217,7 @@ impl DaemonState {
         let mut status = self
             .effective_config()
             .offline_status(run_mode, self.target_dest_id.as_deref());
-        status.killswitch.policy = self.policy.clone();
+        status.killswitch = self.killswitch_status();
         Response::Status(Box::new(status))
     }
 
@@ -1333,7 +1329,9 @@ impl DaemonState {
             },
 
             RootCommand::SetMode(mode) => Ok(Response::SetMode(self.set_mode(mode).await)),
-            RootCommand::SetKillswitch { .. } => Ok(Response::SetKillswitch(self.persisted.settings.reported())),
+            RootCommand::SetKillswitch { lockdown, lan_lockdown } => Ok(Response::SetKillswitch(
+                self.set_killswitch(lockdown, lan_lockdown).await,
+            )),
 
             RootCommand::TrafficInterfaces => Ok(Response::TrafficInterfaces(self.traffic.interfaces())),
             RootCommand::TrafficStart(request) => {
@@ -1375,7 +1373,7 @@ impl DaemonState {
     async fn incoming_worker_response(&mut self, id: u64, mut resp: Response) -> Result<(), exitcode::ExitCode> {
         tracing::debug!(?resp, "received worker response");
         if let Response::Status(status) = &mut resp {
-            status.killswitch.policy = self.policy.clone();
+            status.killswitch = self.killswitch_status();
         }
         // Only an accepted connect sets the target, and as the connect id, not the typed token.
         if let Response::Connect(
@@ -1411,21 +1409,25 @@ impl DaemonState {
         Ok(())
     }
 
-    async fn apply_killswitch(&mut self, tunnel: TunnelAccess) -> Result<(), String> {
-        let tunnel_policy = tunnel.clone();
+    async fn send_policy(&self, tunnel: TunnelAccess) -> Result<(), String> {
         let (reply_tx, reply_rx) = oneshot::channel();
         let _ = self
             .routing_actor_sender
             .send(routing_actor::Msg::ApplyPolicy {
                 tunnel,
-                lan_lockdown: self.config.connection.lan_lockdown,
                 reply: reply_tx,
             })
             .await;
-        let res = match reply_rx.await {
+        match reply_rx.await {
             Ok(res) => res,
             Err(_) => Err("killswitch actor dropped reply channel".to_string()),
-        };
+        }
+    }
+
+    /// What the worker's tunnel steps arm; the owner becomes the holder.
+    async fn apply_killswitch(&mut self, tunnel: TunnelAccess) -> Result<(), String> {
+        let tunnel_policy = tunnel.clone();
+        let res = self.send_policy(tunnel).await;
         if res.is_ok() {
             self.killswitch_holder = self.worker_owner.as_ref().map(|owner| owner.uid);
             self.policy = match tunnel_policy {
@@ -1440,17 +1442,83 @@ impl DaemonState {
         res
     }
 
-    /// Lifting: what Disconnect and StopClient do, and what a lifting service stop persists.
+    /// Lifting: what Disconnect and StopClient do; lockdown lowers only to Blocked.
     async fn disable_killswitch(&mut self) {
-        self.killswitch_armed = false;
         self.killswitch_holder = None;
-        self.policy = ipc::Policy::Off;
         self.respawn_pending = false;
         self.set_secured(None);
+        match killswitch_policy::policy_after_lift(&self.persisted.settings) {
+            ipc::Policy::Blocked { reason } => self.block(reason).await,
+            _ => self.lift_to_off().await,
+        }
+    }
+
+    /// Closed rules that no worker asked for, so no holder: lockdown, or a block kept for a reconnect.
+    async fn block(&mut self, reason: ipc::BlockReason) {
+        if let Err(error) = self.send_policy(TunnelAccess::Closed).await {
+            tracing::error!(%error, ?reason, "failed to apply the block");
+        }
+        self.killswitch_armed = true;
+        self.policy = ipc::Policy::Blocked { reason };
+    }
+
+    async fn lift_to_off(&mut self) {
+        self.killswitch_armed = false;
+        self.policy = ipc::Policy::Off;
         let _ = self
             .routing_actor_sender
             .send(routing_actor::Msg::DisableKillswitch)
             .await;
+    }
+
+    fn killswitch_status(&self) -> ipc::KillswitchStatus {
+        ipc::KillswitchStatus {
+            policy: self.policy.clone(),
+            settings: self.persisted.settings.reported(),
+        }
+    }
+
+    /// Persisted before it takes effect: a setting the next start would not see is not in force.
+    async fn set_killswitch(&mut self, lockdown: Option<bool>, lan_lockdown: Option<bool>) -> ipc::KillswitchSettings {
+        let settings = self.persisted.settings.changed(lockdown, lan_lockdown);
+        if settings == self.persisted.settings {
+            return settings.reported();
+        }
+        let state_unreadable = self.policy
+            == ipc::Policy::Blocked {
+                reason: ipc::BlockReason::StateUnreadable,
+            };
+        // Rewriting the file would end the block at the next start; only Disconnect may replace it.
+        if state_unreadable {
+            tracing::warn!("refusing a killswitch settings change while the persisted state is unreadable");
+            return self.persisted.settings.reported();
+        }
+        let changed = PersistedKillswitch {
+            settings,
+            ..self.persisted.clone()
+        };
+        if let Err(error) = killswitch_policy::store_at(&self.state_dir, &changed) {
+            tracing::error!(%error, "failed to persist killswitch settings - keeping the previous ones");
+            return self.persisted.settings.reported();
+        }
+        self.persisted = changed;
+        tracing::info!(
+            lockdown = settings.lockdown,
+            lan_lockdown = settings.lan_lockdown,
+            "killswitch settings changed"
+        );
+        let _ = self
+            .routing_actor_sender
+            .send(routing_actor::Msg::SetLanLockdown {
+                lan_lockdown: settings.lan_lockdown,
+            })
+            .await;
+        match killswitch_policy::lockdown_effect(&self.policy, settings.lockdown) {
+            LockdownEffect::Block => self.block(ipc::BlockReason::Lockdown).await,
+            LockdownEffect::Lift => self.lift_to_off().await,
+            LockdownEffect::Keep => {}
+        }
+        settings.reported()
     }
 
     async fn incoming_worker_request(&mut self, request: RequestToRoot) -> Result<(), exitcode::ExitCode> {
@@ -1703,11 +1771,7 @@ impl DaemonState {
             resume = resume.is_some(),
             "keeping the killswitch from the previous run"
         );
-        if let Err(error) = self.apply_killswitch(TunnelAccess::Closed).await {
-            tracing::error!(%error, "failed to apply the startup block");
-        }
-        self.killswitch_armed = true;
-        self.policy = ipc::Policy::Blocked { reason };
+        self.block(reason).await;
         let Some(secured) = resume else {
             return;
         };
@@ -1758,9 +1822,7 @@ impl DaemonState {
             }
             StopOutcome::LiftToBlocked => {
                 self.set_secured(None);
-                if let Err(error) = self.apply_killswitch(TunnelAccess::Closed).await {
-                    tracing::error!(%error, "failed to block on exit");
-                }
+                self.block(ipc::BlockReason::Lockdown).await;
                 ExitFirewall::Keep
             }
         };

@@ -21,7 +21,6 @@ pub struct Options {
     pub surb_balancing: SurbBalancing,
     pub pix: PixOptions,
     pub health_check_intervals: HealthCheckIntervals,
-    pub lan_lockdown: bool,
     /// Whether announced peer addresses that are private/local IPs (loopback, RFC1918,
     /// link-local) are probed/trusted rather than filtered out. Defaults to false since a
     /// real exit node announcing a private IP is almost certainly misconfigured or spoofed;
