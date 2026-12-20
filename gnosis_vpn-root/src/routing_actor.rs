@@ -57,6 +57,16 @@ pub enum Msg {
     UpdatePeerIps {
         peer_ips: Vec<Ipv4Addr>,
     },
+    /// Tear down routing and stop; the firewall stays up when root keeps the block.
+    Stop {
+        firewall: ExitFirewall,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExitFirewall {
+    Keep,
+    Reset,
 }
 
 /// Returned by `Actor::handle` to tell `run` whether to start or stop the device monitor.
@@ -120,9 +130,11 @@ fn can_reuse(last_setup: Option<&SetupRequest>, request: &SetupRequest, wan_chan
 }
 
 impl Actor {
-    fn new() -> Result<Self, String> {
+    fn new(kept_recovery_state: Option<bool>) -> Result<Self, String> {
+        let mut firewall = Firewall::new().map_err(|e| e.to_string())?;
+        firewall.adopt_recovery_state(kept_recovery_state);
         Ok(Actor {
-            firewall: Firewall::new().map_err(|e| e.to_string())?,
+            firewall,
             router: None,
             applied_policy: None,
             peer_ip_last_seen: std::collections::HashMap::new(),
@@ -185,6 +197,8 @@ impl Actor {
                 self.update_peer_ips(peer_ips).await;
                 None
             }
+            // `run` intercepts it.
+            Msg::Stop { .. } => None,
         }
     }
 
@@ -452,8 +466,12 @@ impl Actor {
         }
     }
 
-    async fn teardown(&mut self) {
+    async fn teardown(&mut self, firewall: ExitFirewall) {
         self.teardown_routing().await;
+        if firewall == ExitFirewall::Keep {
+            tracing::info!("keeping the killswitch past this root");
+            return;
+        }
         if let Err(error) = self.firewall.reset_policy() {
             tracing::warn!(?error, "failed to reset killswitch policy on shutdown");
         } else {
@@ -465,8 +483,9 @@ impl Actor {
 pub fn start(
     cancel: CancellationToken,
     reconnect_tx: mpsc::Sender<()>,
+    kept_recovery_state: Option<bool>,
 ) -> Result<(mpsc::Sender<Msg>, tokio::task::JoinHandle<()>), String> {
-    let actor = Actor::new()?;
+    let actor = Actor::new(kept_recovery_state)?;
     let (sender, receiver) = mpsc::channel(32);
     let handle = tokio::spawn(run(actor, receiver, cancel, reconnect_tx));
     Ok((sender, handle))
@@ -489,6 +508,8 @@ async fn run(
     let mut debounce_started: Option<time::Instant> = None;
     let mut removed_link: Option<String> = None;
     let mut burst_affects_firewall = false;
+    // Without a Stop root ended unexpectedly; lifting needs positive evidence.
+    let mut exit_firewall = ExitFirewall::Keep;
 
     loop {
         tokio::select! {
@@ -498,6 +519,11 @@ async fn run(
             }
             msg = receiver.recv() => {
                 match msg {
+                    Some(Msg::Stop { firewall }) => {
+                        tracing::info!(?firewall, "routing actor stopping");
+                        exit_firewall = firewall;
+                        break;
+                    }
                     Some(msg) => {
                         match actor.handle(msg).await {
                             Some(MonitorAction::Start) => {
@@ -565,7 +591,7 @@ async fn run(
     if let Some(c) = monitor_cancel.take() {
         c.cancel();
     }
-    actor.teardown().await;
+    actor.teardown(exit_firewall).await;
 }
 
 fn log_network_event(event: &NetworkEvent) {

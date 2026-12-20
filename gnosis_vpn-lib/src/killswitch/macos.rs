@@ -74,6 +74,13 @@ impl Firewall {
         Ok(self.pf_was_enabled)
     }
 
+    /// Take over PF's original enablement from a previous process whose policy is kept, so a later lift restores it.
+    pub fn adopt_recovery_state(&mut self, was_enabled: Option<bool>) {
+        if self.pf_was_enabled.is_none() {
+            self.pf_was_enabled = was_enabled;
+        }
+    }
+
     /// Apply killswitch policy: block everything except `allowed_ips` and infrastructure.
     /// When `lan_lockdown` is false, private LAN ranges are also let through.
     pub fn apply_policy(

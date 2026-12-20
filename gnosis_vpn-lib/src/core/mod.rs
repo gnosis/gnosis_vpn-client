@@ -3527,6 +3527,8 @@ impl Core {
             mode: self.config.mode,
             bootstrap_available: self.config.bootstrap.is_some(),
             other_vpns: self.other_vpns.clone(),
+            // Root fills in the policy it holds.
+            killswitch: ipc::KillswitchStatus::default(),
         }
     }
 

@@ -60,7 +60,13 @@ pnet_datalink = "~0.35.0"
 rand = "~0.10.3"
 reqwest = { version = "~0.13.5", features = ["blocking", "json"] }
 rtnetlink = "~0.24.0"
-rustix = { version = "~1.1.5", features = ["fs", "net", "pipe", "stdio"] }
+rustix = { version = "~1.1.5", features = [
+  "fs",
+  "net",
+  "pipe",
+  "process",
+  "stdio",
+] }
 semver = { version = "~1.0.28", features = ["serde"] }
 serde = { version = "~1.0.229", features = ["derive"] }
 serde-saphyr = "~2.1.0"

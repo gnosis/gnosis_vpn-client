@@ -46,7 +46,7 @@ fn a_request_travels_in_a_versioned_envelope() {
     };
     round_trips(
         &envelope,
-        json!({"protocol": 11, "request": {"type": "connect", "destination": "berlin"}}),
+        json!({"protocol": 12, "request": {"type": "connect", "destination": "berlin"}}),
     );
 }
 
@@ -282,7 +282,8 @@ fn status_carries_the_pix_price() {
     let json = json!({"run_mode": {"type": "not_running"}, "destinations": [], "target": null,
         "connection": {"type": "disconnected"}, "disconnecting": [], "probes": [], "pix_chunk_bytes": null,
         "pix_price_per_byte": "9", "recent": [], "mode": {"type": "normal"},
-        "bootstrap_available": false, "other_vpns": ["tailscale0"]});
+        "bootstrap_available": false, "other_vpns": ["tailscale0"],
+        "killswitch": {"policy": {"type": "off"}}});
     let parsed: Status = serde_json::from_value(json.clone()).expect("parse");
     assert_eq!(parsed.pix_price_per_byte, Balance::from_wei(9));
     assert_eq!(serde_json::to_value(&parsed).expect("serialize"), json);
@@ -728,5 +729,27 @@ fn connect_issue_prints_kind_count_reason_and_cause() {
     assert_eq!(
         issue(ConnectIssueKind::ExitUnreachable, "no route to peer").to_string(),
         "exit unreachable (2x): no route to peer"
+    );
+}
+
+#[test]
+fn the_killswitch_policy_is_a_tagged_state() {
+    round_trips(&Policy::Off, json!({"type": "off"}));
+    round_trips(&Policy::Connected, json!({"type": "connected"}));
+    round_trips(
+        &Policy::Blocked {
+            reason: BlockReason::Reconnecting,
+        },
+        json!({"type": "blocked", "reason": {"type": "reconnecting"}}),
+    );
+    round_trips(
+        &KillswitchStatus {
+            policy: Policy::Blocked {
+                reason: BlockReason::WorkerFailed {
+                    error: "exit code 73".to_string(),
+                },
+            },
+        },
+        json!({"policy": {"type": "blocked", "reason": {"type": "worker_failed", "error": "exit code 73"}}}),
     );
 }

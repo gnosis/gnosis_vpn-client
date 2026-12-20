@@ -105,6 +105,7 @@ fn respond(request: Request, run_mode: RunMode) -> Response {
             mode: Mode::Normal,
             bootstrap_available: false,
             other_vpns: vec![],
+            killswitch: KillswitchStatus::default(),
         })),
         Request::NerdStats => Response::NerdStats(Box::new(NerdStats::NoInfo {
             tickets: TicketStatsStatus::Waiting,

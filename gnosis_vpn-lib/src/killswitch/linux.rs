@@ -88,6 +88,9 @@ impl Firewall {
         Ok(None)
     }
 
+    /// Take over recovery state a previous process recorded for a policy that is kept.
+    pub fn adopt_recovery_state(&mut self, _was_enabled: Option<bool>) {}
+
     /// Apply killswitch policy: block everything except `allowed_ips` and infrastructure.
     /// When `lan_lockdown` is false, private LAN ranges are also let through.
     pub fn apply_policy(

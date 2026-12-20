@@ -13,7 +13,7 @@ use crate::values::{
 };
 
 /// Bumped on every incompatible wire change; the service refuses requests of any other version.
-pub const PROTOCOL_VERSION: u32 = 11;
+pub const PROTOCOL_VERSION: u32 = 12;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Envelope {
@@ -151,6 +151,42 @@ pub struct Status {
     pub bootstrap_available: bool,
     /// Another VPN's up tunnels, checked only before a first connect; Connect is refused while any is listed.
     pub other_vpns: Vec<String>,
+    /// Root is its only writer; a worker's own value is overwritten.
+    pub killswitch: KillswitchStatus,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KillswitchStatus {
+    pub policy: Policy,
+}
+
+/// The firewall policy root holds.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Policy {
+    #[default]
+    Off,
+    /// Nothing but the worker gets out.
+    Blocked {
+        reason: BlockReason,
+    },
+    /// The tunnel is being built; only its gateway passes.
+    Connecting,
+    Connected,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum BlockReason {
+    Lockdown,
+    /// A connect is still in force while no worker serves it yet.
+    Reconnecting,
+    /// The worker cannot run for its owner; only Disconnect or a new start client helps.
+    WorkerFailed {
+        error: String,
+    },
+    /// Root's persisted killswitch state cannot be trusted; Disconnect lifts and rewrites it.
+    StateUnreadable,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
