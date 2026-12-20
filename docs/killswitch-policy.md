@@ -5,7 +5,7 @@ exemption by identity instead of by IP (C2), lockdown and LAN lockdown (C3), and
 the tunnel (C4). Root owns the policy and persists it. The worker only asks for tunnel steps. The
 app renders `Status.killswitch`.
 
-Status: target design, not yet implemented. Code links are pinned to
+Status: C1 implemented on GNO-1444, C2–C4 are target design. Code links are pinned to
 [`9c5464d1`](https://github.com/gnosis/gnosis_vpn-client/tree/9c5464d1fc73c6c08ece8ed67cc8ecff93e810b8).
 
 ## Policy states
@@ -74,13 +74,14 @@ struct Secured {
 struct KillswitchSettings { lockdown: bool, lan_lockdown: bool, allow_tailnet: bool }
 ```
 
-- **Written** on an accepted connect, a target or mode change, Disconnect and every settings change.
+- **Written** on an accepted connect, every lift and every settings change. A mode switch keeps the
+  last accepted target until the next connect or Disconnect.
   Temp file in the same dir, `fsync`, `rename`, `fsync` the dir: it must survive power loss.
 - **`secured` cleared** by Disconnect, a user stop and uninstall. Settings stay.
 - **File deleted** only by a purge uninstall.
 - **Trust:** root ignores the file unless it is root-owned, 0600, in a root-owned dir.
 - **Unreadable or untrusted file:** Blocked, no worker, `Status` names the reason. Disconnect lifts
-  and rewrites it.
+  and rewrites it; any other stop but uninstall keeps the block.
 - `mode` is new state: today it is not persisted
   ([`main.rs#L81-L82`](https://github.com/gnosis/gnosis_vpn-client/blob/9c5464d1fc73c6c08ece8ed67cc8ecff93e810b8/gnosis_vpn-root/src/main.rs#L81-L82)).
 - **Settings source:** `lockdown`, `lan_lockdown` and `allow_tailnet` live only in this file and
@@ -178,13 +179,16 @@ Replaces the unconditional reset in
 The worker dies with root on both OSes (systemd kills the cgroup; on macOS the worker exits on
 control-socket EOF), so step 5 runs after every root crash.
 
-- **Worker exit while secured:** today a failed exit forgets owner and target
-  ([`main.rs#L1420-L1428`](https://github.com/gnosis/gnosis_vpn-client/blob/9c5464d1fc73c6c08ece8ed67cc8ecff93e810b8/gnosis_vpn-root/src/main.rs#L1420-L1428)).
-  New rule: stay Blocked and respawn. If the respawned worker exits before its core is up, stop
-  respawning, stay Blocked and show `WorkerFailed` in `Status`. No backoff tuning.
-- **Owner home not available** (locked encrypted home at boot): the worker exits before its core is
-  up, so root stays Blocked. The owner's app sends `StartClient` at login and root spawns with the
-  persisted target. Measured with an fscrypt home on Linux: the identity is untouched.
+- **Worker exit while secured:** decided by the worker's exit code, never by a message from it.
+  - A sysexits code a respawn cannot fix (64 usage, 73 locked home or identity dir, 77 identity check,
+    78 config): stay Blocked with owner and target, show `WorkerFailed` in `Status`, no retry. A
+    failed spawn counts the same.
+  - Any other code or a signal: Blocked, then respawn after a backon backoff (1 s doubling to 30 s,
+    no limit). Reaching `Connected` resets it.
+  - A clean exit without a stop request respawns at once, as before.
+- **Owner home not available** (locked encrypted home at boot): the worker exits with 73, so root
+  stays Blocked. The owner's app sends `StartClient` at login and root spawns with the persisted
+  target. Measured with an fscrypt home on Linux: the identity is untouched.
 
 ### Early-boot blocking
 
@@ -411,11 +415,11 @@ SetKillswitch(KillswitchSettings),
 
 // Status
 pub killswitch: KillswitchStatus,
-pub struct KillswitchStatus { pub policy: Policy, pub settings: KillswitchSettings }
+pub struct KillswitchStatus { pub policy: Policy, pub settings: KillswitchSettings } // C3 adds settings
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Policy { Off, Blocked { reason: BlockReason }, Connecting, Connected }
 #[serde(tag = "type", rename_all = "snake_case")]
-pub enum BlockReason { Lockdown, Reconnecting, WorkerFailed, StateUnreadable }
+pub enum BlockReason { Lockdown, Reconnecting, WorkerFailed { error: String }, StateUnreadable }
 ```
 
 - Root is the only writer of `Status.killswitch`: on every Status it forwards
@@ -424,36 +428,36 @@ pub enum BlockReason { Lockdown, Reconnecting, WorkerFailed, StateUnreadable }
   ([`status_response_offline`](https://github.com/gnosis/gnosis_vpn-client/blob/9c5464d1fc73c6c08ece8ed67cc8ecff93e810b8/gnosis_vpn-root/src/main.rs#L1063)).
 - The owner gate is today's
   [`gate`](https://github.com/gnosis/gnosis_vpn-client/blob/9c5464d1fc73c6c08ece8ed67cc8ecff93e810b8/gnosis_vpn-root/src/main.rs#L731).
-- C1 needs `Policy`, so Blocked / Reconnecting shows after a crash. C3 adds the request. C4 adds
-  `allow_tailnet`.
+- C1 adds `Policy` with protocol 12, so Blocked / Reconnecting shows after a crash. C3 adds the
+  request and `settings`. C4 adds `allow_tailnet`.
 - ctl: `gnosis_vpn-ctl killswitch [--lockdown on|off] [--lan-lockdown on|off] [--allow-tailnet on|off]`.
 
 ## C1 spec
 
 Acceptance list for GNO-1444. Unit tests live in `gnosis_vpn-root/src/killswitch_policy.rs`; items
-marked VM need root and are checked in a test round.
+marked VM or officemac need root and are checked in a test round.
 
 **Persisted root state** (see [Persisted root state](#persisted-root-state))
 
-- [ ] `killswitch.json` holds `secured` (owner uid, target, mode) and the reserved settings, and
+- [x] `killswitch.json` holds `secured` (owner uid, target, mode) and the reserved settings, and
       round-trips. `persisted_state_round_trips`
 - [ ] Written 0600 via temp file and rename. `persisted_state_is_written_owner_only`; fsync: VM
-- [ ] Missing file means nothing persisted. `missing_state_file_reads_as_nothing_persisted`
-- [ ] A loose-mode or unparseable file is unreadable, never "nothing persisted".
+- [x] Missing file means nothing persisted. `missing_state_file_reads_as_nothing_persisted`
+- [x] A loose-mode or unparseable file is unreadable, never "nothing persisted".
       `group_readable_state_file_is_untrusted`, `garbage_state_file_is_unreadable_not_absent`
-- [ ] Written on an accepted connect, a target or mode change and every lift; replaces the in-memory
+- [ ] Written on an accepted connect and every lift; replaces the in-memory
       `mode` at [`main.rs#L81-L82`](https://github.com/gnosis/gnosis_vpn-client/blob/9c5464d1fc73c6c08ece8ed67cc8ecff93e810b8/gnosis_vpn-root/src/main.rs#L81-L82). VM
 
 **Startup** (see [Startup](#startup)); replaces the unconditional reset in
 [`startup_sweep`](https://github.com/gnosis/gnosis_vpn-client/blob/9c5464d1fc73c6c08ece8ed67cc8ecff93e810b8/gnosis_vpn-root/src/routing/sweep.rs#L91-L103), called at
 [`main.rs#L520`](https://github.com/gnosis/gnosis_vpn-client/blob/9c5464d1fc73c6c08ece8ed67cc8ecff93e810b8/gnosis_vpn-root/src/main.rs#L520)
 
-- [ ] Secured: Blocked first, then respawn the persisted owner with target and mode.
+- [x] Secured: Blocked first, then respawn the persisted owner with target and mode.
       `secured_state_blocks_and_resumes_the_owner_target`
-- [ ] Lockdown without a target: Blocked, no worker. `lockdown_without_a_target_blocks_without_a_worker`
-- [ ] Unreadable state: Blocked, no worker. `unreadable_state_blocks_without_a_worker`
-- [ ] Otherwise reset leftovers as today. `nothing_persisted_resets_leftovers`
-- [ ] Both installer markers are deleted at start. `markers_are_consumed_at_start`
+- [x] Lockdown without a target: Blocked, no worker. `lockdown_without_a_target_blocks_without_a_worker`
+- [x] Unreadable state: Blocked, no worker. `unreadable_state_blocks_without_a_worker`
+- [x] Otherwise reset leftovers as today. `nothing_persisted_resets_leftovers`
+- [x] Both installer markers are deleted at start. `markers_are_consumed_at_start`
 - [ ] Routing leftovers are still swept while Blocked; the teardown record
       ([`sweep.rs#L64-L66`](https://github.com/gnosis/gnosis_vpn-client/blob/9c5464d1fc73c6c08ece8ed67cc8ecff93e810b8/gnosis_vpn-root/src/routing/sweep.rs#L64-L66)) stays on tmpfs. VM
 
@@ -461,17 +465,17 @@ marked VM need root and are checked in a test round.
 [`routing_actor.rs#L455-L462`](https://github.com/gnosis/gnosis_vpn-client/blob/9c5464d1fc73c6c08ece8ed67cc8ecff93e810b8/gnosis_vpn-root/src/routing_actor.rs#L455-L462), reached via
 [`main.rs#L600`](https://github.com/gnosis/gnosis_vpn-client/blob/9c5464d1fc73c6c08ece8ed67cc8ecff93e810b8/gnosis_vpn-root/src/main.rs#L600)
 
-- [ ] User stop lifts to Off. `user_stop_lifts_to_off`
-- [ ] User stop under lockdown clears `secured` and stays Blocked. `user_stop_under_lockdown_lifts_to_blocked`
-- [ ] Reboot or poweroff keeps. `reboot_keeps_the_block`, `lockdown_without_a_target_stays_blocked_on_reboot`
-- [ ] SIGUSR1 keeps; root registers it next to INT, TERM, HUP
+- [x] User stop lifts to Off. `user_stop_lifts_to_off`
+- [x] User stop under lockdown clears `secured` and stays Blocked. `user_stop_under_lockdown_lifts_to_blocked`
+- [x] Reboot or poweroff keeps. `reboot_keeps_the_block`, `lockdown_without_a_target_stays_blocked_on_reboot`
+- [x] SIGUSR1 keeps; root registers it next to INT, TERM, HUP
       ([`signal_channel`](https://github.com/gnosis/gnosis_vpn-client/blob/9c5464d1fc73c6c08ece8ed67cc8ecff93e810b8/gnosis_vpn-root/src/main.rs#L168)). `service_restart_keeps_the_block`
-- [ ] Upgrade marker keeps. `upgrade_marker_keeps_the_block_on_a_running_system`, `upgrade_marker_is_seen`
-- [ ] Uninstall marker lifts to Off over lockdown and reboot.
+- [x] Upgrade marker keeps. `upgrade_marker_keeps_the_block_on_a_running_system`, `upgrade_marker_is_seen`
+- [x] Uninstall marker lifts to Off over lockdown and reboot.
       `uninstall_marker_lifts_to_off_over_lockdown_and_reboot`, `uninstall_marker_is_seen`
-- [ ] A failed or unexpected lookup keeps. `unknown_system_state_keeps_the_block`
-- [ ] Nothing secured, no lockdown: Off. `nothing_secured_and_no_lockdown_stops_to_off`
-- [ ] Linux: `running` and `degraded` read as running, `stopping` as stopping, anything else unknown.
+- [x] A failed or unexpected lookup keeps. `unknown_system_state_keeps_the_block`
+- [x] Nothing secured, no lockdown: Off. `nothing_secured_and_no_lockdown_stops_to_off`
+- [x] Linux: `running` and `degraded` read as running, `stopping` as stopping, anything else unknown.
       `systemctl_*`
 - [ ] macOS: `kern.willshutdown` 1 stopping, 0 running, failure unknown. `willshutdown_*` (macOS only)
 - [ ] Keep tears down routing and DNS but leaves the firewall and `secured`. VM
@@ -483,20 +487,29 @@ marked VM need root and are checked in a test round.
 - [ ] A lift removes our anchors and restores pf enablement as recorded
       ([`reset_policy`](https://github.com/gnosis/gnosis_vpn-client/blob/9c5464d1fc73c6c08ece8ed67cc8ecff93e810b8/gnosis_vpn-lib/src/killswitch/macos.rs#L113-L128)); other anchors in the main
       ruleset stay. A keep changes nothing. officemac
-- [ ] pf enablement is recorded before the first arm after every start, startup Blocked included. officemac
+- [ ] A kept block hands the recorded pf enablement to the next root (`adopt_recovery_state`), so a
+      later lift restores the state from before the first arm. officemac
 
 **Worker exit** (see [Startup](#startup)); today a failed exit forgets owner and target
 ([`main.rs#L1420-L1428`](https://github.com/gnosis/gnosis_vpn-client/blob/9c5464d1fc73c6c08ece8ed67cc8ecff93e810b8/gnosis_vpn-root/src/main.rs#L1420-L1428)), and so does a failed respawn
 ([`respawn_or_forget`](https://github.com/gnosis/gnosis_vpn-client/blob/9c5464d1fc73c6c08ece8ed67cc8ecff93e810b8/gnosis_vpn-root/src/main.rs#L1469-L1477))
 
-- [ ] Secured worker crash with root alive keeps the target and respawns. `secured_worker_crash_respawns`
-- [ ] A secured worker that fails before its core is up, or fails to spawn, stays Blocked with owner and
-      target. `secured_worker_failing_before_its_core_stays_blocked`
-- [ ] Unsecured crash and requested stop forget as today. `unsecured_worker_crash_forgets_its_owner`,
+- [x] Exit codes 64, 73, 77, 78 are permanent; any other code or a signal is a crash.
+      `worker_exit_codes_are_classified`, `a_worker_killed_by_a_signal_crashed`
+- [x] Secured crash with root alive keeps the target and respawns after a backoff.
+      `secured_worker_crash_respawns_after_a_backoff`, `respawn_backoff_grows_from_one_second_to_a_thirty_second_cap`
+- [x] Secured permanent exit or failed spawn stays Blocked with owner and target, `WorkerFailed` in
+      `Status`. `secured_worker_with_a_permanent_exit_stays_blocked`
+- [x] Unsecured crash and requested stop forget as today. `unsecured_worker_crash_forgets_its_owner`,
       `requested_worker_stop_forgets_its_owner_even_when_secured`
 
-**Out of this round:** installer units, plist and maintainer-script markers; the early-boot unit;
-`Policy` in `Status`; C2 identity work.
+**Status**
+
+- [x] Protocol 12; `Status.killswitch.policy` is a tagged enum, written by root only.
+      `the_killswitch_policy_is_a_tagged_state` (ipc), `a_blocked_killswitch_names_its_reason` (ctl)
+
+**Not in this PR:** installer units, plist and maintainer-script markers; the early-boot unit;
+lockdown IPC (C3); C2 identity work. Until C2 lands, a worker respawned under Blocked has no way out.
 
 ## Delivery
 
