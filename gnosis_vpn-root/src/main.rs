@@ -847,7 +847,13 @@ async fn write_pidfile(pid_file: &Option<PathBuf>) -> Result<(), exitcode::ExitC
 /// one for handling worker task orchestration
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 async fn main() {
-    let args = cli::parse();
+    let args = match cli::parse() {
+        cli::Invocation::Service(args) => *args,
+        cli::Invocation::EarlyBootBlock(args) => {
+            early_boot_block(&args.config_path).await;
+            return;
+        }
+    };
 
     match daemon(args).await {
         Ok(_) => (),
@@ -856,6 +862,42 @@ async fn main() {
             tracing::warn!(exit_code = code, "abnormal exit");
             process::exit(code);
         }
+    }
+}
+
+/// Runs before `network-pre.target`: no socket, no worker; the service start takes the table over.
+async fn early_boot_block(config_path: &Path) {
+    logging::setup_stdout();
+    let loaded = killswitch_policy::load_at(&killswitch_policy::state_dir());
+    if let Err(error) = &loaded {
+        tracing::error!(%error, "persisted killswitch state is unreadable - blocking");
+    }
+    if killswitch_policy::early_boot(&loaded) == killswitch_policy::EarlyBoot::LeaveAlone {
+        tracing::info!("killswitch not secured - leaving the firewall alone");
+        return;
+    }
+    // An unreadable config must not open the LAN.
+    let lan_lockdown = match config::read(config_path).await {
+        Ok(config) => config.connection.lan_lockdown,
+        Err(error) => {
+            tracing::error!(?error, "unable to read configuration - blocking the LAN too");
+            true
+        }
+    };
+    let mut firewall = match gnosis_vpn_lib::killswitch::Firewall::new() {
+        Ok(firewall) => firewall,
+        Err(error) => {
+            tracing::error!(%error, "failed to open the firewall for the early-boot block");
+            return;
+        }
+    };
+    match firewall.capture_recovery_state() {
+        Ok(recovery_state) => routing::sweep::record_killswitch(recovery_state),
+        Err(error) => tracing::warn!(%error, "failed to capture firewall recovery state"),
+    }
+    match firewall.apply_policy(&TunnelAccess::Closed, &[], lan_lockdown) {
+        Ok(()) => tracing::info!(lan_lockdown, "applied the early-boot block"),
+        Err(error) => tracing::error!(%error, "failed to apply the early-boot block"),
     }
 }
 

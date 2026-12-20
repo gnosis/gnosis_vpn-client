@@ -67,8 +67,33 @@ pub struct Cli {
     pub allow_experimental: bool,
 }
 
-pub fn parse() -> Cli {
-    Cli::parse()
+/// The early-boot oneshot runs without the service's environment, so it takes only the config path.
+#[derive(Clone, Debug, Parser)]
+pub struct EarlyBootCli {
+    /// Apply the Blocked firewall before the network comes up, then exit
+    #[arg(long, required = true)]
+    pub early_boot_block: bool,
+
+    /// General configuration file
+    #[arg(
+        short,
+        long,
+        env = config::ENV_VAR,
+        default_value = config::DEFAULT_PATH,
+        )]
+    pub config_path: PathBuf,
+}
+
+pub enum Invocation {
+    Service(Box<Cli>),
+    EarlyBootBlock(EarlyBootCli),
+}
+
+pub fn parse() -> Invocation {
+    match EarlyBootCli::try_parse() {
+        Ok(early_boot) => Invocation::EarlyBootBlock(early_boot),
+        Err(_) => Invocation::Service(Box::new(Cli::parse())),
+    }
 }
 
 impl Cli {
@@ -124,6 +149,18 @@ mod tests {
             .find(|arg| arg.get_id() == "cow_api_url")
             .expect("cow_api_url argument");
         assert_eq!(arg.get_default_values(), [hopr::DEFAULT_COW_API_URL]);
+    }
+
+    #[test]
+    fn early_boot_block_needs_no_service_arguments() -> anyhow::Result<()> {
+        let args = EarlyBootCli::try_parse_from(["gnosis_vpn-root", "--early-boot-block"])?;
+        assert!(args.early_boot_block);
+        Ok(())
+    }
+
+    #[test]
+    fn service_arguments_are_not_an_early_boot_block() {
+        assert!(EarlyBootCli::try_parse_from(base_args()).is_err());
     }
 
     /// There is deliberately no fallback Blokli endpoint: a deployment must say which one it talks to.
