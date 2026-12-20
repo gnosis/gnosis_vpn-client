@@ -1333,6 +1333,7 @@ impl DaemonState {
             },
 
             RootCommand::SetMode(mode) => Ok(Response::SetMode(self.set_mode(mode).await)),
+            RootCommand::SetKillswitch { .. } => Ok(Response::SetKillswitch(self.persisted.settings.reported())),
 
             RootCommand::TrafficInterfaces => Ok(Response::TrafficInterfaces(self.traffic.interfaces())),
             RootCommand::TrafficStart(request) => {
@@ -2287,6 +2288,10 @@ mod tests {
                 destination: "x".into(),
             },
             Request::StopClient,
+            Request::SetKillswitch {
+                lockdown: Some(false),
+                lan_lockdown: None,
+            },
             start_client(),
         ] {
             assert_eq!(

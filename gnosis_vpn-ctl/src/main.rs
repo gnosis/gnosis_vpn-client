@@ -369,6 +369,10 @@ fn pretty_print(resp: &Response) {
         Response::SetMode(ipc::SetModeResponse::Unavailable) => {
             eprintln!("Bootstrap mode is not available: the configuration has no [bootstrap] section");
         }
+        Response::SetKillswitch(settings) => {
+            println!("Lockdown: {}", on_off(settings.lockdown));
+            println!("LAN lockdown: {}", on_off(settings.lan_lockdown));
+        }
         // Traffic capture is driven by the desktop app; the ctl never requests it.
         Response::TrafficInterfaces(_)
         | Response::TrafficStart(_)
@@ -524,12 +528,17 @@ fn determine_exitcode(resp: &Response) -> ExitCode {
         Response::Destinations(..) => exitcode::OK,
         Response::SetMode(ipc::SetModeResponse::Switching | ipc::SetModeResponse::Unchanged) => exitcode::OK,
         Response::SetMode(ipc::SetModeResponse::Unavailable) => exitcode::UNAVAILABLE,
+        Response::SetKillswitch(..) => exitcode::OK,
         // See pretty_print: these never answer a ctl command.
         Response::TrafficInterfaces(..)
         | Response::TrafficStart(..)
         | Response::TrafficRead(..)
         | Response::TrafficStop(..) => exitcode::OK,
     }
+}
+
+fn on_off(value: bool) -> &'static str {
+    if value { "on" } else { "off" }
 }
 
 fn format_pix_counters(pix: &ipc::PixCounters) -> String {

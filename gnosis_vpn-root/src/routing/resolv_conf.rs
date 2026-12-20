@@ -51,7 +51,7 @@ pub(super) fn apply(servers: &[&str]) -> Option<Managed> {
             return None;
         }
     };
-    if let Err(e) = write_backup(&original) {
+    if let Err(e) = write_backup(Path::new(BACKUP), &original) {
         tracing::warn!(%e, path = BACKUP, "cannot write resolv.conf backup (continuing)");
         return None;
     }
@@ -70,35 +70,40 @@ pub(super) fn backup_exists() -> bool {
 
 /// Write the backup back and delete it; true when no backup is left, including when there was none.
 pub(super) fn restore_backup() -> bool {
-    let original = match read_optional(BACKUP) {
+    restore_backup_at(Path::new(RESOLV_CONF), Path::new(BACKUP))
+}
+
+fn restore_backup_at(resolv_conf: &Path, backup: &Path) -> bool {
+    let original = match read_optional(backup) {
         Ok(Some(content)) => content,
         Ok(None) => return true,
         Err(e) => {
-            tracing::warn!(%e, path = BACKUP, "cannot read resolv.conf backup (continuing)");
+            tracing::warn!(%e, path = %backup.display(), "cannot read resolv.conf backup (continuing)");
             return false;
         }
     };
-    if let Err(e) = std::fs::write(RESOLV_CONF, original) {
-        tracing::warn!(%e, path = RESOLV_CONF, "cannot restore resolv.conf (continuing)");
+    if let Err(e) = std::fs::write(resolv_conf, original) {
+        tracing::warn!(%e, path = %resolv_conf.display(), "cannot restore resolv.conf (continuing)");
         return false;
     }
-    if let Err(e) = std::fs::remove_file(BACKUP) {
-        tracing::warn!(%e, path = BACKUP, "cannot remove resolv.conf backup (continuing)");
+    if let Err(e) = std::fs::remove_file(backup) {
+        tracing::warn!(%e, path = %backup.display(), "cannot remove resolv.conf backup (continuing)");
         return false;
     }
     true
 }
 
 /// Atomic, so a crash mid-write cannot leave a partial backup for the sweep to restore.
-fn write_backup(content: &str) -> std::io::Result<()> {
-    let tmp = format!("{BACKUP}.tmp");
+fn write_backup(backup: &Path, content: &str) -> std::io::Result<()> {
+    let mut tmp = backup.as_os_str().to_owned();
+    tmp.push(".tmp");
     let mut file = std::fs::File::create(&tmp)?;
     file.write_all(content.as_bytes())?;
     file.sync_all()?;
-    std::fs::rename(&tmp, BACKUP)
+    std::fs::rename(&tmp, backup)
 }
 
-fn read_optional(path: &str) -> std::io::Result<Option<String>> {
+fn read_optional(path: impl AsRef<Path>) -> std::io::Result<Option<String>> {
     match std::fs::read_to_string(path) {
         Ok(content) => Ok(Some(content)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -197,10 +202,14 @@ fn start_watching(servers: Vec<String>) -> Managed {
 }
 
 fn reapply(servers: &[String]) {
-    let current = match read_optional(RESOLV_CONF) {
+    reapply_at(Path::new(RESOLV_CONF), Path::new(BACKUP), servers);
+}
+
+fn reapply_at(resolv_conf: &Path, backup: &Path, servers: &[String]) {
+    let current = match read_optional(resolv_conf) {
         Ok(content) => content.unwrap_or_default(),
         Err(e) => {
-            tracing::warn!(%e, path = RESOLV_CONF, "cannot re-read resolv.conf (continuing)");
+            tracing::warn!(%e, path = %resolv_conf.display(), "cannot re-read resolv.conf (continuing)");
             return;
         }
     };
@@ -210,12 +219,12 @@ fn reapply(servers: &[String]) {
     }
     tracing::info!("resolv.conf was rewritten by another program - re-applying tunnel DNS");
     // The newcomer is what the host wants once we disconnect, so it becomes the backup.
-    if let Err(e) = write_backup(&current) {
-        tracing::warn!(%e, path = BACKUP, "cannot update resolv.conf backup (continuing)");
+    if let Err(e) = write_backup(backup, &current) {
+        tracing::warn!(%e, path = %backup.display(), "cannot update resolv.conf backup (continuing)");
         return;
     }
-    if let Err(e) = std::fs::write(RESOLV_CONF, with_nameservers(&current, servers)) {
-        tracing::warn!(%e, path = RESOLV_CONF, "cannot re-apply resolv.conf (continuing)");
+    if let Err(e) = std::fs::write(resolv_conf, with_nameservers(&current, servers)) {
+        tracing::warn!(%e, path = %resolv_conf.display(), "cannot re-apply resolv.conf (continuing)");
     }
 }
 
@@ -275,5 +284,61 @@ mod tests {
         let content =
             "search lan\n  nameserver 10.0.0.1\nnameserver\t10.0.0.2 # trailing\n#nameserver 10.0.0.3\nnameserverx 1\n";
         assert_eq!(nameservers(content), servers(&["10.0.0.1", "10.0.0.2"]));
+    }
+
+    struct Files {
+        _dir: tempfile::TempDir,
+        resolv_conf: PathBuf,
+        backup: PathBuf,
+    }
+
+    fn files(resolv_conf: &str, backup: &str) -> Files {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let files = Files {
+            resolv_conf: dir.path().join("resolv.conf"),
+            backup: dir.path().join("resolv.conf.gnosisvpn-backup"),
+            _dir: dir,
+        };
+        std::fs::write(&files.resolv_conf, resolv_conf).expect("write resolv.conf");
+        std::fs::write(&files.backup, backup).expect("write backup");
+        files
+    }
+
+    #[test]
+    fn restore_writes_the_backup_back_over_our_file() {
+        let ours = with_nameservers("search lan\n", &servers(&["10.128.0.1"]));
+        let files = files(&ours, "search lan\nnameserver 192.168.1.1\n");
+        assert!(restore_backup_at(&files.resolv_conf, &files.backup));
+        assert_eq!(
+            std::fs::read_to_string(&files.resolv_conf).unwrap(),
+            "search lan\nnameserver 192.168.1.1\n"
+        );
+        assert!(!files.backup.exists());
+    }
+
+    #[test]
+    fn restore_leaves_a_file_another_writer_owns() {
+        let foreign = "# written by another tool\nnameserver 100.100.100.100\n";
+        let files = files(foreign, "nameserver 192.168.1.1\n");
+        assert!(restore_backup_at(&files.resolv_conf, &files.backup));
+        assert_eq!(std::fs::read_to_string(&files.resolv_conf).unwrap(), foreign);
+        assert!(!files.backup.exists());
+    }
+
+    #[test]
+    fn reapply_backs_up_a_foreign_file_without_our_lines() {
+        let tunnel = servers(&["10.128.0.1"]);
+        let foreign =
+            format!("# written by another tool\n{MARKER}\nnameserver 10.128.0.1\nnameserver 100.100.100.100\n");
+        let files = files(&foreign, "nameserver 192.168.1.1\n");
+        reapply_at(&files.resolv_conf, &files.backup, &tunnel);
+        assert_eq!(
+            std::fs::read_to_string(&files.backup).unwrap(),
+            "# written by another tool\nnameserver 100.100.100.100\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&files.resolv_conf).unwrap(),
+            with_nameservers("# written by another tool\n", &tunnel)
+        );
     }
 }

@@ -49,6 +49,10 @@ pub enum RootCommand {
     StartClient(Duration),
     StopClient,
     SetMode(ipc::Mode),
+    SetKillswitch {
+        lockdown: Option<bool>,
+        lan_lockdown: Option<bool>,
+    },
     TrafficInterfaces,
     TrafficStart(ipc::traffic::StartRequest),
     TrafficRead(ipc::traffic::ReadRequest),
@@ -83,6 +87,9 @@ impl From<ipc::Request> for CommandRoute {
             ipc::Request::StartClient { timeout } => CommandRoute::Root(RootCommand::StartClient(timeout)),
             ipc::Request::StopClient => CommandRoute::Root(RootCommand::StopClient),
             ipc::Request::SetMode { mode } => CommandRoute::Root(RootCommand::SetMode(mode)),
+            ipc::Request::SetKillswitch { lockdown, lan_lockdown } => {
+                CommandRoute::Root(RootCommand::SetKillswitch { lockdown, lan_lockdown })
+            }
             ipc::Request::TrafficInterfaces => CommandRoute::Root(RootCommand::TrafficInterfaces),
             ipc::Request::TrafficStart(request) => CommandRoute::Root(RootCommand::TrafficStart(request)),
             ipc::Request::TrafficRead(request) => CommandRoute::Root(RootCommand::TrafficRead(request)),
@@ -390,6 +397,10 @@ mod tests {
             ipc::Request::StopClient,
             ipc::Request::SetMode {
                 mode: ipc::Mode::Bootstrap,
+            },
+            ipc::Request::SetKillswitch {
+                lockdown: Some(true),
+                lan_lockdown: None,
             },
             ipc::Request::TrafficInterfaces,
             ipc::Request::TrafficStop(ipc::traffic::StopRequest { session_id: 1 }),

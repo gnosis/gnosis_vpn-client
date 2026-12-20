@@ -53,6 +53,10 @@ pub(crate) const RFC1918_BYPASS_NETS: &[(&str, u8)] = &[
     ("169.254.0.0", 16), // Link-local (APIPA)
 ];
 
+pub(crate) fn bypass_nets(_lan_lockdown: bool) -> &'static [(&'static str, u8)] {
+    RFC1918_BYPASS_NETS
+}
+
 /// VPN internal subnet that must be routed through the tunnel.
 /// This is more specific than the RFC1918 bypass (10.0.0.0/8),
 /// so it takes precedence and ensures VPN server traffic uses the tunnel.
@@ -106,4 +110,15 @@ pub trait Routing {
     /// Should be a no-op (return Ok) if routing is not yet set up.
     #[cfg(target_os = "macos")]
     async fn remove_peer_bypass_route(&mut self, ip: Ipv4Addr) -> Result<(), Error>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lan_lockdown_installs_no_lan_bypass_routes() {
+        assert!(bypass_nets(true).is_empty());
+        assert_eq!(bypass_nets(false), RFC1918_BYPASS_NETS);
+    }
 }

@@ -112,6 +112,8 @@ struct SetupRequest {
     interface_address: String,
     mtu: u32,
     dns: Option<String>,
+    /// The LAN bypass routes exist only without LAN lockdown.
+    lan_lockdown: bool,
 }
 
 /// Reuse is only sound when the live device matches and the WAN its bypass routes use is unchanged.
@@ -263,6 +265,7 @@ impl Actor {
             interface_address,
             mtu,
             dns,
+            lan_lockdown: false,
         };
         if let Some(reused) = self.reuse_live_device(&request).await {
             return Ok(reused);
@@ -275,6 +278,7 @@ impl Actor {
             interface_address,
             mtu,
             dns,
+            ..
         } = request.clone();
         #[cfg(target_os = "linux")]
         let built = routing::static_router(interface_address, mtu, dns, blokli_ip);
@@ -647,7 +651,18 @@ mod tests {
             interface_address: address.to_string(),
             mtu: 1280,
             dns: Some("10.128.0.1".to_string()),
+            lan_lockdown: false,
         }
+    }
+
+    #[test]
+    fn a_lan_lockdown_change_rebuilds_the_device() {
+        let live = request("10.128.0.5/32");
+        let locked = SetupRequest {
+            lan_lockdown: true,
+            ..request("10.128.0.5/32")
+        };
+        assert!(!can_reuse(Some(&live), &locked, false));
     }
 
     #[test]

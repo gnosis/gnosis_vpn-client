@@ -283,7 +283,7 @@ fn status_carries_the_pix_price() {
         "connection": {"type": "disconnected"}, "disconnecting": [], "probes": [], "pix_chunk_bytes": null,
         "pix_price_per_byte": "9", "recent": [], "mode": {"type": "normal"},
         "bootstrap_available": false, "other_vpns": ["tailscale0"],
-        "killswitch": {"policy": {"type": "off"}}});
+        "killswitch": {"policy": {"type": "off"}, "settings": {"lockdown": false, "lan_lockdown": false}}});
     let parsed: Status = serde_json::from_value(json.clone()).expect("parse");
     assert_eq!(parsed.pix_price_per_byte, Balance::from_wei(9));
     assert_eq!(serde_json::to_value(&parsed).expect("serialize"), json);
@@ -749,7 +749,36 @@ fn the_killswitch_policy_is_a_tagged_state() {
                     error: "exit code 73".to_string(),
                 },
             },
+            settings: KillswitchSettings::default(),
         },
-        json!({"policy": {"type": "blocked", "reason": {"type": "worker_failed", "error": "exit code 73"}}}),
+        json!({"policy": {"type": "blocked", "reason": {"type": "worker_failed", "error": "exit code 73"}}, "settings": {"lockdown": false, "lan_lockdown": false}}),
+    );
+}
+
+#[test]
+fn killswitch_settings_travel_in_status_and_requests() {
+    let settings = KillswitchSettings {
+        lockdown: true,
+        lan_lockdown: false,
+    };
+    round_trips(
+        &KillswitchStatus {
+            policy: Policy::Blocked {
+                reason: BlockReason::Lockdown,
+            },
+            settings,
+        },
+        json!({"policy": {"type": "blocked", "reason": {"type": "lockdown"}}, "settings": {"lockdown": true, "lan_lockdown": false}}),
+    );
+    round_trips(
+        &Request::SetKillswitch {
+            lockdown: Some(true),
+            lan_lockdown: None,
+        },
+        json!({"type": "set_killswitch", "lockdown": true, "lan_lockdown": null}),
+    );
+    round_trips(
+        &Response::SetKillswitch(settings),
+        json!({"type": "set_killswitch", "data": {"lockdown": true, "lan_lockdown": false}}),
     );
 }

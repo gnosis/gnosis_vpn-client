@@ -223,6 +223,90 @@ mod worker_egress_tests {
 }
 
 #[cfg(test)]
+mod lan_and_dns_tests {
+    use super::*;
+
+    const WORKER_GID: u32 = 26486;
+
+    fn every_tunnel_state() -> [TunnelAccess; 3] {
+        [
+            TunnelAccess::Closed,
+            TunnelAccess::GatewayOnly {
+                interface: "utun9".into(),
+                gateway: IpAddr::V4(Ipv4Addr::new(10, 128, 0, 1)),
+            },
+            TunnelAccess::Open {
+                interface: "utun9".into(),
+            },
+        ]
+    }
+
+    fn dns_drop(proto: pfctl::Proto, port: u16) -> pfctl::FilterRule {
+        pfctl::FilterRuleBuilder::default()
+            .action(FilterRuleAction::Drop(DropAction::Drop))
+            .quick(true)
+            .direction(pfctl::Direction::Out)
+            .proto(proto)
+            .to(pfctl::Port::from(port))
+            .build()
+            .expect("dns drop rule")
+    }
+
+    #[test]
+    fn lan_lockdown_passes_nothing_to_or_from_the_lan() {
+        let lan = lan_rules().expect("lan rules");
+        for tunnel in every_tunnel_state() {
+            let rules = filter_rules(&tunnel, WORKER_GID, true).expect("filter rules");
+            let leaking = rules.iter().find(|rule| lan.contains(rule));
+            assert_eq!(leaking, None, "{tunnel:?}");
+        }
+    }
+
+    #[test]
+    fn loopback_pass_is_bound_to_lo0() {
+        let loopback = pfctl::FilterRuleBuilder::default()
+            .action(FilterRuleAction::Pass)
+            .quick(true)
+            .interface("lo0")
+            .keep_state(pfctl::StatePolicy::Keep)
+            .build()
+            .expect("loopback rule");
+        for tunnel in every_tunnel_state() {
+            let rules = filter_rules(&tunnel, WORKER_GID, true).expect("filter rules");
+            assert_eq!(rules.first(), Some(&loopback), "{tunnel:?}");
+        }
+    }
+
+    #[test]
+    fn dns_is_dropped_after_the_tunnel_and_before_dhcp() {
+        let first_dhcp = dhcp_rules().expect("dhcp rules").remove(0);
+        for tunnel in every_tunnel_state() {
+            for lan_lockdown in [true, false] {
+                let rules = filter_rules(&tunnel, WORKER_GID, lan_lockdown).expect("filter rules");
+                let position = |rule: &pfctl::FilterRule| rules.iter().position(|candidate| candidate == rule);
+                let dhcp_at = position(&first_dhcp).expect("dhcp rule");
+                let tunnel_at = match &tunnel {
+                    TunnelAccess::Closed => position(&worker_rule(WORKER_GID).expect("worker rule")),
+                    TunnelAccess::GatewayOnly { interface, gateway } => {
+                        let rest_of_tunnel = gateway_rules(interface, *gateway).expect("gateway rules").remove(2);
+                        position(&rest_of_tunnel)
+                    }
+                    TunnelAccess::Open { interface } => position(&tunnel_rule(interface).expect("tunnel rule")),
+                };
+                for proto in [pfctl::Proto::Tcp, pfctl::Proto::Udp] {
+                    for port in [53, 853] {
+                        let dns_at = position(&dns_drop(proto, port));
+                        let dns_at = dns_at.unwrap_or_else(|| panic!("no {proto:?} {port} drop for {tunnel:?}"));
+                        assert!(dns_at > tunnel_at.expect("tunnel rule"), "{tunnel:?}");
+                        assert!(dns_at < dhcp_at, "{tunnel:?}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 mod recovery_tests {
     use super::*;
 

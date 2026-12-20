@@ -140,6 +140,17 @@ pub fn set_mode(socket_path: &Path, mode: Mode) -> Result<SetModeResponse, CallE
     }
 }
 
+pub fn set_killswitch(
+    socket_path: &Path,
+    lockdown: Option<bool>,
+    lan_lockdown: Option<bool>,
+) -> Result<KillswitchSettings, CallError> {
+    match call(socket_path, Request::SetKillswitch { lockdown, lan_lockdown })? {
+        Response::SetKillswitch(settings) => Ok(settings),
+        other => Err(unexpected(other)),
+    }
+}
+
 pub fn start_client(socket_path: &Path, timeout: Duration) -> Result<StartClientResponse, CallError> {
     match call(socket_path, Request::StartClient { timeout })? {
         Response::StartClient(response) => Ok(response),

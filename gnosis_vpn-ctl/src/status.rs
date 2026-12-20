@@ -456,6 +456,22 @@ mod tests {
     }
 
     #[test]
+    fn lockdown_settings_show_in_status() {
+        let mut status = status();
+        status.killswitch.settings = ipc::KillswitchSettings {
+            lockdown: true,
+            lan_lockdown: true,
+        };
+        let out = overview(&status);
+        assert!(out.contains("Lockdown: on\n"), "{out}");
+        assert!(out.contains("LAN lockdown: on\n"), "{out}");
+
+        status.killswitch.settings.lockdown = false;
+        let out = overview(&status);
+        assert!(!out.contains("\nLockdown"), "{out}");
+    }
+
+    #[test]
     fn an_off_killswitch_shows_no_line() {
         let out = overview(&status());
         assert!(!out.contains("Killswitch"), "{out}");

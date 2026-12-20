@@ -1755,6 +1755,19 @@ path = { hops = 4 }
     }
 
     #[test]
+    fn lan_lockdown_is_reported_as_an_unsupported_key() {
+        let table: toml::Table = r#####"
+version = 7
+
+[connection]
+lan_lockdown = true
+"#####
+            .parse()
+            .expect("valid TOML");
+        assert_eq!(super::wrong_keys(&table), vec!["connection.lan_lockdown".to_string()]);
+    }
+
+    #[test]
     fn wireguard_listen_port_is_reported_as_a_wrong_key() {
         // `listen_port` is not part of the schema: WireGuard runs in-process
         // without a listening socket, so the key is flagged like any other
