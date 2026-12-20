@@ -4433,6 +4433,7 @@ version = "1.5.2"
 dependencies = [
  "anyhow",
  "async-trait",
+ "backon",
  "cfg-if",
  "clap",
  "exitcode",

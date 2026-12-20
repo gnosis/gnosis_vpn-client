@@ -13,8 +13,7 @@
 //! interface, DNS mechanism, blackhole status, and bypass routes in a small state
 //! file which clean teardown deletes; if the file is still present at the next
 //! daemon start, the recorded side effects are removed best-effort. The killswitch
-//! is reset unconditionally by name at every start, since its default-drop lockdown
-//! would otherwise leave the host with no connectivity after a crash.
+//! is reset by name at start unless root keeps it (docs/killswitch-policy.md).
 
 use serde::{Deserialize, Serialize};
 
@@ -82,25 +81,36 @@ pub fn clear_killswitch() {
     clear_killswitch_at(&candidate_paths());
 }
 
+/// Whether the startup sweep resets the killswitch a previous root left behind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LeftoverKillswitch {
+    Reset,
+    Keep,
+}
+
 /// Sweep tunnel side effects recorded by a previous root that exited without
 /// tearing down (e.g. SIGKILL). Route entries bound to the TUN interface are gone
 /// once its last fd closes (root's and the worker's dup, the worker exiting on
 /// control-socket EOF); only the interface-independent side effects - the IPv6
 /// blackhole routes, the DNS diversion, the WAN-scoped bypass routes, and the
-/// killswitch - survive and are removed here, best-effort.
-pub async fn startup_sweep() {
+/// killswitch - survive and are removed here, best-effort. Returns the recorded
+/// firewall recovery state when the killswitch is kept.
+pub async fn startup_sweep(leftover_killswitch: LeftoverKillswitch) -> Option<bool> {
     let paths = candidate_paths();
     let mut state = load_leftover_at(&paths).unwrap_or_default();
-    // The killswitch default-drop firewall survives an unclean exit independently of
-    // the state file (and can outlive a lost state file), so reset it unconditionally
-    // by name first - otherwise a crashed root leaves the host firewalled off with no
-    // connectivity until the next successful connect.
-    if reset_leftover_killswitch(state.pf_was_enabled) {
-        state.killswitch_active = false;
-        state.pf_was_enabled = None;
-    } else {
-        state.killswitch_active = true;
-    }
+    let kept_recovery_state = match leftover_killswitch {
+        LeftoverKillswitch::Keep => state.pf_was_enabled,
+        // Reset by name: it can outlive a lost state file.
+        LeftoverKillswitch::Reset => {
+            if reset_leftover_killswitch(state.pf_was_enabled) {
+                state.killswitch_active = false;
+                state.pf_was_enabled = None;
+            } else {
+                state.killswitch_active = true;
+            }
+            None
+        }
+    };
 
     // The /etc backup outlives the state file and a reboot, so it is swept by its own presence.
     #[cfg(target_os = "linux")]
@@ -108,7 +118,7 @@ pub async fn startup_sweep() {
 
     if state.is_empty() {
         clear_at(&paths);
-        return;
+        return kept_recovery_state;
     }
     tracing::info!(
         interface = ?state.interface_name,
@@ -134,10 +144,11 @@ pub async fn startup_sweep() {
         record_at(&paths, &state);
     }
     tracing::info!("crash-recovery sweep complete");
+    kept_recovery_state
 }
 
 /// Reset the killswitch firewall by its fixed anchor/table name. Idempotent and safe
-/// to call when nothing is installed, so it runs unconditionally at every start.
+/// to call when nothing is installed.
 fn reset_leftover_killswitch(pf_was_enabled: Option<bool>) -> bool {
     match killswitch::Firewall::new() {
         Ok(mut firewall) => {

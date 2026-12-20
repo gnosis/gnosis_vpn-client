@@ -1,3 +1,4 @@
+use backon::ExponentialBackoff;
 use gnosis_vpn_lib::logging::LogReloadHandle;
 use notify::{Event, EventKind, RecursiveMode, Watcher};
 use tokio::fs;
@@ -30,10 +31,13 @@ use gnosis_vpn_lib::killswitch::TunnelAccess;
 use gnosis_vpn_lib::worker::{self, WorkerOwner};
 use gnosis_vpn_lib::{dirs, hopr, logging, ping, socket};
 
+use killswitch_policy::{
+    Markers, PersistedKillswitch, Secured, StartupPlan, StopOutcome, StopSignal, SystemState, WorkerExitAction,
+};
+use routing_actor::ExitFirewall;
+
 mod cli;
 mod device_monitor;
-// Wired into the daemon with the C1 implementation.
-#[cfg(test)]
 mod killswitch_policy;
 mod network_info;
 mod routing;
@@ -81,7 +85,7 @@ struct DaemonState {
     killswitch_armed: bool,
     /// The config file as read; workers run [`DaemonState::effective_config`].
     config: Config,
-    /// The mode the app asked for; not persisted, so a restarted service runs normal mode.
+    /// The mode the app asked for; a restarted service takes it from the persisted target, else runs normal mode.
     mode: ipc::Mode,
     /// The mode the last worker started in; a target it accepted only exists in that mode.
     worker_mode: Option<ipc::Mode>,
@@ -111,6 +115,17 @@ struct DaemonState {
     keep_alive_instruction_sender: mpsc::Sender<KeepAliveInstruction>,
     routing_actor_sender: mpsc::Sender<routing_actor::Msg>,
     traffic: traffic::TrafficService,
+    /// What survives this process; every change is written to `state_dir`.
+    persisted: PersistedKillswitch,
+    state_dir: PathBuf,
+    /// What `Status.killswitch` reports.
+    policy: ipc::Policy,
+    /// Decided at the first stop signal, before any teardown.
+    stop_outcome: Option<StopOutcome>,
+    respawn_backoff: ExponentialBackoff,
+    /// A backoff respawn is due; Disconnect and StopClient cancel it.
+    respawn_pending: bool,
+    respawn_channel: (mpsc::Sender<()>, mpsc::Receiver<()>),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -122,7 +137,7 @@ enum Shutdown {
 }
 
 enum SignalMessage {
-    Shutdown,
+    Shutdown(StopSignal),
     RotateLogs,
 }
 
@@ -182,6 +197,10 @@ async fn signal_channel() -> Result<(CancellationToken, mpsc::Receiver<SignalMes
         tracing::error!(?error, "error setting up SIGHUP handler");
         exitcode::IOERR
     })?;
+    let mut sigusr1 = signal(SignalKind::user_defined1()).map_err(|error| {
+        tracing::error!(?error, "error setting up SIGUSR1 handler");
+        exitcode::IOERR
+    })?;
 
     let cancel = CancellationToken::new();
     let owned_cancel = cancel.clone();
@@ -190,11 +209,15 @@ async fn signal_channel() -> Result<(CancellationToken, mpsc::Receiver<SignalMes
             tokio::select! {
                 Some(_) = sigint.recv() => {
                     tracing::info!("received SIGINT");
-                    let _ =  sender.send(SignalMessage::Shutdown).await;
+                    let _ =  sender.send(SignalMessage::Shutdown(StopSignal::Terminate)).await;
                 },
                 Some(_) = sigterm.recv() => {
                     tracing::info!("received SIGTERM");
-                    let _ =  sender.send(SignalMessage::Shutdown).await;
+                    let _ =  sender.send(SignalMessage::Shutdown(StopSignal::Terminate)).await;
+                },
+                Some(_) = sigusr1.recv() => {
+                    tracing::info!("received SIGUSR1");
+                    let _ =  sender.send(SignalMessage::Shutdown(StopSignal::Restart)).await;
                 },
                 Some(_) = sighup.recv() => {
                     tracing::info!("received SIGHUP");
@@ -212,7 +235,7 @@ async fn signal_channel() -> Result<(CancellationToken, mpsc::Receiver<SignalMes
         }
     });
 
-    tracing::info!("signal handlers set up for SIGINT, SIGTERM and SIGHUP");
+    tracing::info!("signal handlers set up for SIGINT, SIGTERM, SIGUSR1 and SIGHUP");
     Ok((owned_cancel, receiver))
 }
 
@@ -518,9 +541,23 @@ async fn daemon(args: cli::Cli) -> Result<(), exitcode::ExitCode> {
     let network_info = network_info::NetworkInfo::gather().await;
     tracing::info!(%network_info, "host network info");
 
+    // Markers describe the previous stop only.
+    let state_dir = killswitch_policy::state_dir();
+    killswitch_policy::consume_markers_at(&state_dir);
+    let loaded = killswitch_policy::load_at(&state_dir);
+    if let Err(error) = &loaded {
+        tracing::error!(%error, "persisted killswitch state is unreadable - staying blocked until Disconnect");
+    }
+    let startup_plan = killswitch_policy::startup_plan(&loaded);
+    let persisted = loaded.ok().flatten().unwrap_or_default();
+    let leftover_killswitch = match startup_plan {
+        StartupPlan::Reset => routing::sweep::LeftoverKillswitch::Reset,
+        StartupPlan::Block { .. } => routing::sweep::LeftoverKillswitch::Keep,
+    };
+
     // Sweep persistent tunnel side effects left behind if a previous root exited
     // without tearing down its tunnel.
-    routing::sweep::startup_sweep().await;
+    let kept_recovery_state = routing::sweep::startup_sweep(leftover_killswitch).await;
 
     // Before blokli, whose startup query honors the configured request timeout.
     let config_path = match args.config_path.canonicalize() {
@@ -556,8 +593,8 @@ async fn daemon(args: cli::Cli) -> Result<(), exitcode::ExitCode> {
     let (reconnect_tx, reconnect_rx) = mpsc::channel(1);
 
     let cancel_routing_actor = CancellationToken::new();
-    let (routing_actor_sender, routing_actor_handle) = routing_actor::start(cancel_routing_actor.clone(), reconnect_tx)
-        .map_err(|error| {
+    let (routing_actor_sender, routing_actor_handle) =
+        routing_actor::start(cancel_routing_actor.clone(), reconnect_tx, kept_recovery_state).map_err(|error| {
             tracing::error!(?error, "failed to initialize firewall");
             exitcode::UNAVAILABLE
         })?;
@@ -588,7 +625,15 @@ async fn daemon(args: cli::Cli) -> Result<(), exitcode::ExitCode> {
         keep_alive_instruction_sender,
         routing_actor_sender,
         traffic: traffic::TrafficService::new(),
+        persisted,
+        state_dir,
+        policy: ipc::Policy::Off,
+        stop_outcome: None,
+        respawn_backoff: killswitch_policy::respawn_backoff(),
+        respawn_pending: false,
+        respawn_channel: mpsc::channel(1),
     };
+    state.apply_startup_plan(startup_plan).await;
     let res = state
         .daemon_loop(
             signal_receiver,
@@ -601,6 +646,7 @@ async fn daemon(args: cli::Cli) -> Result<(), exitcode::ExitCode> {
 
     // cancel running tasks and run teardown logic
     state.teardown().await;
+    state.finish_killswitch().await;
     cancel_routing_actor.cancel();
     cancel_socket_listener.cancel();
     cancel_signal_handlers.cancel();
@@ -836,6 +882,7 @@ impl DaemonState {
                 Some(res) = self.worker_exit_channel.1.recv() => self.incoming_worker_exit(res).await?,
                 Some(dur) = keep_alive_expired.recv() => self.keep_alive_expired(dur).await?,
                 Some(()) = reconnect_rx.recv() => self.force_reconnect_on_network_change().await,
+                Some(()) = self.respawn_channel.1.recv() => self.respawn_due().await,
                 else => {
                     tracing::error!("unexpected channel closure");
                     return Err(exitcode::IOERR);
@@ -859,41 +906,46 @@ impl DaemonState {
 
     async fn incoming_signal(&mut self, signal: SignalMessage) -> Result<(), exitcode::ExitCode> {
         match signal {
-            SignalMessage::Shutdown => match self.shutdown_ongoing {
-                Shutdown::None => {
-                    tracing::info!("received shutdown signal - initiating shutdown");
-                    self.shutdown_ongoing = Shutdown::Service;
-                    if let Some(ref mut child) = self.worker_child {
-                        tracing::debug!("sending shutdown signal to worker process");
-                        send_to_worker_lossy(RootToWorker::Shutdown, &mut child.socket_writer).await;
-                        self.cleanup_worker_resources().await;
+            SignalMessage::Shutdown(stop_signal) => {
+                if self.stop_outcome.is_none() {
+                    self.stop_outcome = Some(self.classify_stop(stop_signal).await);
+                }
+                match self.shutdown_ongoing {
+                    Shutdown::None => {
+                        tracing::info!("received shutdown signal - initiating shutdown");
+                        self.shutdown_ongoing = Shutdown::Service;
+                        if let Some(ref mut child) = self.worker_child {
+                            tracing::debug!("sending shutdown signal to worker process");
+                            send_to_worker_lossy(RootToWorker::Shutdown, &mut child.socket_writer).await;
+                            self.cleanup_worker_resources().await;
+                            Ok(())
+                        } else {
+                            tracing::debug!("no worker process active - shutdown immediately");
+                            Err(exitcode::OK)
+                        }
+                    }
+                    Shutdown::Worker => {
+                        tracing::info!(
+                            "received shutdown signal but worker already shutting down - escalate to service shutdown"
+                        );
+                        self.shutdown_ongoing = Shutdown::Service;
                         Ok(())
-                    } else {
-                        tracing::debug!("no worker process active - shutdown immediately");
+                    }
+                    Shutdown::Service => {
+                        tracing::warn!(
+                            "received shutdown signal but service shutdown already ongoing - forcing immediate exit"
+                        );
                         Err(exitcode::OK)
                     }
+                    Shutdown::RestartWorker => {
+                        tracing::info!(
+                            "received shutdown signal but worker restart already ongoing - escalate to service shutdown"
+                        );
+                        self.shutdown_ongoing = Shutdown::Service;
+                        Ok(())
+                    }
                 }
-                Shutdown::Worker => {
-                    tracing::info!(
-                        "received shutdown signal but worker already shutting down - escalate to service shutdown"
-                    );
-                    self.shutdown_ongoing = Shutdown::Service;
-                    Ok(())
-                }
-                Shutdown::Service => {
-                    tracing::warn!(
-                        "received shutdown signal but service shutdown already ongoing - forcing immediate exit"
-                    );
-                    Err(exitcode::OK)
-                }
-                Shutdown::RestartWorker => {
-                    tracing::info!(
-                        "received shutdown signal but worker restart already ongoing - escalate to service shutdown"
-                    );
-                    self.shutdown_ongoing = Shutdown::Service;
-                    Ok(())
-                }
-            },
+            }
             // Root-only: the worker log lives in the owner's dir and rolls itself.
             SignalMessage::RotateLogs => {
                 if let (Some(handle), Some(path)) = (&self.reload_handle, &self.cli.log_file) {
@@ -1068,9 +1120,10 @@ impl DaemonState {
             Shutdown::RestartWorker => ipc::RunMode::Restarting,
             _ => ipc::RunMode::NotRunning,
         };
-        let status = self
+        let mut status = self
             .effective_config()
             .offline_status(run_mode, self.target_dest_id.as_deref());
+        status.killswitch.policy = self.policy.clone();
         Response::Status(Box::new(status))
     }
 
@@ -1120,7 +1173,7 @@ impl DaemonState {
                     tracing::info!(uid = owner.uid, user = %owner.name, "starting worker for user");
                     self.worker_owner = Some(owner);
                     if let Err(reason) = self.setup_worker().await {
-                        self.forget_owner();
+                        self.worker_failed(reason.clone());
                         return Ok(Response::StartClient(ipc::StartClientResponse::SpawnFailed { reason }));
                     }
                     self.ignite_idle_countdown(keepalive).await;
@@ -1149,6 +1202,8 @@ impl DaemonState {
                 (Shutdown::None, None) => {
                     // A crashed worker leaves the killswitch armed with nothing left to disconnect.
                     self.disable_killswitch().await;
+                    // A failed worker keeps its owner and target only until the user gives up.
+                    self.forget_owner();
                     Ok(Response::StopClient(ipc::StopClientResponse::NotRunning))
                 }
                 (Shutdown::None, Some(child)) => {
@@ -1218,8 +1273,11 @@ impl DaemonState {
         }
     }
 
-    async fn incoming_worker_response(&mut self, id: u64, resp: Response) -> Result<(), exitcode::ExitCode> {
+    async fn incoming_worker_response(&mut self, id: u64, mut resp: Response) -> Result<(), exitcode::ExitCode> {
         tracing::debug!(?resp, "received worker response");
+        if let Response::Status(status) = &mut resp {
+            status.killswitch.policy = self.policy.clone();
+        }
         // Only an accepted connect sets the target, and as the connect id, not the typed token.
         if let Response::Connect(
             ipc::ConnectResponse::Connecting { destination }
@@ -1230,6 +1288,14 @@ impl DaemonState {
             match target_from_reply(destination.id.to_string(), self.worker_mode, self.mode) {
                 Some(target) => {
                     tracing::debug!(id = %target, "remembering target destination from connect response");
+                    if let Some(owner) = &self.worker_owner {
+                        let secured = Secured {
+                            owner_uid: owner.uid,
+                            target: target.as_str().into(),
+                            mode: self.mode,
+                        };
+                        self.set_secured(Some(secured));
+                    }
                     self.target_dest_id = Some(target);
                 }
                 None => tracing::debug!(id = %destination.id, "ignoring connect response from the previous mode"),
@@ -1247,6 +1313,7 @@ impl DaemonState {
     }
 
     async fn apply_killswitch(&mut self, tunnel: TunnelAccess, ips: Vec<IpAddr>) -> Result<(), String> {
+        let tunnel_policy = tunnel.clone();
         let (reply_tx, reply_rx) = oneshot::channel();
         let _ = self
             .routing_actor_sender
@@ -1263,13 +1330,25 @@ impl DaemonState {
         };
         if res.is_ok() {
             self.killswitch_holder = self.worker_owner.as_ref().map(|owner| owner.uid);
+            self.policy = match tunnel_policy {
+                TunnelAccess::Open { .. } => ipc::Policy::Connected,
+                TunnelAccess::Closed | TunnelAccess::GatewayOnly { .. } => ipc::Policy::Connecting,
+            };
+        }
+        // A worker that got the tunnel open recovered; its next crash starts the backoff over.
+        if res.is_ok() && self.policy == ipc::Policy::Connected {
+            self.respawn_backoff = killswitch_policy::respawn_backoff();
         }
         res
     }
 
+    /// Lifting: what Disconnect and StopClient do, and what a lifting service stop persists.
     async fn disable_killswitch(&mut self) {
         self.killswitch_armed = false;
         self.killswitch_holder = None;
+        self.policy = ipc::Policy::Off;
+        self.respawn_pending = false;
+        self.set_secured(None);
         let _ = self
             .routing_actor_sender
             .send(routing_actor::Msg::DisableKillswitch)
@@ -1418,54 +1497,43 @@ impl DaemonState {
         self.probe_held = false;
         // A dead worker's device must never be handed to its replacement as a reusable one.
         self.teardown_any_routing().await;
-        match self.shutdown_ongoing {
-            // A failed per-user init (CANTCREAT) or the owner killing its own worker; neither may take root down for everyone.
-            Shutdown::None if !status.success() => {
-                tracing::error!(
-                    user = self.worker_owner.as_ref().map(|owner| owner.name.as_str()),
-                    status = ?status.code(),
-                    "worker process exited unexpectedly - not restarting"
-                );
-                self.forget_owner();
-                Ok(())
-            }
-            Shutdown::None => {
-                tracing::warn!("worker process exited cleanly without shutdown signal - restarting");
+        let exit = killswitch_policy::classify_worker_exit(status);
+        let action = killswitch_policy::worker_exit_action(self.shutdown_ongoing, exit, &self.persisted);
+        tracing::info!(
+            user = self.worker_owner.as_ref().map(|owner| owner.name.as_str()),
+            %status,
+            shutdown = ?self.shutdown_ongoing,
+            ?exit,
+            ?action,
+            "worker process exited"
+        );
+        if action == WorkerExitAction::ExitService {
+            return Err(if status.success() {
+                exitcode::OK
+            } else {
+                exitcode::IOERR
+            });
+        }
+        self.shutdown_ongoing = Shutdown::None;
+        match action {
+            WorkerExitAction::Forget => self.forget_owner(),
+            WorkerExitAction::Respawn => {
                 // Ids issued to the dead worker are never answered by its replacement.
                 answer_pending(&mut self.pending_responses, ServiceError::WorkerRestarting);
                 self.respawn_or_forget().await;
-                Ok(())
             }
-            Shutdown::Worker => {
-                if status.success() {
-                    tracing::info!("worker exited cleanly as requested");
-                } else {
-                    tracing::warn!(status = ?status.code(), "worker exited with error during requested shutdown");
-                }
-                self.shutdown_ongoing = Shutdown::None;
-                self.forget_owner();
-                Ok(())
+            WorkerExitAction::RespawnAfterBackoff => {
+                answer_pending(&mut self.pending_responses, ServiceError::WorkerRestarting);
+                self.policy = ipc::Policy::Blocked {
+                    reason: ipc::BlockReason::Reconnecting,
+                };
+                self.schedule_respawn();
             }
-            Shutdown::Service => {
-                if status.success() {
-                    tracing::info!("worker exited cleanly on service shutdown");
-                    Err(exitcode::OK)
-                } else {
-                    tracing::error!(status = ?status.code(), "worker exited with error during service shutdown");
-                    Err(exitcode::IOERR)
-                }
-            }
-            Shutdown::RestartWorker => {
-                if status.success() {
-                    tracing::info!("worker exited cleanly before restart");
-                } else {
-                    tracing::warn!(status = ?status.code(), "worker exited with error before restart");
-                }
-                self.shutdown_ongoing = Shutdown::None;
-                self.respawn_or_forget().await;
-                Ok(())
-            }
+            WorkerExitAction::StayBlocked => self.worker_failed(format!("worker {status}")),
+            // Handled above: root exits with its worker.
+            WorkerExitAction::ExitService => {}
         }
+        Ok(())
     }
 
     /// A failed respawn is not fatal: root stays up with no worker and the next `start-client` tries again.
@@ -1473,10 +1541,137 @@ impl DaemonState {
         match self.setup_worker().await {
             Ok(()) => self.restart_idle_countdown().await,
             Err(reason) => {
-                tracing::error!(%reason, "respawning the worker failed - forgetting its owner");
-                self.forget_owner();
+                tracing::error!(%reason, "respawning the worker failed");
+                self.worker_failed(reason);
             }
         }
+    }
+
+    /// Secured: stay blocked with owner and target, no retry. Otherwise the owner goes.
+    fn worker_failed(&mut self, error: String) {
+        if self.persisted.secured.is_none() {
+            self.forget_owner();
+            return;
+        }
+        tracing::error!(%error, "worker cannot run - staying blocked with its target");
+        self.policy = ipc::Policy::Blocked {
+            reason: ipc::BlockReason::WorkerFailed { error },
+        };
+        answer_pending(&mut self.pending_responses, ServiceError::WorkerOffline);
+    }
+
+    fn schedule_respawn(&mut self) {
+        let delay = self
+            .respawn_backoff
+            .next()
+            .unwrap_or(killswitch_policy::RESPAWN_MAX_DELAY);
+        tracing::warn!(
+            delay_ms = delay.as_millis() as u64,
+            "respawning the crashed worker after a backoff"
+        );
+        self.respawn_pending = true;
+        let sender = self.respawn_channel.0.clone();
+        tokio::spawn(async move {
+            time::sleep(delay).await;
+            let _ = sender.send(()).await;
+        });
+    }
+
+    async fn respawn_due(&mut self) {
+        if !std::mem::take(&mut self.respawn_pending) {
+            return;
+        }
+        let worker_runs = self.worker_child.is_some();
+        let shutting_down = !matches!(self.shutdown_ongoing, Shutdown::None);
+        if worker_runs || shutting_down {
+            return;
+        }
+        self.respawn_or_forget().await;
+    }
+
+    /// Always writes, so a lift also replaces an unreadable file.
+    fn set_secured(&mut self, secured: Option<Secured>) {
+        self.persisted.secured = secured;
+        if let Err(error) = killswitch_policy::store_at(&self.state_dir, &self.persisted) {
+            tracing::error!(%error, "failed to persist killswitch state");
+        }
+    }
+
+    /// Blocked first, then the persisted owner's worker reconnects to its target.
+    async fn apply_startup_plan(&mut self, plan: StartupPlan) {
+        let StartupPlan::Block { reason, resume } = plan else {
+            return;
+        };
+        tracing::info!(
+            ?reason,
+            resume = resume.is_some(),
+            "keeping the killswitch from the previous run"
+        );
+        if let Err(error) = self.apply_killswitch(TunnelAccess::Closed, Vec::new()).await {
+            tracing::error!(%error, "failed to apply the startup block");
+        }
+        self.killswitch_armed = true;
+        self.policy = ipc::Policy::Blocked { reason };
+        let Some(secured) = resume else {
+            return;
+        };
+        self.mode = secured.mode;
+        self.target_dest_id = Some(secured.target.as_str().to_string());
+        self.killswitch_holder = Some(secured.owner_uid);
+        match WorkerOwner::from_uid(secured.owner_uid) {
+            Ok(owner) => {
+                tracing::info!(uid = owner.uid, user = %owner.name, "resuming worker for user");
+                self.worker_owner = Some(owner);
+                self.respawn_or_forget().await;
+            }
+            Err(error) => self.worker_failed(error.to_string()),
+        }
+    }
+
+    /// Classified before any teardown: a lookup that fails keeps the block.
+    async fn classify_stop(&self, stop_signal: StopSignal) -> StopOutcome {
+        let markers = killswitch_policy::read_markers_at(&self.state_dir);
+        let system = killswitch_policy::query_system_state().await;
+        let outcome = self.decide_stop(stop_signal, system, markers);
+        tracing::info!(?stop_signal, ?system, ?markers, ?outcome, "classified service stop");
+        outcome
+    }
+
+    fn decide_stop(&self, stop_signal: StopSignal, system: SystemState, markers: Markers) -> StopOutcome {
+        let state_unreadable = self.policy
+            == ipc::Policy::Blocked {
+                reason: ipc::BlockReason::StateUnreadable,
+            };
+        // Only Disconnect or uninstall may replace a file root could not trust.
+        if state_unreadable && !markers.uninstall {
+            return StopOutcome::Keep;
+        }
+        killswitch_policy::stop_outcome(stop_signal, system, markers, &self.persisted)
+    }
+
+    /// The last step before exit: keep the firewall, or lift it to Off or Blocked.
+    async fn finish_killswitch(&mut self) {
+        let unclassified = || self.decide_stop(StopSignal::Terminate, SystemState::Unknown, Markers::default());
+        let outcome = self.stop_outcome.unwrap_or_else(unclassified);
+        tracing::info!(?outcome, "finishing the killswitch on exit");
+        let firewall = match outcome {
+            StopOutcome::Keep => ExitFirewall::Keep,
+            StopOutcome::LiftToOff => {
+                self.set_secured(None);
+                ExitFirewall::Reset
+            }
+            StopOutcome::LiftToBlocked => {
+                self.set_secured(None);
+                if let Err(error) = self.apply_killswitch(TunnelAccess::Closed, Vec::new()).await {
+                    tracing::error!(%error, "failed to block on exit");
+                }
+                ExitFirewall::Keep
+            }
+        };
+        let _ = self
+            .routing_actor_sender
+            .send(routing_actor::Msg::Stop { firewall })
+            .await;
     }
 
     /// A change restarts a running worker in the new mode, like a config reload does. The target is
@@ -1691,6 +1886,11 @@ impl DaemonState {
             _child_tun_socket: child_tun_socket,
             kill,
         });
+        if self.persisted.secured.is_some() {
+            self.policy = ipc::Policy::Blocked {
+                reason: ipc::BlockReason::Reconnecting,
+            };
+        }
         Ok(())
     }
 
