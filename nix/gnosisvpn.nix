@@ -116,6 +116,21 @@ let
       }
     );
 
+  # Root embeds this object; BPF bytecode is arch-neutral, so every Linux target shares one build.
+  workerMarkBpf =
+    pkgs.runCommand "gnosisvpn-worker-mark-bpf"
+      {
+        nativeBuildInputs = [ pkgs.llvmPackages.clang-unwrapped ];
+      }
+      ''
+        mkdir -p $out
+        clang -O2 -target bpf -I${pkgs.linuxHeaders}/include \
+          -c ${../gnosis_vpn-root/bpf/worker_mark.c} -o $out/worker_mark.o
+      '';
+  workerMarkBpfEnv = lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+    GNOSISVPN_WORKER_MARK_BPF = "${workerMarkBpf}/worker_mark.o";
+  };
+
   # Flags that activate Tokio's improved cooperative yielding (the config that
   # produced the validated multi-hop throughput). `--check-cfg` keeps the cfg
   # from tripping `-D warnings`.
@@ -129,7 +144,8 @@ let
   # `prev.CARGO_BUILD_RUSTFLAGS` preserves nix-lib's linker/static flags and works
   # across local, cross-Linux, and Darwin builders. Applied as the innermost
   # wrapper so deps and final stay consistent regardless of outer wrappers.
-  withTokioUnstable =
+  # Also points root's `include_bytes!` at the worker mark BPF object.
+  withBuildEnv =
     drv:
     let
       append = prev: "${prev.CARGO_BUILD_RUSTFLAGS or ""} ${tokioUnstableRustflags}";
@@ -139,6 +155,7 @@ let
       {
         CARGO_BUILD_RUSTFLAGS = append prev;
       }
+      // workerMarkBpfEnv
       // {
         cargoArtifacts =
           if prev.cargoArtifacts != null then
@@ -174,7 +191,7 @@ let
     drv:
     drv.overrideAttrs (prev: {
       # Append any flags already on the final derivation (notably the
-      # tokio_unstable cfg stamped by withTokioUnstable) so replacing the base
+      # tokio_unstable cfg stamped by withBuildEnv) so replacing the base
       # flags here does not drop them.
       CARGO_BUILD_RUSTFLAGS =
         "-C target-feature=+crt-static -C link-arg=-L/usr/lib -C link-arg=-liconv"
@@ -245,7 +262,7 @@ in
 
   # binary-gnosis_vpn (renamed from gnosis_vpn-release)
   binary-gnosis_vpn = withShellCompletions (
-    withTokioUnstable (
+    withBuildEnv (
       builders.local.callPackage nixLib.mkRustPackage (mkGnosisvpnBuildArgs {
         src = sources.main;
         depsSrc = sources.deps;
@@ -255,7 +272,7 @@ in
 
   # binary-gnosis_vpn-dev (renamed from gnosis_vpn-dev)
   binary-gnosis_vpn-dev = withShellCompletions (
-    withTokioUnstable (
+    withBuildEnv (
       builders.local.callPackage nixLib.mkRustPackage (
         (mkGnosisvpnBuildArgs {
           src = sources.main;
@@ -270,7 +287,7 @@ in
 
   # Cross-compiled — x86_64 Linux
   binary-gnosis_vpn-x86_64-linux = withX86_64LinuxStaticEnv (
-    withTokioUnstable (
+    withBuildEnv (
       builders.x86_64-linux.callPackage nixLib.mkRustPackage (
         (mkGnosisvpnBuildArgs {
           src = sources.main;
@@ -288,7 +305,7 @@ in
   # localcluster built with hoprd's `strategy-pix-test`; the curve is never negotiated, so neither
   # pool's Exits accept the other's clients.
   binary-gnosis_vpn-pix-test-x86_64-linux = withX86_64LinuxStaticEnv (
-    withTokioUnstable (
+    withBuildEnv (
       builders.x86_64-linux.callPackage nixLib.mkRustPackage (
         (mkGnosisvpnBuildArgs {
           src = sources.main;
@@ -303,7 +320,7 @@ in
   );
 
   binary-gnosis_vpn-x86_64-linux-dev = withX86_64LinuxStaticEnv (
-    withTokioUnstable (
+    withBuildEnv (
       builders.x86_64-linux.callPackage nixLib.mkRustPackage (
         (mkGnosisvpnBuildArgs {
           src = sources.main;
@@ -319,7 +336,7 @@ in
 
   # Cross-compiled — aarch64 Linux
   binary-gnosis_vpn-aarch64-linux = withAarch64LinuxStaticEnv (
-    withTokioUnstable (
+    withBuildEnv (
       builders.aarch64-linux.callPackage nixLib.mkRustPackage (
         (mkGnosisvpnBuildArgs {
           src = sources.main;
@@ -333,7 +350,7 @@ in
   );
 
   binary-gnosis_vpn-aarch64-linux-dev = withAarch64LinuxStaticEnv (
-    withTokioUnstable (
+    withBuildEnv (
       builders.aarch64-linux.callPackage nixLib.mkRustPackage (
         (mkGnosisvpnBuildArgs {
           src = sources.main;
@@ -353,7 +370,7 @@ in
   # here just to have a worker binary to test against.
   # Static musl like the release binaries, so it also runs on hosts without Nix.
   binary-gnosis_vpn-system_tests = withX86_64LinuxStaticEnv (
-    withTokioUnstable (
+    withBuildEnv (
       builders.x86_64-linux.callPackage nixLib.mkRustPackage (
         (mkGnosisvpnBuildArgs {
           src = sources.main;
@@ -368,7 +385,7 @@ in
   );
 
   # Tests / QA
-  gnosis_vpn-test = withTokioUnstable (
+  gnosis_vpn-test = withBuildEnv (
     builders.local.callPackage nixLib.mkRustPackage (
       (mkGnosisvpnBuildArgs {
         src = sources.test;
@@ -380,7 +397,7 @@ in
     )
   );
 
-  gnosis_vpn-clippy = withTokioUnstable (
+  gnosis_vpn-clippy = withBuildEnv (
     builders.local.callPackage nixLib.mkRustPackage (
       (mkGnosisvpnBuildArgs {
         src = sources.main;
@@ -394,7 +411,7 @@ in
 
   # Lints the `pix-test` build, which nothing else compiles, so code that only builds on the
   # Curvy pool fails here rather than in the next `pix-test` build.
-  gnosis_vpn-clippy-pix-test = withTokioUnstable (
+  gnosis_vpn-clippy-pix-test = withBuildEnv (
     builders.local.callPackage nixLib.mkRustPackage (
       (mkGnosisvpnBuildArgs {
         src = sources.main;
@@ -407,7 +424,7 @@ in
     )
   );
 
-  gnosis_vpn-docs = withTokioUnstable (
+  gnosis_vpn-docs = withBuildEnv (
     builders.localNightly.callPackage nixLib.mkRustPackage (
       (mkGnosisvpnBuildArgs {
         src = sources.main;
@@ -423,11 +440,14 @@ in
   gnosis_vpn-licenses = craneLib.cargoDeny {
     src = sources.checks;
   };
+
+  # Exposed for the devShell, whose cargo builds embed it too.
+  worker-mark-bpf = workerMarkBpf;
 }
 // lib.optionalAttrs pkgs.stdenv.hostPlatform.isDarwin {
   # macOS — aarch64 (only available on Darwin hosts; cctools is Darwin-only)
   binary-gnosis_vpn-aarch64-darwin = withDarwinStaticFlags (
-    withTokioUnstable (
+    withBuildEnv (
       builders.aarch64-darwin.callPackage nixLib.mkRustPackage (mkGnosisvpnBuildArgs {
         src = sources.main;
         depsSrc = sources.deps;
@@ -436,7 +456,7 @@ in
   );
 
   binary-gnosis_vpn-aarch64-darwin-dev = withDarwinStaticFlags (
-    withTokioUnstable (
+    withBuildEnv (
       builders.aarch64-darwin.callPackage nixLib.mkRustPackage (
         (mkGnosisvpnBuildArgs {
           src = sources.main;
