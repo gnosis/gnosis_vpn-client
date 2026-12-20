@@ -5,7 +5,7 @@ exemption by identity instead of by IP (C2), lockdown and LAN lockdown (C3), and
 the tunnel (C4). Root owns the policy and persists it. The worker only asks for tunnel steps. The
 app renders `Status.killswitch`.
 
-Status: C1 implemented on GNO-1444, C2–C4 are target design. Code links are pinned to
+Status: C1 implemented on GNO-1444, C2 on GNO-972, C3 on GNO-672; C4 is target design. Code links are pinned to
 [`9c5464d1`](https://github.com/gnosis/gnosis_vpn-client/tree/9c5464d1fc73c6c08ece8ed67cc8ecff93e810b8).
 
 ## Policy states
@@ -323,10 +323,16 @@ identity (unprivileged `IP_BOUND_IF` is open to any process).
 - C2 comes before C3: lockdown with IP holes would keep the GNO-972 surface open while
   disconnected.
 - **LAN lockdown** drops the LAN accept rules
-  ([`LAN_NETS`](https://github.com/gnosis/gnosis_vpn-client/blob/9c5464d1fc73c6c08ece8ed67cc8ecff93e810b8/gnosis_vpn-lib/src/killswitch/mod.rs#L25-L32)).
-  DHCP and NDP still pass. The value comes from the persisted settings instead of the config at arm
-  time
+  ([`LAN_NETS`](https://github.com/gnosis/gnosis_vpn-client/blob/9c5464d1fc73c6c08ece8ed67cc8ecff93e810b8/gnosis_vpn-lib/src/killswitch/mod.rs#L25-L32))
+  and the RFC1918 bypass routes
+  ([`RFC1918_BYPASS_NETS`](https://github.com/gnosis/gnosis_vpn-client/blob/9c5464d1fc73c6c08ece8ed67cc8ecff93e810b8/gnosis_vpn-root/src/routing/mod.rs#L49-L54)),
+  on both OSes. Only loopback, the worker by identity, DHCP and NDP reach the LAN outside the
+  tunnel, the gateway included. The value comes from the persisted settings instead of the config at
+  arm time
   ([`main.rs#L1253`](https://github.com/gnosis/gnosis_vpn-client/blob/9c5464d1fc73c6c08ece8ed67cc8ecff93e810b8/gnosis_vpn-root/src/main.rs#L1253)).
+- A LAN lockdown change applies the rules at once (on macOS with a pf state flush, so no LAN flow
+  outlives it) and, while a tunnel is up, reconnects through the network-change path so the routes
+  are rebuilt.
 - Measured: DHCPv4 and SLAAC survive Blocked in both LAN modes on Linux (NetworkManager); DHCPv4
   renewal does on macOS.
 
@@ -408,10 +414,11 @@ is 11 and has shipped: tags `v1.5.0` and `v1.5.1` carry it. The first slice that
 bumps to 12; later slices reuse 12 until a release ships it.
 
 ```rust
-// Request, owner-gated like StopClient
-SetKillswitch { settings: KillswitchSettings },
+// Request, owner-gated like StopClient; changes only the settings given, none just reads them
+SetKillswitch { lockdown: Option<bool>, lan_lockdown: Option<bool> },
 // Response: the settings now in force
 SetKillswitch(KillswitchSettings),
+pub struct KillswitchSettings { pub lockdown: bool, pub lan_lockdown: bool } // C4 adds allow_tailnet
 
 // Status
 pub killswitch: KillswitchStatus,
@@ -431,6 +438,8 @@ pub enum BlockReason { Lockdown, Reconnecting, WorkerFailed { error: String }, S
 - C1 adds `Policy` with protocol 12, so Blocked / Reconnecting shows after a crash. C3 adds the
   request and `settings`. C4 adds `allow_tailnet`.
 - ctl: `gnosis_vpn-ctl killswitch [--lockdown on|off] [--lan-lockdown on|off] [--allow-tailnet on|off]`.
+- Optional fields instead of a whole settings value: two callers never overwrite each other's
+  change, and ctl needs no Status read first.
 
 ## C1 spec
 
@@ -510,6 +519,65 @@ marked VM or officemac need root and are checked in a test round.
 
 **Not in this PR:** installer units, plist and maintainer-script markers; the early-boot unit;
 lockdown IPC (C3); C2 identity work. Until C2 lands, a worker respawned under Blocked has no way out.
+
+## C3 spec
+
+Acceptance list for GNO-672. Decisions are unit-tested in `gnosis_vpn-root/src/killswitch_policy.rs`;
+`netns_*` tests are ignored and run under `unshare -rn`; items marked VM or officemac need root.
+
+**Settings** (see [IPC and Status](#ipc-and-status))
+
+- [ ] `lockdown` and `lan_lockdown` live only in `killswitch.json` and change only over IPC; a
+      change touches only the fields given. `a_settings_change_touches_only_the_given_fields`
+- [ ] `SetKillswitch` and `Status.killswitch.settings` keep protocol 12. `killswitch_settings_travel_in_status_and_requests` (ipc)
+- [ ] ctl sends only the flags given and shows settings that are on.
+      `killswitch_sends_only_the_given_settings`, `lockdown_settings_show_in_status` (ctl)
+- [ ] `connection.lan_lockdown` leaves the config schema; a leftover key is reported, not applied.
+      `lan_lockdown_is_reported_as_an_unsupported_key` (lib config)
+
+**Lockdown** (see [Lockdown and LAN lockdown](#lockdown-and-lan-lockdown))
+
+- [ ] Lockdown on while Off blocks. `turning_lockdown_on_while_off_blocks`
+- [ ] Lockdown off while blocked by lockdown goes Off. `turning_lockdown_off_while_blocked_by_lockdown_goes_off`
+- [ ] Lockdown changes leave a connection, a reconnect and an unreadable state alone.
+      `lockdown_changes_leave_a_connection_alone`
+- [ ] Disconnect and StopClient under lockdown return to Blocked, not Off; without lockdown Off.
+      `disconnect_under_lockdown_returns_to_blocked`, `disconnect_without_lockdown_goes_off`
+- [ ] Connect works from Blocked by lockdown: the worker's `KillswitchLockdown` moves it to
+      Connecting. VM
+- [ ] A session drop under lockdown stays on the one reconnect path with the block up; a worker
+      crash keeps its target. `lockdown_keeps_a_crashed_worker_on_the_reconnect_path`
+
+**LAN lockdown** (requirement: with `lan_lockdown` on, no traffic but the worker's, loopback, DHCP and
+NDP reaches a LAN address outside the tunnel, the gateway included, while armed or connected)
+
+- [ ] No LAN bypass routes under LAN lockdown, Linux and macOS. `lan_lockdown_installs_no_lan_bypass_routes`
+- [ ] A LAN lockdown change never reuses a device built for the other value.
+      `a_lan_lockdown_change_rebuilds_the_device`
+- [ ] nft: unmarked LAN traffic is dropped, the worker's passes; LAN passes without LAN lockdown.
+      `netns_lan_lockdown_drops_unmarked_lan_traffic`, `netns_marked_worker_reaches_the_lan_under_lan_lockdown`,
+      `netns_lan_traffic_passes_without_lan_lockdown`
+- [ ] pf: no LAN pass rule under LAN lockdown; the loopback pass is bound to `lo0`.
+      `lan_lockdown_passes_nothing_to_or_from_the_lan`, `loopback_pass_is_bound_to_lo0` (macOS)
+- [ ] The value in force comes from `killswitch.json`, at service start and in the early-boot block;
+      an unreadable file locks the LAN. `lan_lockdown_comes_from_the_persisted_settings`,
+      `unreadable_state_locks_the_lan`, `nothing_persisted_leaves_the_lan_open`
+- [ ] A change applies at once and, with a tunnel up, rebuilds the routes through the network-change
+      reconnect. VM, officemac
+
+**DNS** (see [DNS](#dns))
+
+- [ ] TCP and UDP to 53 and 853 are dropped outside the tunnel, after the tunnel verdict and before
+      DHCP, NDP and LAN, in both LAN modes; the open tunnel and the worker still pass.
+      `netns_dns_to_a_lan_resolver_is_dropped_with_lan_allowed`, `netns_dns_through_the_open_tunnel_passes`,
+      `dns_is_dropped_after_the_tunnel_and_before_dhcp` (macOS)
+- [ ] resolv.conf restore writes the backup back only while the file carries our marker.
+      `restore_leaves_a_file_another_writer_owns`
+- [ ] A re-apply takes a foreign-written file, minus our lines, as the new backup.
+      `reapply_backs_up_a_foreign_file_without_our_lines`
+
+**Not in this PR:** the `gnosis_vpn-migrate` row that carries `connection.lan_lockdown` over
+(toolkit), installer wording, the app's lockdown settings and banner.
 
 ## Delivery
 
