@@ -75,6 +75,11 @@ async fn signal_swallower() -> Result<CancellationToken, exitcode::ExitCode> {
         tracing::error!(error = ?e, "error setting up SIGHUP handler");
         exitcode::IOERR
     })?;
+    // systemd sends the service restart signal to the whole cgroup; only root acts on it.
+    let mut sigusr1 = signal(SignalKind::user_defined1()).map_err(|e| {
+        tracing::error!(error = ?e, "error setting up SIGUSR1 handler");
+        exitcode::IOERR
+    })?;
 
     let cancel = CancellationToken::new();
     let owned_cancel = cancel.clone();
@@ -86,6 +91,9 @@ async fn signal_swallower() -> Result<CancellationToken, exitcode::ExitCode> {
                 },
                 Some(_) = sigterm.recv() => {
                     tracing::debug!("swallowed SIGTERM");
+                },
+                Some(_) = sigusr1.recv() => {
+                    tracing::debug!("swallowed SIGUSR1");
                 },
                 Some(_) = sighup.recv() => {
                     tracing::debug!("swallowed SIGHUP");
