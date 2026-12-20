@@ -67,8 +67,36 @@ pub struct Cli {
     pub allow_experimental: bool,
 }
 
-pub fn parse() -> Cli {
-    Cli::parse()
+/// The early-boot oneshot runs without the service's environment, so it takes only the config path.
+#[derive(Clone, Debug, Parser)]
+pub struct EarlyBootCli {
+    /// Apply the Blocked firewall before the network comes up, then exit
+    #[arg(long, required = true)]
+    pub early_boot_block: bool,
+
+    /// General configuration file
+    #[arg(
+        short,
+        long,
+        env = config::ENV_VAR,
+        default_value = config::DEFAULT_PATH,
+        )]
+    pub config_path: PathBuf,
+}
+
+pub enum Invocation {
+    Service(Box<Cli>),
+    EarlyBootBlock(EarlyBootCli),
+}
+
+pub const EARLY_BOOT_FLAG: &str = "--early-boot-block";
+
+pub fn parse() -> Invocation {
+    let is_early_boot = std::env::args().any(|arg| arg == EARLY_BOOT_FLAG);
+    if is_early_boot {
+        return Invocation::EarlyBootBlock(EarlyBootCli::parse());
+    }
+    Invocation::Service(Box::new(Cli::parse()))
 }
 
 impl Cli {
@@ -131,6 +159,27 @@ mod tests {
     #[test]
     fn rejects_cli_without_a_worker_gid() {
         assert!(Cli::try_parse_from(base_args()).is_err());
+    }
+
+    #[test]
+    fn early_boot_block_needs_no_service_arguments() -> anyhow::Result<()> {
+        let args = EarlyBootCli::try_parse_from(["gnosis_vpn-root", EARLY_BOOT_FLAG])?;
+        assert!(args.early_boot_block);
+        Ok(())
+    }
+
+    #[test]
+    fn early_boot_block_refuses_service_arguments() {
+        let mut args = base_args();
+        args.push(EARLY_BOOT_FLAG);
+        assert!(EarlyBootCli::try_parse_from(args).is_err());
+    }
+
+    #[test]
+    fn the_service_refuses_the_early_boot_flag() {
+        let mut args = base_args();
+        args.push(EARLY_BOOT_FLAG);
+        assert!(Cli::try_parse_from(args).is_err());
     }
 
     /// There is deliberately no fallback Blokli endpoint: a deployment must say which one it talks to.

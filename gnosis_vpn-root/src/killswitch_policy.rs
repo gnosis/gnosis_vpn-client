@@ -308,6 +308,20 @@ pub fn startup_plan(persisted: &Result<Option<PersistedKillswitch>, StateError>)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EarlyBoot {
+    Block,
+    LeaveAlone,
+}
+
+/// Blocks exactly when the service's start would, so users who never connected see no boot-time block.
+pub fn early_boot(persisted: &Result<Option<PersistedKillswitch>, StateError>) -> EarlyBoot {
+    match startup_plan(persisted) {
+        StartupPlan::Block { .. } => EarlyBoot::Block,
+        StartupPlan::Reset => EarlyBoot::LeaveAlone,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WorkerExit {
     Clean,
     /// A sysexits code a respawn cannot fix.
@@ -684,6 +698,35 @@ mod tests {
         assert_eq!(
             startup_plan(&Ok(Some(PersistedKillswitch::default()))),
             StartupPlan::Reset
+        );
+    }
+
+    // Early boot
+
+    #[test]
+    fn early_boot_blocks_a_secured_state() {
+        assert_eq!(early_boot(&Ok(Some(connected()))), EarlyBoot::Block);
+    }
+
+    #[test]
+    fn early_boot_blocks_under_lockdown() {
+        assert_eq!(early_boot(&Ok(Some(idle_in_lockdown()))), EarlyBoot::Block);
+    }
+
+    #[test]
+    fn early_boot_blocks_an_unreadable_state() {
+        let unreadable = Err(StateError::Untrusted {
+            path: PathBuf::from(STATE_FILE),
+        });
+        assert_eq!(early_boot(&unreadable), EarlyBoot::Block);
+    }
+
+    #[test]
+    fn early_boot_leaves_an_unsecured_host_alone() {
+        assert_eq!(early_boot(&Ok(None)), EarlyBoot::LeaveAlone);
+        assert_eq!(
+            early_boot(&Ok(Some(PersistedKillswitch::default()))),
+            EarlyBoot::LeaveAlone
         );
     }
 
