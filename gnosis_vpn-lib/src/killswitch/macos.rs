@@ -139,28 +139,9 @@ impl Firewall {
     }
 
     fn set_rules(&mut self, tunnel: &TunnelAccess, allowed_ips: &[IpAddr], lan_lockdown: bool) -> Result<(), Error> {
-        let mut rules = vec![];
-
-        rules.append(&mut loopback_rules()?);
-        // The DHCP and NDP exceptions match any interface, so the tunnel verdict must come first.
-        match tunnel {
-            TunnelAccess::Closed => {}
-            TunnelAccess::GatewayOnly { interface, gateway } => rules.append(&mut gateway_rules(interface, *gateway)?),
-            TunnelAccess::Open { interface } => rules.push(tunnel_rule(interface)?),
-        }
-        rules.append(&mut dhcp_rules()?);
-        rules.append(&mut ndp_rules()?);
-        for &ip in allowed_ips {
-            rules.append(&mut allowed_ip_rules(ip)?);
-        }
-        if !lan_lockdown {
-            rules.append(&mut lan_rules()?);
-        }
-        rules.append(&mut drop_rules()?);
-
         let mut anchor_change = pfctl::AnchorChange::new();
         anchor_change.set_scrub_rules(scrub_rules()?);
-        anchor_change.set_filter_rules(rules);
+        anchor_change.set_filter_rules(filter_rules(tunnel, allowed_ips, lan_lockdown)?);
         Ok(self.pf.set_rules(ANCHOR_NAME, anchor_change)?)
     }
 
@@ -207,6 +188,46 @@ impl Firewall {
 }
 
 #[cfg(test)]
+mod worker_egress_tests {
+    use super::*;
+
+    const WORKER_GID: u32 = 401;
+    const PEER: IpAddr = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7));
+
+    fn worker_pass_rule(gid: u32) -> pfctl::FilterRule {
+        pfctl::FilterRuleBuilder::default()
+            .action(FilterRuleAction::Pass)
+            .quick(true)
+            .direction(pfctl::Direction::Out)
+            .group(gid)
+            .keep_state(pfctl::StatePolicy::Keep)
+            .build()
+            .expect("worker pass rule")
+    }
+
+    #[test]
+    fn worker_egress_passes_by_group_right_after_loopback() {
+        let tunnels = [
+            TunnelAccess::Closed,
+            TunnelAccess::Open {
+                interface: "utun9".into(),
+            },
+        ];
+        for tunnel in tunnels {
+            let rules = filter_rules(&tunnel, &[], true).expect("filter rules");
+            assert_eq!(rules.get(1), Some(&worker_pass_rule(WORKER_GID)), "{tunnel:?}");
+        }
+    }
+
+    #[test]
+    fn peer_ips_open_no_pass_rule() {
+        let with_peer = filter_rules(&TunnelAccess::Closed, &[PEER], true).expect("filter rules");
+        let without_peer = filter_rules(&TunnelAccess::Closed, &[], true).expect("filter rules");
+        assert_eq!(with_peer, without_peer);
+    }
+}
+
+#[cfg(test)]
 mod recovery_tests {
     use super::*;
 
@@ -219,6 +240,32 @@ mod recovery_tests {
     fn legacy_state_does_not_change_pf_enablement() {
         assert_eq!(pf_restore_action(None), None);
     }
+}
+
+fn filter_rules(
+    tunnel: &TunnelAccess,
+    allowed_ips: &[IpAddr],
+    lan_lockdown: bool,
+) -> Result<Vec<pfctl::FilterRule>, Error> {
+    let mut rules = vec![];
+
+    rules.append(&mut loopback_rules()?);
+    // The DHCP and NDP exceptions match any interface, so the tunnel verdict must come first.
+    match tunnel {
+        TunnelAccess::Closed => {}
+        TunnelAccess::GatewayOnly { interface, gateway } => rules.append(&mut gateway_rules(interface, *gateway)?),
+        TunnelAccess::Open { interface } => rules.push(tunnel_rule(interface)?),
+    }
+    rules.append(&mut dhcp_rules()?);
+    rules.append(&mut ndp_rules()?);
+    for &ip in allowed_ips {
+        rules.append(&mut allowed_ip_rules(ip)?);
+    }
+    if !lan_lockdown {
+        rules.append(&mut lan_rules()?);
+    }
+    rules.append(&mut drop_rules()?);
+    Ok(rules)
 }
 
 fn scrub_rules() -> Result<Vec<pfctl::ScrubRule>, Error> {

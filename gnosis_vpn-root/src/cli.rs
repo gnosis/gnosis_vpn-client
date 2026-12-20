@@ -126,6 +126,13 @@ mod tests {
         assert_eq!(arg.get_default_values(), [hopr::DEFAULT_COW_API_URL]);
     }
 
+    /// The installer owns the worker gid; root has no default to fall back to.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn rejects_cli_without_a_worker_gid() {
+        assert!(Cli::try_parse_from(base_args()).is_err());
+    }
+
     /// There is deliberately no fallback Blokli endpoint: a deployment must say which one it talks to.
     #[test]
     fn rejects_cli_without_a_blokli_url() {

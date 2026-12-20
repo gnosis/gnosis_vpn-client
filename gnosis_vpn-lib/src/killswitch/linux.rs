@@ -623,6 +623,82 @@ mod tests {
         assert!(grown <= 4, "batch grew by {grown} messages for 500 allowed IPs");
     }
 
+    #[test]
+    fn policy_batch_carries_no_peer_ip_set() {
+        let table = Table::new(TABLE_NAME, ProtoFamily::Inet);
+        let batch = PolicyBatch::new(&table).finalize(&open_tunnel(), &[], false);
+        let bytes: Vec<u8> = batch.iter().flatten().copied().collect();
+
+        for set_name in [ALLOWED_V4_SET_NAME, ALLOWED_V6_SET_NAME] {
+            let name = set_name.to_bytes_with_nul();
+            let carries_set = bytes.windows(name.len()).any(|window| window == name);
+            assert!(!carries_set, "batch carries set {set_name:?}");
+        }
+    }
+
+    const WORKER_MARK: u32 = 0x6776;
+    const TEST_NET_IFACE: &str = "gvpntest0";
+    const PEER: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 7);
+    const NON_PEER: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 8);
+
+    /// Routes 198.51.100.0/24 into a dummy link, so a send reaches the output hook.
+    fn route_test_net() {
+        let steps: [&[&str]; 3] = [
+            &["link", "add", TEST_NET_IFACE, "type", "dummy"],
+            &["link", "set", TEST_NET_IFACE, "up"],
+            &["route", "replace", "198.51.100.0/24", "dev", TEST_NET_IFACE],
+        ];
+        for args in steps {
+            // Another test in the same namespace may have added the link already.
+            let _ = std::process::Command::new("ip")
+                .args(args)
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
+    }
+
+    fn send_udp(to: Ipv4Addr, mark: Option<u32>) -> std::io::Result<usize> {
+        let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::DGRAM, None)?;
+        if let Some(mark) = mark {
+            socket.set_mark(mark).expect("set SO_MARK");
+        }
+        let address = std::net::SocketAddrV4::new(to, 9);
+        socket.send_to(b"probe", &address.into())
+    }
+
+    // Needs CAP_NET_ADMIN: unshare -rn <test binary> --ignored --test-threads=1 netns_
+    #[test]
+    #[ignore]
+    fn netns_unmarked_traffic_to_an_announced_peer_is_dropped() {
+        route_test_net();
+        let mut firewall = Firewall::new().expect("firewall");
+        firewall
+            .apply_policy(&TunnelAccess::Closed, &[IpAddr::V4(PEER)], true)
+            .expect("apply policy");
+
+        let sent = send_udp(PEER, None);
+        firewall.reset_policy().expect("reset policy");
+
+        let error = sent.expect_err("unmarked send to a peer passed the killswitch");
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+    }
+
+    // Needs CAP_NET_ADMIN: unshare -rn <test binary> --ignored --test-threads=1 netns_
+    #[test]
+    #[ignore]
+    fn netns_marked_worker_traffic_passes_to_any_address() {
+        route_test_net();
+        let mut firewall = Firewall::new().expect("firewall");
+        firewall
+            .apply_policy(&TunnelAccess::Closed, &[], true)
+            .expect("apply policy");
+
+        let sent = send_udp(NON_PEER, Some(WORKER_MARK));
+        firewall.reset_policy().expect("reset policy");
+
+        sent.expect("marked send was dropped");
+    }
+
     // Needs CAP_NET_ADMIN; a throwaway user+net namespace works: unshare -rn <test binary> --ignored
     #[test]
     #[ignore]

@@ -76,18 +76,18 @@ Sections "macOS: worker gid" and "macOS routing: interim, then CORE-1581".
 
 ## Tests
 
-| Spec item          | Crate, module     | Tests                                                 |
-| ------------------ | ----------------- | ----------------------------------------------------- |
-| nft: no peer set   | lib `killswitch`  | `policy_batch_carries_no_peer_ip_set`                 |
-| nft: mark passes   | lib `killswitch`  | `netns_*` (ignored, run under `unshare -rn`)          |
-| pf: group pass     | lib `killswitch`  | `worker_egress_passes_by_group_right_after_loopback`  |
-| pf: no peer pass   | lib `killswitch`  | `peer_ips_open_no_pass_rule`                          |
-| Worker cgroup      | lib `worker`      | `worker_cgroup_*`                                     |
-| Gid unclaimed      | lib `worker`      | `gid_*`                                               |
-| Spawn ids          | lib `worker`      | `spawn_ids_use_the_worker_gid`                        |
-| Gid source         | root `cli`        | `rejects_cli_without_a_worker_gid`                    |
-| Worker settles ids | worker `identity` | `settled_ids_*`, `*_is_refused`                       |
-| Hardening          | worker `identity` | `denying_process_access_makes_the_process_undumpable` |
+| Spec item          | Crate, module         | Tests                                                 |
+| ------------------ | --------------------- | ----------------------------------------------------- |
+| nft: no peer set   | lib `killswitch`      | `policy_batch_carries_no_peer_ip_set`                 |
+| nft: mark passes   | lib `killswitch`      | `netns_*` (ignored, run under `unshare -rn`)          |
+| pf: group pass     | lib `killswitch`      | `worker_egress_passes_by_group_right_after_loopback`  |
+| pf: no peer pass   | lib `killswitch`      | `peer_ips_open_no_pass_rule`                          |
+| Worker cgroup      | lib `worker_identity` | `worker_cgroup_*`                                     |
+| Gid unclaimed      | lib `worker_identity` | `gid_*`                                               |
+| Spawn ids          | lib `worker_identity` | `spawn_ids_use_the_worker_gid`                        |
+| Gid source         | root `cli`            | `rejects_cli_without_a_worker_gid`                    |
+| Worker settles ids | lib `worker_identity` | `settled_ids_*`, `*_is_refused`                       |
+| Hardening          | lib `worker_identity` | `denying_process_access_makes_the_process_undumpable` |
 
 Ordering (rules before spawn and before routes) and the fwmark table are covered by netns tests
 with the implementation.

@@ -24,6 +24,7 @@ pub mod wg_tunnel;
 pub mod wire;
 pub mod wireguard;
 pub mod worker;
+pub mod worker_identity;
 pub mod worker_params;
 
 pub mod prelude {

@@ -45,7 +45,7 @@ uzers.workspace              = true
 
 [target.'cfg(unix)'.dependencies]
 libc   = { workspace = true }
-rustix = { workspace = true }
+rustix = { workspace = true, features = ["process"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 mnl       = { workspace = true }
@@ -63,6 +63,9 @@ anyhow.workspace   = true
 insta              = "1.49.0"
 tempfile.workspace = true
 tokio              = { workspace = true, features = ["test-util"] }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+socket2 = { version = "0.6.7", features = ["all"] }
 
 [features]
 default = ["pix-curvy"]
