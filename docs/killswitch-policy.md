@@ -428,6 +428,76 @@ pub enum BlockReason { Lockdown, Reconnecting, WorkerFailed, StateUnreadable }
   `allow_tailnet`.
 - ctl: `gnosis_vpn-ctl killswitch [--lockdown on|off] [--lan-lockdown on|off] [--allow-tailnet on|off]`.
 
+## C1 spec
+
+Acceptance list for GNO-1444. Unit tests live in `gnosis_vpn-root/src/killswitch_policy.rs`; items
+marked VM need root and are checked in a test round.
+
+**Persisted root state** (see [Persisted root state](#persisted-root-state))
+
+- [ ] `killswitch.json` holds `secured` (owner uid, target, mode) and the reserved settings, and
+      round-trips. `persisted_state_round_trips`
+- [ ] Written 0600 via temp file and rename. `persisted_state_is_written_owner_only`; fsync: VM
+- [ ] Missing file means nothing persisted. `missing_state_file_reads_as_nothing_persisted`
+- [ ] A loose-mode or unparseable file is unreadable, never "nothing persisted".
+      `group_readable_state_file_is_untrusted`, `garbage_state_file_is_unreadable_not_absent`
+- [ ] Written on an accepted connect, a target or mode change and every lift; replaces the in-memory
+      `mode` at [`main.rs#L81-L82`](https://github.com/gnosis/gnosis_vpn-client/blob/9c5464d1fc73c6c08ece8ed67cc8ecff93e810b8/gnosis_vpn-root/src/main.rs#L81-L82). VM
+
+**Startup** (see [Startup](#startup)); replaces the unconditional reset in
+[`startup_sweep`](https://github.com/gnosis/gnosis_vpn-client/blob/9c5464d1fc73c6c08ece8ed67cc8ecff93e810b8/gnosis_vpn-root/src/routing/sweep.rs#L91-L103), called at
+[`main.rs#L520`](https://github.com/gnosis/gnosis_vpn-client/blob/9c5464d1fc73c6c08ece8ed67cc8ecff93e810b8/gnosis_vpn-root/src/main.rs#L520)
+
+- [ ] Secured: Blocked first, then respawn the persisted owner with target and mode.
+      `secured_state_blocks_and_resumes_the_owner_target`
+- [ ] Lockdown without a target: Blocked, no worker. `lockdown_without_a_target_blocks_without_a_worker`
+- [ ] Unreadable state: Blocked, no worker. `unreadable_state_blocks_without_a_worker`
+- [ ] Otherwise reset leftovers as today. `nothing_persisted_resets_leftovers`
+- [ ] Both installer markers are deleted at start. `markers_are_consumed_at_start`
+- [ ] Routing leftovers are still swept while Blocked; the teardown record
+      ([`sweep.rs#L64-L66`](https://github.com/gnosis/gnosis_vpn-client/blob/9c5464d1fc73c6c08ece8ed67cc8ecff93e810b8/gnosis_vpn-root/src/routing/sweep.rs#L64-L66)) stays on tmpfs. VM
+
+**Lift matrix** (see [Lift matrix](#lift-matrix)); today every SIGTERM lifts in
+[`routing_actor.rs#L455-L462`](https://github.com/gnosis/gnosis_vpn-client/blob/9c5464d1fc73c6c08ece8ed67cc8ecff93e810b8/gnosis_vpn-root/src/routing_actor.rs#L455-L462), reached via
+[`main.rs#L600`](https://github.com/gnosis/gnosis_vpn-client/blob/9c5464d1fc73c6c08ece8ed67cc8ecff93e810b8/gnosis_vpn-root/src/main.rs#L600)
+
+- [ ] User stop lifts to Off. `user_stop_lifts_to_off`
+- [ ] User stop under lockdown clears `secured` and stays Blocked. `user_stop_under_lockdown_lifts_to_blocked`
+- [ ] Reboot or poweroff keeps. `reboot_keeps_the_block`, `lockdown_without_a_target_stays_blocked_on_reboot`
+- [ ] SIGUSR1 keeps; root registers it next to INT, TERM, HUP
+      ([`signal_channel`](https://github.com/gnosis/gnosis_vpn-client/blob/9c5464d1fc73c6c08ece8ed67cc8ecff93e810b8/gnosis_vpn-root/src/main.rs#L168)). `service_restart_keeps_the_block`
+- [ ] Upgrade marker keeps. `upgrade_marker_keeps_the_block_on_a_running_system`, `upgrade_marker_is_seen`
+- [ ] Uninstall marker lifts to Off over lockdown and reboot.
+      `uninstall_marker_lifts_to_off_over_lockdown_and_reboot`, `uninstall_marker_is_seen`
+- [ ] A failed or unexpected lookup keeps. `unknown_system_state_keeps_the_block`
+- [ ] Nothing secured, no lockdown: Off. `nothing_secured_and_no_lockdown_stops_to_off`
+- [ ] Linux: `running` and `degraded` read as running, `stopping` as stopping, anything else unknown.
+      `systemctl_*`
+- [ ] macOS: `kern.willshutdown` 1 stopping, 0 running, failure unknown. `willshutdown_*` (macOS only)
+- [ ] Keep tears down routing and DNS but leaves the firewall and `secured`. VM
+- [ ] The worker ignores SIGUSR1
+      ([`signal_swallower`](https://github.com/gnosis/gnosis_vpn-client/blob/9c5464d1fc73c6c08ece8ed67cc8ecff93e810b8/gnosis_vpn-worker/src/main.rs#L65)). VM
+
+**Teardown (macOS)**
+
+- [ ] A lift removes our anchors and restores pf enablement as recorded
+      ([`reset_policy`](https://github.com/gnosis/gnosis_vpn-client/blob/9c5464d1fc73c6c08ece8ed67cc8ecff93e810b8/gnosis_vpn-lib/src/killswitch/macos.rs#L113-L128)); other anchors in the main
+      ruleset stay. A keep changes nothing. officemac
+- [ ] pf enablement is recorded before the first arm after every start, startup Blocked included. officemac
+
+**Worker exit** (see [Startup](#startup)); today a failed exit forgets owner and target
+([`main.rs#L1420-L1428`](https://github.com/gnosis/gnosis_vpn-client/blob/9c5464d1fc73c6c08ece8ed67cc8ecff93e810b8/gnosis_vpn-root/src/main.rs#L1420-L1428)), and so does a failed respawn
+([`respawn_or_forget`](https://github.com/gnosis/gnosis_vpn-client/blob/9c5464d1fc73c6c08ece8ed67cc8ecff93e810b8/gnosis_vpn-root/src/main.rs#L1469-L1477))
+
+- [ ] Secured worker crash with root alive keeps the target and respawns. `secured_worker_crash_respawns`
+- [ ] A secured worker that fails before its core is up, or fails to spawn, stays Blocked with owner and
+      target. `secured_worker_failing_before_its_core_stays_blocked`
+- [ ] Unsecured crash and requested stop forget as today. `unsecured_worker_crash_forgets_its_owner`,
+      `requested_worker_stop_forgets_its_owner_even_when_secured`
+
+**Out of this round:** installer units, plist and maintainer-script markers; the early-boot unit;
+`Policy` in `Status`; C2 identity work.
+
 ## Delivery
 
 | Slice                 | Ticket   | Repos                      | Depends on  |
