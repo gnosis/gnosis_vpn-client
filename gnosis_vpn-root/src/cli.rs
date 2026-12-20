@@ -1,7 +1,6 @@
 use clap::Parser;
 use url::Url;
 
-use std::net::Ipv4Addr;
 use std::path::PathBuf;
 
 use gnosis_vpn_lib::dirs::UserDirs;
@@ -9,6 +8,8 @@ use gnosis_vpn_lib::worker_params::{self, SpawnParams};
 use gnosis_vpn_lib::{config, hopr, logging};
 
 use crate::{ENV_VAR_PID_FILE, worker};
+#[cfg(target_os = "macos")]
+use gnosis_vpn_lib::worker_identity;
 
 /// Gnosis VPN system service - client application for Gnosis VPN connections
 #[derive(Clone, Debug, Parser)]
@@ -65,9 +66,15 @@ pub struct Cli {
     /// Allow experimental multi-hop connections with 2+ hops (only for testing purposes)
     #[arg(long)]
     pub allow_experimental: bool,
+
+    /// The gid the worker runs on; the killswitch lets out exactly this gid. Chosen by the installer.
+    #[cfg(target_os = "macos")]
+    #[arg(long, env = worker_identity::ENV_VAR_WORKER_GID)]
+    pub worker_gid: u32,
 }
 
 /// The early-boot oneshot runs without the service's environment, so it takes only the config path.
+#[cfg(target_os = "linux")]
 #[derive(Clone, Debug, Parser)]
 pub struct EarlyBootCli {
     /// Apply the Blocked firewall before the network comes up, then exit
@@ -86,34 +93,30 @@ pub struct EarlyBootCli {
 
 pub enum Invocation {
     Service(Box<Cli>),
+    #[cfg(target_os = "linux")]
     EarlyBootBlock(EarlyBootCli),
 }
 
+#[cfg(target_os = "linux")]
 pub const EARLY_BOOT_FLAG: &str = "--early-boot-block";
 
 pub fn parse() -> Invocation {
-    let is_early_boot = std::env::args().any(|arg| arg == EARLY_BOOT_FLAG);
-    if is_early_boot {
+    #[cfg(target_os = "linux")]
+    if std::env::args().any(|arg| arg == EARLY_BOOT_FLAG) {
         return Invocation::EarlyBootBlock(EarlyBootCli::parse());
     }
     Invocation::Service(Box::new(Cli::parse()))
 }
 
 impl Cli {
-    /// The worker's view of these arguments, its owner's dirs and the Blokli pin while the killswitch blocks DNS.
-    pub fn spawn_params(&self, pinned_blokli_ip: Option<Ipv4Addr>, user_dirs: UserDirs) -> SpawnParams {
+    /// The worker's view of these arguments and its owner's dirs.
+    pub fn spawn_params(&self, user_dirs: UserDirs) -> SpawnParams {
         let allow = worker_params::AllowFlags {
             insecure: self.allow_insecure,
             experimental: self.allow_experimental,
         };
 
-        SpawnParams::new(
-            allow,
-            self.hopr_blokli_url.clone(),
-            pinned_blokli_ip,
-            self.cow_api_url.clone(),
-            user_dirs,
-        )
+        SpawnParams::new(allow, self.hopr_blokli_url.clone(), self.cow_api_url.clone(), user_dirs)
     }
 }
 
@@ -135,9 +138,19 @@ mod tests {
         ]
     }
 
+    #[cfg(target_os = "linux")]
+    fn minimum_args() -> Vec<&'static str> {
+        base_args()
+    }
+
+    #[cfg(target_os = "macos")]
+    fn minimum_args() -> Vec<&'static str> {
+        [base_args(), vec!["--worker-gid", "26486"]].concat()
+    }
+
     #[test]
     fn parses_cli_with_minimum_arguments() -> anyhow::Result<()> {
-        let args = Cli::try_parse_from(base_args())?;
+        let args = Cli::try_parse_from(minimum_args())?;
         assert_eq!(args.hopr_blokli_url.as_str(), "https://blokli.example.com/");
 
         Ok(())
@@ -161,6 +174,7 @@ mod tests {
         assert!(Cli::try_parse_from(base_args()).is_err());
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn early_boot_block_needs_no_service_arguments() -> anyhow::Result<()> {
         let args = EarlyBootCli::try_parse_from(["gnosis_vpn-root", EARLY_BOOT_FLAG])?;
@@ -168,6 +182,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn early_boot_block_refuses_service_arguments() {
         let mut args = base_args();
@@ -175,9 +190,10 @@ mod tests {
         assert!(EarlyBootCli::try_parse_from(args).is_err());
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn the_service_refuses_the_early_boot_flag() {
-        let mut args = base_args();
+        let mut args = minimum_args();
         args.push(EARLY_BOOT_FLAG);
         assert!(Cli::try_parse_from(args).is_err());
     }

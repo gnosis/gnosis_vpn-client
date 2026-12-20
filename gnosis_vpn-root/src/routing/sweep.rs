@@ -42,6 +42,9 @@ pub struct TeardownState {
     /// to empty when reading a state file written before this field existed.
     #[serde(default)]
     pub bypass_routes: Vec<(String, String)>,
+    /// Whether the worker's fwmark rule and table may be installed (Linux).
+    #[serde(default)]
+    pub worker_routing: bool,
     /// Whether the named killswitch policy needs to be reset.
     #[serde(default)]
     pub killswitch_active: bool,
@@ -55,6 +58,7 @@ impl TeardownState {
         self.dns_mechanism_applied.is_none()
             && !self.blackholes_added
             && self.bypass_routes.is_empty()
+            && !self.worker_routing
             && !self.killswitch_active
     }
 }
@@ -138,6 +142,10 @@ pub async fn startup_sweep(leftover_killswitch: LeftoverKillswitch) -> Option<bo
         tracing::warn!("cannot restore leftover DNS because its interface name was not recorded");
     }
     state.bypass_routes = remove_bypass_routes(&state.bypass_routes).await;
+    #[cfg(target_os = "linux")]
+    if state.worker_routing && remove_worker_routing().await {
+        state.worker_routing = false;
+    }
     if state.is_empty() {
         clear_at(&paths);
     } else {
@@ -205,6 +213,26 @@ async fn remove_bypass_routes(routes: &[(String, String)]) -> Vec<(String, Strin
         }
     }
     failed
+}
+
+#[cfg(target_os = "linux")]
+async fn remove_worker_routing() -> bool {
+    let (connection, handle, _) = match rtnetlink::new_connection() {
+        Ok(conn) => conn,
+        Err(e) => {
+            tracing::warn!(%e, "failed to open netlink for worker-routing sweep (continuing)");
+            return false;
+        }
+    };
+    tokio::spawn(connection);
+    let ops = super::route_ops_linux::NetlinkRouteOps::new(handle);
+    match ops.remove_worker_routing().await {
+        Ok(()) => true,
+        Err(e) => {
+            tracing::warn!(%e, "failed to remove leftover worker routing (continuing)");
+            false
+        }
+    }
 }
 
 /// Persist `state` at the first writable candidate path.
@@ -350,6 +378,7 @@ mod tests {
             dns_mechanism_applied: Some(dns::Mechanism::Scutil),
             blackholes_added: true,
             bypass_routes: vec![("35.213.7.172".to_string(), "en0".to_string())],
+            worker_routing: true,
             killswitch_active: true,
             pf_was_enabled: Some(false),
         }
@@ -375,6 +404,7 @@ mod tests {
             dns_mechanism_applied: None,
             blackholes_added: false,
             bypass_routes: Vec::new(),
+            worker_routing: false,
             killswitch_active: false,
             pf_was_enabled: None,
         };

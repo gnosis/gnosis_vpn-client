@@ -81,36 +81,32 @@ impl Firewall {
         }
     }
 
-    /// Apply killswitch policy: block everything except `allowed_ips` and infrastructure.
+    /// Apply killswitch policy: block everything except the worker gid and infrastructure.
     /// When `lan_lockdown` is false, private LAN ranges are also let through.
-    pub fn apply_policy(
-        &mut self,
-        tunnel: &TunnelAccess,
-        allowed_ips: &[IpAddr],
-        lan_lockdown: bool,
-    ) -> Result<(), Error> {
+    pub fn apply_policy(&mut self, tunnel: &TunnelAccess, worker_gid: u32, lan_lockdown: bool) -> Result<(), Error> {
         self.enable()?;
         self.add_anchor()?;
-        self.set_rules(tunnel, allowed_ips, lan_lockdown)?;
+        self.set_rules(tunnel, worker_gid, lan_lockdown)?;
         self.flush_states(&[]);
         self.tunnel_open = matches!(tunnel, TunnelAccess::Open { .. });
         Ok(())
     }
 
-    /// Re-assert a policy; flushes PF states only when the tunnel closes, since network events fire often.
+    /// Flushes PF states only when the tunnel closes; states carry no gid, so `worker_remotes` keeps the worker's.
     pub fn reapply_policy(
         &mut self,
         tunnel: &TunnelAccess,
-        allowed_ips: &[IpAddr],
+        worker_gid: u32,
         lan_lockdown: bool,
+        worker_remotes: &[IpAddr],
     ) -> Result<(), Error> {
         self.enable()?;
         self.add_anchor()?;
-        self.set_rules(tunnel, allowed_ips, lan_lockdown)?;
+        self.set_rules(tunnel, worker_gid, lan_lockdown)?;
         let opens = matches!(tunnel, TunnelAccess::Open { .. });
         // PF states bypass the rules, so flows the open tunnel admitted would outlive the hold.
         if self.tunnel_open && !opens {
-            self.flush_states(allowed_ips);
+            self.flush_states(worker_remotes);
         }
         self.tunnel_open = opens;
         Ok(())
@@ -145,10 +141,10 @@ impl Firewall {
         Ok(())
     }
 
-    fn set_rules(&mut self, tunnel: &TunnelAccess, allowed_ips: &[IpAddr], lan_lockdown: bool) -> Result<(), Error> {
+    fn set_rules(&mut self, tunnel: &TunnelAccess, worker_gid: u32, lan_lockdown: bool) -> Result<(), Error> {
         let mut anchor_change = pfctl::AnchorChange::new();
         anchor_change.set_scrub_rules(scrub_rules()?);
-        anchor_change.set_filter_rules(filter_rules(tunnel, allowed_ips, lan_lockdown)?);
+        anchor_change.set_filter_rules(filter_rules(tunnel, worker_gid, lan_lockdown)?);
         Ok(self.pf.set_rules(ANCHOR_NAME, anchor_change)?)
     }
 
@@ -198,8 +194,7 @@ impl Firewall {
 mod worker_egress_tests {
     use super::*;
 
-    const WORKER_GID: u32 = 401;
-    const PEER: IpAddr = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7));
+    const WORKER_GID: u32 = 26486;
 
     fn worker_pass_rule(gid: u32) -> pfctl::FilterRule {
         pfctl::FilterRuleBuilder::default()
@@ -221,16 +216,9 @@ mod worker_egress_tests {
             },
         ];
         for tunnel in tunnels {
-            let rules = filter_rules(&tunnel, &[], true).expect("filter rules");
+            let rules = filter_rules(&tunnel, WORKER_GID, true).expect("filter rules");
             assert_eq!(rules.get(1), Some(&worker_pass_rule(WORKER_GID)), "{tunnel:?}");
         }
-    }
-
-    #[test]
-    fn peer_ips_open_no_pass_rule() {
-        let with_peer = filter_rules(&TunnelAccess::Closed, &[PEER], true).expect("filter rules");
-        let without_peer = filter_rules(&TunnelAccess::Closed, &[], true).expect("filter rules");
-        assert_eq!(with_peer, without_peer);
     }
 }
 
@@ -249,14 +237,11 @@ mod recovery_tests {
     }
 }
 
-fn filter_rules(
-    tunnel: &TunnelAccess,
-    allowed_ips: &[IpAddr],
-    lan_lockdown: bool,
-) -> Result<Vec<pfctl::FilterRule>, Error> {
+fn filter_rules(tunnel: &TunnelAccess, worker_gid: u32, lan_lockdown: bool) -> Result<Vec<pfctl::FilterRule>, Error> {
     let mut rules = vec![];
 
     rules.append(&mut loopback_rules()?);
+    rules.push(worker_rule(worker_gid)?);
     // The DHCP and NDP exceptions match any interface, so the tunnel verdict must come first.
     match tunnel {
         TunnelAccess::Closed => {}
@@ -265,9 +250,6 @@ fn filter_rules(
     }
     rules.append(&mut dhcp_rules()?);
     rules.append(&mut ndp_rules()?);
-    for &ip in allowed_ips {
-        rules.append(&mut allowed_ip_rules(ip)?);
-    }
     if !lan_lockdown {
         rules.append(&mut lan_rules()?);
     }
@@ -460,23 +442,15 @@ fn gateway_rules(interface: &str, gateway: IpAddr) -> Result<Vec<pfctl::FilterRu
     Ok(vec![out_rule, in_rule, rest_of_tunnel])
 }
 
-fn allowed_ip_rules(ip: IpAddr) -> Result<Vec<pfctl::FilterRule>, Error> {
-    // pfctl::Ip::from takes IpNetwork; IpNetwork::from(IpAddr) creates a host /32 or /128.
-    let out_rule = pfctl::FilterRuleBuilder::default()
+/// pf matches the socket's effective gid; replies ride the state the pass keeps.
+fn worker_rule(worker_gid: u32) -> Result<pfctl::FilterRule, Error> {
+    Ok(pfctl::FilterRuleBuilder::default()
         .action(FilterRuleAction::Pass)
         .quick(true)
         .direction(pfctl::Direction::Out)
-        .to(pfctl::Ip::from(IpNetwork::from(ip)))
+        .group(worker_gid)
         .keep_state(pfctl::StatePolicy::Keep)
-        .build()?;
-    let in_rule = pfctl::FilterRuleBuilder::default()
-        .action(FilterRuleAction::Pass)
-        .quick(true)
-        .direction(pfctl::Direction::In)
-        .from(pfctl::Ip::from(IpNetwork::from(ip)))
-        .keep_state(pfctl::StatePolicy::Keep)
-        .build()?;
-    Ok(vec![out_rule, in_rule])
+        .build()?)
 }
 
 fn lan_rules() -> Result<Vec<pfctl::FilterRule>, Error> {

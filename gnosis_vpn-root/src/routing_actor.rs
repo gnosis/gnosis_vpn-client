@@ -3,22 +3,17 @@
 //! Serialises all routing and firewall mutations through a single message queue so that
 //! setup, teardown, and policy changes cannot interleave.
 //!
-//! The killswitch allowlist has two tiers:
-//! * **Static floor** (`AppliedPolicy::ips`) — set once at `KillswitchLockdown` time
-//!   (blokli IPs + peers alive at initial connection). Overwritten on reconnect, cleared
-//!   only on explicit disconnect, preserved as-is during a worker crash so the firewall
-//!   stays active until the next successful connection.
-//! * **Dynamic delta** (`Actor::active_bypass`) — peers discovered after initial
-//!   connection. Added and removed by `update_peer_ips`; reset to empty on routing
-//!   teardown. The firewall sees `floor ∪ delta`, so the floor is always allowed even
-//!   when the delta shrinks to zero.
+//! The killswitch passes the worker by identity; macOS still routes its WAN destinations by `/32` until CORE-1581.
 
+#[cfg(target_os = "macos")]
 use std::collections::HashSet;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::Ipv4Addr;
 use std::os::fd::OwnedFd;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(target_os = "macos")]
+use std::time::Instant;
 
-use gnosis_vpn_lib::killswitch::{Firewall, TunnelAccess};
+use gnosis_vpn_lib::killswitch::{self, Firewall, TunnelAccess};
 use gnosis_vpn_lib::shell_command_ext::Logs;
 use gnosis_vpn_lib::wireguard;
 use tokio::sync::{mpsc, oneshot};
@@ -36,24 +31,25 @@ pub enum Msg {
         interface_address: String,
         mtu: u32,
         dns: Option<String>,
-        peer_ips: Vec<Ipv4Addr>,
         /// Real WAN-bound destination the router picks and re-checks the WAN route with.
         blokli_ip: Ipv4Addr,
+        /// Peers, Blokli and the WAN DNS servers, routed via the WAN.
+        #[cfg(target_os = "macos")]
+        worker_remotes: Vec<Ipv4Addr>,
         reply: oneshot::Sender<Result<(String, OwnedFd), String>>,
     },
     TeardownRouting {
         reply: oneshot::Sender<()>,
     },
-    SetAllowedIps {
-        ips: Vec<IpAddr>,
+    ApplyPolicy {
         tunnel: TunnelAccess,
         lan_lockdown: bool,
         reply: oneshot::Sender<Result<(), String>>,
     },
     DisableKillswitch,
-    /// Fire-and-forget: update the peer-IP bypass routes and killswitch allowlist.
-    /// Sent periodically from Core with a snapshot of announced peer IPv4 addresses.
+    /// Fire-and-forget: update the peer bypass routes from a snapshot of announced peer IPv4 addresses.
     /// The actor applies hysteresis and diffs against its current active set.
+    #[cfg(target_os = "macos")]
     UpdatePeerIps {
         peer_ips: Vec<Ipv4Addr>,
     },
@@ -75,13 +71,11 @@ enum MonitorAction {
     Stop,
 }
 
+#[cfg(target_os = "macos")]
 const PEER_IP_HYSTERESIS_SECS: u64 = 300;
 
 struct AppliedPolicy {
     tunnel: TunnelAccess,
-    /// Static floor: blokli IPs + peers alive at initial connection.
-    /// Never updated by peer refreshes; overwritten only when a new lockdown fires.
-    ips: Vec<IpAddr>,
     lan_lockdown: bool,
 }
 
@@ -92,11 +86,18 @@ struct Actor {
     firewall: Firewall,
     router: Option<Box<dyn Routing + Send>>,
     applied_policy: Option<AppliedPolicy>,
+    /// The only gid the killswitch lets out.
+    #[cfg(target_os = "macos")]
+    worker_gid: u32,
+    /// The worker's WAN destinations of the live router's setup.
+    #[cfg(target_os = "macos")]
+    setup_remotes: Vec<Ipv4Addr>,
     /// Timestamp of the last `update_peer_ips` observation per IP.
-    /// An IP is retained in the allowlist for `PEER_IP_HYSTERESIS_SECS` after last observation.
+    /// An IP keeps its route for `PEER_IP_HYSTERESIS_SECS` after last observation.
+    #[cfg(target_os = "macos")]
     peer_ip_last_seen: std::collections::HashMap<Ipv4Addr, Instant>,
-    /// Dynamic delta above the static floor: peers discovered after initial connection.
-    /// Diffed and reconciled by `update_peer_ips`; reset to empty on routing teardown.
+    /// Peers discovered after the setup, with a bypass route; reset to empty on routing teardown.
+    #[cfg(target_os = "macos")]
     active_bypass: HashSet<Ipv4Addr>,
     /// Resolved WireGuard interface name (e.g. "utun8" on macOS, "wg0_gnosisvpn" on Linux).
     /// Populated after a successful routing setup; cleared on teardown.
@@ -113,31 +114,26 @@ struct SetupRequest {
     dns: Option<String>,
 }
 
-/// Floor ∪ expiring tier, deduplicated and sorted; blokli and the setup snapshot stay allowed when the tier is empty.
-fn allowed_ips(floor: &[IpAddr], active_bypass: &HashSet<Ipv4Addr>) -> Vec<IpAddr> {
-    floor
-        .iter()
-        .copied()
-        .chain(active_bypass.iter().map(|ip| IpAddr::V4(*ip)))
-        .collect::<std::collections::BTreeSet<_>>()
-        .into_iter()
-        .collect()
-}
-
 /// Reuse is only sound when the live device matches and the WAN its bypass routes use is unchanged.
 fn can_reuse(last_setup: Option<&SetupRequest>, request: &SetupRequest, wan_changed: bool) -> bool {
     !wan_changed && last_setup == Some(request)
 }
 
 impl Actor {
-    fn new(kept_recovery_state: Option<bool>) -> Result<Self, String> {
+    fn new(kept_recovery_state: Option<bool>, #[cfg(target_os = "macos")] worker_gid: u32) -> Result<Self, String> {
         let mut firewall = Firewall::new().map_err(|e| e.to_string())?;
         firewall.adopt_recovery_state(kept_recovery_state);
         Ok(Actor {
             firewall,
             router: None,
             applied_policy: None,
+            #[cfg(target_os = "macos")]
+            worker_gid,
+            #[cfg(target_os = "macos")]
+            setup_remotes: Vec::new(),
+            #[cfg(target_os = "macos")]
             peer_ip_last_seen: std::collections::HashMap::new(),
+            #[cfg(target_os = "macos")]
             active_bypass: HashSet::new(),
             wg_interface_name: None,
             last_setup: None,
@@ -154,13 +150,16 @@ impl Actor {
                 interface_address,
                 mtu,
                 dns,
-                peer_ips,
                 blokli_ip,
+                #[cfg(target_os = "macos")]
+                worker_remotes,
                 reply,
             } => {
-                let result = self
-                    .setup_routing(interface_address, mtu, dns, peer_ips, blokli_ip)
-                    .await;
+                #[cfg(target_os = "macos")]
+                {
+                    self.setup_remotes = worker_remotes;
+                }
+                let result = self.setup_routing(interface_address, mtu, dns, blokli_ip).await;
                 let _ = reply.send(result);
                 None
             }
@@ -169,13 +168,12 @@ impl Actor {
                 let _ = reply.send(());
                 None
             }
-            Msg::SetAllowedIps {
-                ips,
+            Msg::ApplyPolicy {
                 tunnel,
                 lan_lockdown,
                 reply,
             } => {
-                let result = self.apply_policy(tunnel, ips, lan_lockdown);
+                let result = self.apply_policy(tunnel, lan_lockdown);
                 let start_monitor = result.is_ok();
                 let _ = reply.send(result);
                 if start_monitor {
@@ -193,6 +191,7 @@ impl Actor {
                 }
                 Some(MonitorAction::Stop)
             }
+            #[cfg(target_os = "macos")]
             Msg::UpdatePeerIps { peer_ips } => {
                 self.update_peer_ips(peer_ips).await;
                 None
@@ -258,7 +257,6 @@ impl Actor {
         interface_address: String,
         mtu: u32,
         dns: Option<String>,
-        peer_ips: Vec<Ipv4Addr>,
         blokli_ip: Ipv4Addr,
     ) -> Result<(String, OwnedFd), String> {
         let request = SetupRequest {
@@ -278,7 +276,11 @@ impl Actor {
             mtu,
             dns,
         } = request.clone();
-        let mut router = match routing::static_router(interface_address, mtu, dns, peer_ips, blokli_ip) {
+        #[cfg(target_os = "linux")]
+        let built = routing::static_router(interface_address, mtu, dns, blokli_ip);
+        #[cfg(target_os = "macos")]
+        let built = routing::static_router(interface_address, mtu, dns, self.setup_remotes.clone(), blokli_ip);
+        let mut router = match built {
             Ok(router) => router,
             Err(error) => {
                 tracing::error!(?error, "failed to build static router");
@@ -347,21 +349,30 @@ impl Actor {
     }
 
     async fn teardown_routing(&mut self) {
+        #[cfg(target_os = "macos")]
+        self.remove_dynamic_bypass_routes().await;
+        if let Some(ref mut router) = self.router {
+            router.teardown(Logs::Print).await;
+        }
+        self.router = None;
+        self.wg_interface_name = None;
+        self.last_setup = None;
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn remove_dynamic_bypass_routes(&mut self) {
         if let Some(ref mut router) = self.router {
             for ip in self.active_bypass.drain().collect::<Vec<_>>() {
                 if let Err(e) = router.remove_peer_bypass_route(ip).await {
                     tracing::warn!(error = %e, peer_ip = %ip, "failed to remove dynamic bypass route on teardown");
                 }
             }
-            router.teardown(Logs::Print).await;
         }
-        self.router = None;
-        self.wg_interface_name = None;
-        self.last_setup = None;
         self.peer_ip_last_seen.clear();
         self.active_bypass.clear();
     }
 
+    #[cfg(target_os = "macos")]
     async fn update_peer_ips(&mut self, peer_ips: Vec<Ipv4Addr>) {
         let now = Instant::now();
         for ip in &peer_ips {
@@ -400,70 +411,63 @@ impl Actor {
             }
         }
         self.active_bypass = reconciled;
-
-        if let Some(ref policy) = self.applied_policy {
-            let combined = allowed_ips(&policy.ips, &self.active_bypass);
-            if let Err(e) = self
-                .firewall
-                .reapply_policy(&policy.tunnel, &combined, policy.lan_lockdown)
-            {
-                tracing::warn!(error = %e, tunnel = ?policy.tunnel, "failed to refresh killswitch after peer allowlist update");
-            } else {
-                tracing::debug!(count = combined.len(), "killswitch peer allowlist refreshed");
-            }
-        }
     }
 
-    fn apply_policy(&mut self, tunnel: TunnelAccess, ips: Vec<IpAddr>, lan_lockdown: bool) -> Result<(), String> {
-        let ips: Vec<IpAddr> = ips
-            .into_iter()
-            .collect::<std::collections::BTreeSet<_>>()
-            .into_iter()
-            .collect();
+    fn apply_policy(&mut self, tunnel: TunnelAccess, lan_lockdown: bool) -> Result<(), String> {
         let recovery_state = self
             .firewall
             .capture_recovery_state()
             .map_err(|error| error.to_string())?;
         routing::sweep::record_killswitch(recovery_state);
-        // A reused device keeps active_bypass alive; the lockdown must not drop those peers.
-        let combined = allowed_ips(&ips, &self.active_bypass);
+        let policy = AppliedPolicy { tunnel, lan_lockdown };
         // Flushing PF states again would cut the HOPR flows opened while the killswitch was already up.
         let is_first_arm = self.applied_policy.is_none();
-        let result = if is_first_arm {
-            self.firewall.apply_policy(&tunnel, &combined, lan_lockdown)
-        } else {
-            self.firewall.reapply_policy(&tunnel, &combined, lan_lockdown)
-        }
-        .map_err(|e| e.to_string());
-        match result {
+        match self.send_rules(&policy, is_first_arm) {
             Ok(()) => {
-                // Floor only; the expiring tier is re-added on every refresh.
-                self.applied_policy = Some(AppliedPolicy {
-                    tunnel,
-                    ips,
-                    lan_lockdown,
-                });
+                self.applied_policy = Some(policy);
                 Ok(())
             }
             Err(error) => {
-                tracing::error!(?error, "failed to apply killswitch policy");
-                Err(error)
+                tracing::error!(%error, "failed to apply killswitch policy");
+                Err(error.to_string())
             }
         }
     }
 
     fn reapply_policy(&mut self) {
-        let Some(policy) = &self.applied_policy else {
+        let Some(policy) = self.applied_policy.take() else {
             return;
         };
         tracing::info!("re-applying killswitch after network change");
-        let combined = allowed_ips(&policy.ips, &self.active_bypass);
-        if let Err(error) = self
-            .firewall
-            .reapply_policy(&policy.tunnel, &combined, policy.lan_lockdown)
-        {
-            tracing::warn!(?error, "failed to re-apply killswitch after network change");
+        if let Err(error) = self.send_rules(&policy, false) {
+            tracing::warn!(%error, "failed to re-apply killswitch after network change");
         }
+        self.applied_policy = Some(policy);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn send_rules(&mut self, policy: &AppliedPolicy, first_arm: bool) -> Result<(), killswitch::Error> {
+        if first_arm {
+            return self.firewall.apply_policy(&policy.tunnel, policy.lan_lockdown);
+        }
+        self.firewall.reapply_policy(&policy.tunnel, policy.lan_lockdown)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn send_rules(&mut self, policy: &AppliedPolicy, first_arm: bool) -> Result<(), killswitch::Error> {
+        if first_arm {
+            return self
+                .firewall
+                .apply_policy(&policy.tunnel, self.worker_gid, policy.lan_lockdown);
+        }
+        let worker_remotes: Vec<std::net::IpAddr> = self
+            .setup_remotes
+            .iter()
+            .chain(&self.active_bypass)
+            .map(|ip| std::net::IpAddr::V4(*ip))
+            .collect();
+        self.firewall
+            .reapply_policy(&policy.tunnel, self.worker_gid, policy.lan_lockdown, &worker_remotes)
     }
 
     async fn teardown(&mut self, firewall: ExitFirewall) {
@@ -484,8 +488,13 @@ pub fn start(
     cancel: CancellationToken,
     reconnect_tx: mpsc::Sender<()>,
     kept_recovery_state: Option<bool>,
+    #[cfg(target_os = "macos")] worker_gid: u32,
 ) -> Result<(mpsc::Sender<Msg>, tokio::task::JoinHandle<()>), String> {
-    let actor = Actor::new(kept_recovery_state)?;
+    let actor = Actor::new(
+        kept_recovery_state,
+        #[cfg(target_os = "macos")]
+        worker_gid,
+    )?;
     let (sender, receiver) = mpsc::channel(32);
     let handle = tokio::spawn(run(actor, receiver, cancel, reconnect_tx));
     Ok((sender, handle))
@@ -612,7 +621,7 @@ fn log_network_event(event: &NetworkEvent) {
 /// Whether an event can invalidate the applied killswitch rules.
 ///
 /// The PF/nft killswitch references only the loopback, the tunnel interface, and
-/// the allowed IP list - never the routing table - so route add/remove/change
+/// the worker identity - never the routing table - so route add/remove/change
 /// events cannot affect it. Link and address events can (interfaces vanish or
 /// renumber under the rules). Reapplying on route events would re-run the
 /// firewall front-end for every kernel route-cache flap, which on macOS showed
@@ -632,19 +641,6 @@ fn event_affects_firewall(event: &NetworkEvent) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn allowed_ips_keeps_the_floor_and_adds_peers_in_their_grace_period() {
-        let blokli: IpAddr = "34.159.222.233".parse().expect("valid ip");
-        let peer: IpAddr = "34.0.9.226".parse().expect("valid ip");
-        let grace: Ipv4Addr = "35.207.253.58".parse().expect("valid ip");
-        let active_bypass = HashSet::from([grace, "34.0.9.226".parse().expect("valid ip")]);
-        assert_eq!(
-            allowed_ips(&[peer, blokli], &active_bypass),
-            vec![peer, blokli, IpAddr::V4(grace)]
-        );
-        assert_eq!(allowed_ips(&[blokli], &HashSet::new()), vec![blokli]);
-    }
 
     fn request(address: &str) -> SetupRequest {
         SetupRequest {

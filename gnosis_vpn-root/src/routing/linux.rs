@@ -1,7 +1,7 @@
 //! Linux routing implementation for split-tunnel VPN behavior.
 //!
 //! Provides a [`StaticRouter`] that:
-//! 1. Adds bypass routes for peer IPs and RFC1918 networks BEFORE creating the TUN
+//! 1. Adds the worker's fwmark table and RFC1918 bypass routes BEFORE creating the TUN
 //! 2. Creates the `wg0_gnosisvpn` TUN and assigns its address + MTU via netlink
 //!    (replaces `wg-quick up`)
 //! 3. Adds VPN split routes (`0.0.0.0/1`, `128.0.0.0/1`) and VPN subnet
@@ -10,8 +10,8 @@
 //!    TUN fd, removes bypass routes
 //!
 //! ## Route Precedence
-//! Route specificity handles all traffic without ip rules or extra routing tables:
-//! `/32` (peer) > `/12`–`/16` (RFC1918) > `/9` (VPN subnet) > `/8` (RFC1918) > `/1` (VPN default) > `/0` (WAN)
+//! Marked worker sockets use table `0x6776` (WAN default, VPN subnet); the rest follows specificity in `main`:
+//! `/12`–`/16` (RFC1918) > `/9` (VPN subnet) > `/8` (RFC1918) > `/1` (VPN default) > `/0` (WAN)
 
 use async_trait::async_trait;
 use futures::TryStreamExt;
@@ -36,7 +36,6 @@ pub fn static_router(
     interface_address: String,
     mtu: u32,
     dns: Option<String>,
-    peer_ips: Vec<Ipv4Addr>,
     blokli_ip: Ipv4Addr,
 ) -> Result<impl Routing, Error> {
     let (conn, handle, _) = rtnetlink::new_connection()?;
@@ -48,12 +47,12 @@ pub fn static_router(
         dns,
         dns_mechanism: None,
         dns_guard: None,
-        peer_ips,
         blokli_ip,
         handle,
         route_ops,
         wan_info: None,
         active_bypass_routes: Vec::new(),
+        worker_routing: false,
         blackholes_added: false,
         tun: None,
     })
@@ -62,7 +61,7 @@ pub fn static_router(
 /// Linux static router using route operations via netlink.
 ///
 /// All routing is owned explicitly by this struct via `RouteOps`:
-/// - bypass routes (peer IPs + RFC1918) via WAN — added before the TUN is created
+/// - the worker's table and RFC1918 bypass routes via WAN — added before the TUN is created
 /// - VPN split routes (`0.0.0.0/1`, `128.0.0.0/1`) + VPN subnet via wg0 — static after setup
 struct StaticRouter {
     /// The tunnel interface address (e.g. `10.128.0.5/32`) assigned to the TUN.
@@ -75,7 +74,6 @@ struct StaticRouter {
     dns_mechanism: Option<dns::Mechanism>,
     /// Hands `/etc/resolv.conf` back when dropped, covering the paths that never reach teardown.
     dns_guard: Option<resolv_conf::Managed>,
-    peer_ips: Vec<Ipv4Addr>,
     /// Real WAN-bound destination whose route picks the bypass device; a lookup key, never contacted.
     blokli_ip: Ipv4Addr,
     /// Netlink handle used for address + link-state assignment on the TUN.
@@ -85,6 +83,8 @@ struct StaticRouter {
     wan_info: Option<WanRoute>,
     /// Bypass routes currently installed: (dest_cidr, wan_device).
     active_bypass_routes: Vec<(String, String)>,
+    /// Whether the worker's ip rule and table may be installed.
+    worker_routing: bool,
     /// Whether IPv6 blackhole cleanup is still required.
     blackholes_added: bool,
     /// The created TUN device; holding it keeps root's fd (and the interface) alive.
@@ -101,6 +101,7 @@ impl StaticRouter {
             dns_mechanism_applied: self.dns_mechanism,
             blackholes_added: self.blackholes_added,
             bypass_routes: self.active_bypass_routes.clone(),
+            worker_routing: self.worker_routing,
             ..sweep::TeardownState::default()
         });
     }
@@ -114,7 +115,28 @@ impl StaticRouter {
         let (net, prefix) = VPN_TUNNEL_SUBNET;
         let cidr = format!("{}/{}", net, prefix);
         let _ = self.route_ops.route_del(&cidr, wireguard::WG_INTERFACE).await;
-        self.route_ops.route_add(&cidr, None, wireguard::WG_INTERFACE).await
+        self.route_ops.route_add(&cidr, None, wireguard::WG_INTERFACE).await?;
+        // The worker pings the exit's gateway through the tunnel it carries.
+        self.route_ops
+            .worker_route_add(&cidr, None, wireguard::WG_INTERFACE)
+            .await
+    }
+
+    /// Marked worker traffic leaves via the WAN even once the split routes take `main` over.
+    async fn install_worker_routing(&mut self, device: &str, gateway: Option<&str>) -> Result<(), Error> {
+        self.worker_routing = true;
+        self.persist_teardown_state();
+        self.route_ops.remove_worker_routing().await?;
+        self.route_ops.add_worker_rule().await?;
+        self.route_ops.worker_route_add("0.0.0.0/0", gateway, device).await
+    }
+
+    async fn remove_worker_routing(&mut self) {
+        match self.route_ops.remove_worker_routing().await {
+            Ok(()) => self.worker_routing = false,
+            Err(e) => tracing::warn!(%e, "failed to remove the worker routing table"),
+        }
+        self.persist_teardown_state();
     }
 
     async fn remove_vpn_routes(&self) {
@@ -127,7 +149,8 @@ impl StaticRouter {
         }
     }
 
-    async fn rollback_bypass_routes(&mut self) {
+    async fn rollback_wan_routes(&mut self) {
+        self.remove_worker_routing().await;
         let mut failed = Vec::new();
         for (dest, device) in self.active_bypass_routes.drain(..) {
             if let Err(e) = self.route_ops.route_del(&dest, &device).await {
@@ -246,16 +269,10 @@ impl Routing for StaticRouter {
         let gateway = wan_route.gateway.clone();
         tracing::debug!(device = %device, gateway = ?gateway, src_ip = ?wan_route.src_ip, "WAN interface for bypass routes");
 
-        // Phase 1: bypass routes before the TUN (avoids race with HOPR p2p connections)
-        for ip in &self.peer_ips.clone() {
-            let dest = ip.to_string();
-            let _ = self.route_ops.route_del(&dest, &device).await;
-            if let Err(e) = self.route_ops.route_add(&dest, gateway.as_deref(), &device).await {
-                self.rollback_bypass_routes().await;
-                return Err(e);
-            }
-            self.active_bypass_routes.push((dest, device.clone()));
-            self.persist_teardown_state();
+        // Phase 1: the worker's table before the TUN, so no worker flow ever takes the tunnel's routes
+        if let Err(e) = self.install_worker_routing(&device, gateway.as_deref()).await {
+            self.rollback_wan_routes().await;
+            return Err(e);
         }
         for (net, prefix) in RFC1918_BYPASS_NETS {
             let cidr = format!("{}/{}", net, prefix);
@@ -273,7 +290,7 @@ impl Routing for StaticRouter {
         let tun_device = match tun::Tun::create(wireguard::WG_INTERFACE) {
             Ok(t) => t,
             Err(e) => {
-                self.rollback_bypass_routes().await;
+                self.rollback_wan_routes().await;
                 return Err(e);
             }
         };
@@ -281,7 +298,7 @@ impl Routing for StaticRouter {
         self.tun = Some(tun_device);
         if let Err(e) = self.configure_interface().await {
             self.tun = None;
-            self.rollback_bypass_routes().await;
+            self.rollback_wan_routes().await;
             return Err(e);
         }
         tracing::debug!(%interface_name, "TUN created and configured");
@@ -290,7 +307,7 @@ impl Routing for StaticRouter {
         if let Err(e) = self.setup_vpn_routes().await {
             self.remove_vpn_routes().await;
             self.tun = None;
-            self.rollback_bypass_routes().await;
+            self.rollback_wan_routes().await;
             return Err(e);
         }
 
@@ -308,7 +325,7 @@ impl Routing for StaticRouter {
                     tracing::error!(%e, "refusing to connect without DNS diversion");
                     self.remove_vpn_routes().await;
                     self.tun = None;
-                    self.rollback_bypass_routes().await;
+                    self.rollback_wan_routes().await;
                     return Err(e);
                 }
             },
@@ -347,6 +364,7 @@ impl Routing for StaticRouter {
             }
         }
         self.active_bypass_routes = failed;
+        self.remove_worker_routing().await;
         self.wan_info = None;
         self.persist_teardown_state();
         tracing::info!("routing teardown complete");
@@ -368,32 +386,6 @@ impl Routing for StaticRouter {
             None => Ok(true),
             Some(r) => Ok(r.src_ip != snapshot.src_ip || r.gateway != snapshot.gateway),
         }
-    }
-
-    async fn add_peer_bypass_route(&mut self, ip: Ipv4Addr) -> Result<(), Error> {
-        let Some(ref wan) = self.wan_info else {
-            return Ok(());
-        };
-        let device = wan.device.clone();
-        let gateway = wan.gateway.clone();
-        let dest = ip.to_string();
-        let _ = self.route_ops.route_del(&dest, &device).await;
-        self.route_ops.route_add(&dest, gateway.as_deref(), &device).await?;
-        self.active_bypass_routes.push((dest, device));
-        self.persist_teardown_state();
-        Ok(())
-    }
-
-    async fn remove_peer_bypass_route(&mut self, ip: Ipv4Addr) -> Result<(), Error> {
-        let Some(ref wan) = self.wan_info else {
-            return Ok(());
-        };
-        let dest = ip.to_string();
-        let device = wan.device.clone();
-        self.route_ops.route_del(&dest, &device).await?;
-        self.active_bypass_routes.retain(|(d, _)| d != &dest);
-        self.persist_teardown_state();
-        Ok(())
     }
 }
 

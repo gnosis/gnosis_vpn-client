@@ -45,6 +45,7 @@ use std::{
 
 use crate::peer::Peer;
 use crate::route_health::RouteWalk;
+use crate::wan_resolver::WanResolver;
 use crate::{
     balance::{self, Balances},
     hopr::{
@@ -53,7 +54,7 @@ use crate::{
         types::{SessionClientMetadata, SplicedWgSession},
     },
     info::Info,
-    remote_data, wire,
+    wire,
 };
 
 /// Bounded, since a resolver behind the armed killswitch never answers.
@@ -889,8 +890,8 @@ fn extract_dns_hosts(multiaddrs: &[multiaddr::Multiaddr]) -> BTreeSet<String> {
 }
 
 /// The announced host's addresses that may carry a WAN bypass route; none when the lookup fails.
-pub(crate) async fn resolve_peer_host(host: &str) -> Option<Vec<Ipv4Addr>> {
-    match remote_data::resolve_ipv4(host, 0, PEER_HOST_RESOLVE_TIMEOUT).await {
+pub(crate) async fn resolve_peer_host(resolver: &WanResolver, host: &str) -> Option<Vec<Ipv4Addr>> {
+    match resolver.ipv4(host, PEER_HOST_RESOLVE_TIMEOUT).await {
         Ok(ipv4_addrs) => Some(
             ipv4_addrs
                 .into_iter()
@@ -969,7 +970,8 @@ mod tests {
 
     #[tokio::test]
     async fn resolve_peer_host_drops_addresses_that_must_not_be_routed() {
-        assert_eq!(resolve_peer_host("localhost").await, Some(vec![]));
+        let resolver = WanResolver::default();
+        assert_eq!(resolve_peer_host(&resolver, "127.0.0.1").await, Some(vec![]));
     }
 
     #[test]

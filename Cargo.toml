@@ -14,6 +14,7 @@ name = "gnosis_vpn"
 [workspace.dependencies]
 anyhow = { version = "~1.0.104" }
 async-trait = "~0.1.92"
+aya = "~0.16.0"
 backon = { version = "~1.6.0" }
 base64 = "~0.23.1"
 bytesize = "~2.7.0"
@@ -40,6 +41,9 @@ hopr-strategy = { version = "~13.0.0", default-features = false, features = [
 ] }
 # Pinned by BRANCH to match edgli's own `hopr-lib` pin: cargo treats `?branch=X#sha` and
 # `?rev=sha` as distinct sources, so mixing them vendors hoprnet twice and fails to compile.
+hickory-resolver = { version = "~0.26.4", default-features = false, features = [
+  "tokio",
+] }
 hopr-utils-session = { git = "https://github.com/hoprnet/hoprnet", branch = "master", features = [
   "runtime-tokio",
 ] }

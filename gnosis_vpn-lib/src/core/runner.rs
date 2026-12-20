@@ -27,6 +27,7 @@ use crate::hopr::types::SessionClientMetadata;
 use crate::hopr::{CowswapConfig, Hopr, HoprError, PixPool, config as hopr_config};
 use crate::probe;
 use crate::route_health::RouteWalk;
+use crate::wan_resolver::WanResolver;
 use crate::worker_params::{self, WorkerParams};
 use crate::{balance, connection, event, foreign_vpn, peer, ping, remote_data, wireguard};
 use gnosis_vpn_ipc::StartupIssueKind;
@@ -492,10 +493,16 @@ where
 }
 
 /// Looks up every announced hostname once.
-pub(crate) async fn resolve_peer_hosts(lookup: u64, hosts: BTreeSet<String>, results_sender: mpsc::Sender<Results>) {
+pub(crate) async fn resolve_peer_hosts(
+    resolver: WanResolver,
+    lookup: u64,
+    hosts: BTreeSet<String>,
+    results_sender: mpsc::Sender<Results>,
+) {
+    let resolver = &resolver;
     let resolved = futures_util::stream::iter(hosts)
         .map(|host| async move {
-            let ipv4_addrs = resolve_peer_host(&host).await;
+            let ipv4_addrs = resolve_peer_host(resolver, &host).await;
             ipv4_addrs.map(|ipv4_addrs| (host, ipv4_addrs))
         })
         .buffer_unordered(PEER_HOST_RESOLVE_CONCURRENCY)

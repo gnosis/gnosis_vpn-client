@@ -16,7 +16,8 @@ use gnosis_vpn_ipc as ipc;
 use gnosis_vpn_lib::core::{self, Core, startup_issue};
 use gnosis_vpn_lib::event::{CoreToWorker, ResponseFromRoot, RootToWorker, WorkerToCore, WorkerToRoot};
 use gnosis_vpn_lib::hopr::hopr_lib;
-use gnosis_vpn_lib::{command, config, logging, socket, worker_params};
+use gnosis_vpn_lib::wan_resolver::WanResolver;
+use gnosis_vpn_lib::{command, config, logging, socket, worker_identity, worker_params};
 
 mod cli;
 // Avoid musl's default allocator due to degraded performance
@@ -32,12 +33,14 @@ struct State {
     pending_startup: Option<PendingStartup>,
     lookup_sender: mpsc::Sender<NetworkLookup>,
     lookup_receiver: mpsc::Receiver<NetworkLookup>,
+    /// Shared with the Blokli lookup and the core, so root's updates reach every later lookup.
+    wan_resolver: WanResolver,
 }
 
 /// Core init waits until Blokli names the network that keys the identity; status answers from here meanwhile.
 struct PendingStartup {
     config: config::Config,
-    /// Kept so a Disconnect can restart the lookup without the pin.
+    /// Kept so a Disconnect can restart the lookup unarmed.
     spawn_params: worker_params::SpawnParams,
     target_dest_id: Option<String>,
     issue: Option<ipc::StartupIssue>,
@@ -281,6 +284,11 @@ async fn send_to_root(
 }
 
 fn main() {
+    // Before the runtime starts threads and before any file or socket exists.
+    if let Err(error) = settle_identity() {
+        eprintln!("refusing to run: {error}");
+        process::exit(exitcode::NOPERM);
+    }
     match hopr_lib::prepare_tokio_runtime(None, None, None) {
         Ok(rt) => {
             rt.block_on(main_inner());
@@ -290,6 +298,18 @@ fn main() {
             process::exit(exitcode::IOERR);
         }
     }
+}
+
+/// Linux identifies the worker by its cgroup; it only has to keep other processes off its sockets.
+#[cfg(target_os = "linux")]
+fn settle_identity() -> Result<(), worker_identity::Error> {
+    worker_identity::deny_process_access()
+}
+
+/// pf passes the worker by its effective gid, so no other id may remain reachable.
+#[cfg(target_os = "macos")]
+fn settle_identity() -> Result<(), worker_identity::Error> {
+    worker_identity::settle_worker_ids()
 }
 
 async fn main_inner() {
@@ -361,6 +381,7 @@ impl State {
             pending_startup: None,
             lookup_sender,
             lookup_receiver,
+            wan_resolver: WanResolver::default(),
         }
     }
 
@@ -392,6 +413,10 @@ impl State {
                 tracing::debug!("received force reconnect from root");
                 IncomingResolution::ForceReconnectToCore
             }
+            RootToWorker::WanDns { servers } => {
+                self.wan_resolver.set_servers(servers);
+                IncomingResolution::SustainLoop
+            }
             RootToWorker::ResponseFromRoot(response) => {
                 tracing::debug!(?response, "received response from root");
                 IncomingResolution::ResponseToCore(Box::new(response))
@@ -420,6 +445,7 @@ impl State {
             return IncomingResolution::SustainLoop;
         }
         tracing::debug!(?config, ?spawn_params, "received startup params from root");
+        self.wan_resolver.set_servers(spawn_params.wan_dns());
         let lookup = self.spawn_network_lookup(&config, spawn_params.clone());
         self.pending_startup = Some(PendingStartup {
             config,
@@ -437,6 +463,7 @@ impl State {
         spawn_params: worker_params::SpawnParams,
     ) -> tokio::task::JoinHandle<()> {
         let sender = self.lookup_sender.clone();
+        let wan_resolver = self.wan_resolver.clone();
         let (request_timeout, resolve_timeout) = (config.blokli.request_timeout, config.blokli.resolve_timeout);
         tokio::spawn(async move {
             let on_failure = |kind, message| {
@@ -444,7 +471,7 @@ impl State {
                 let _ = sender.try_send(NetworkLookup::Failed { kind, message });
             };
             let params = spawn_params
-                .query_network(request_timeout, resolve_timeout, on_failure)
+                .query_network(wan_resolver, request_timeout, resolve_timeout, on_failure)
                 .await;
             let _ = sender.send(NetworkLookup::Found(Box::new(params))).await;
         })
@@ -456,12 +483,12 @@ impl State {
             return IncomingResolution::SustainLoop;
         };
         pending.target_dest_id = None;
-        if pending.spawn_params.is_pinned() {
-            tracing::info!("killswitch lifted before core init - looking blokli up again");
+        if pending.spawn_params.killswitch_armed() {
+            tracing::info!("killswitch lifted before core init - restarting the lookup unarmed");
             pending.lookup.abort();
-            // A fresh channel drops anything the pinned lookup already queued.
+            // A fresh channel drops anything the armed lookup already queued.
             (self.lookup_sender, self.lookup_receiver) = mpsc::channel(8);
-            pending.spawn_params = pending.spawn_params.without_pin();
+            pending.spawn_params.lift_killswitch();
             pending.lookup = self.spawn_network_lookup(&pending.config, pending.spawn_params.clone());
         }
         self.pending_startup = Some(pending);
@@ -660,7 +687,6 @@ mod tests {
             spawn_params: worker_params::SpawnParams::new(
                 worker_params::AllowFlags::default(),
                 "https://blokli.invalid".parse().expect("valid url"),
-                None,
                 gnosis_vpn_lib::hopr::DEFAULT_COW_API_URL.parse().expect("valid url"),
                 gnosis_vpn_lib::dirs::user_dirs(std::path::Path::new("/tmp")),
             ),
@@ -690,19 +716,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn disconnect_before_core_init_drops_the_target_and_the_pin() {
+    async fn disconnect_before_core_init_drops_the_target_and_the_armed_flag() {
         let (root_end, _worker_end) = TokioUnixStream::pair().expect("socket pair");
         let (_, writer) = io::split(root_end);
         let mut state = State::new(BufWriter::new(writer));
         let mut startup = pending(None);
         startup.target_dest_id = Some("exit-1".to_string());
-        startup.spawn_params = worker_params::SpawnParams::new(
-            worker_params::AllowFlags::default(),
-            "https://blokli.invalid".parse().expect("valid url"),
-            Some(std::net::Ipv4Addr::new(203, 0, 113, 7)),
-            gnosis_vpn_lib::hopr::DEFAULT_COW_API_URL.parse().expect("valid url"),
-            gnosis_vpn_lib::dirs::user_dirs(std::path::Path::new("/tmp")),
-        );
+        startup.spawn_params = startup.spawn_params.armed();
         state.pending_startup = Some(startup);
 
         let resolution = state.disconnect_before_core(7);
@@ -717,7 +737,7 @@ mod tests {
         ));
         let pending = state.pending_startup.take().expect("still pending");
         assert_eq!(pending.target_dest_id, None);
-        assert!(!pending.spawn_params.is_pinned());
+        assert!(!pending.spawn_params.killswitch_armed());
         pending.lookup.abort();
     }
 

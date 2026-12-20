@@ -54,6 +54,9 @@ pub enum Error {
 #[cfg(target_os = "linux")]
 pub const WORKER_MARK: u32 = 0x6776;
 
+#[cfg(target_os = "macos")]
+pub const ENV_VAR_WORKER_GID: &str = "GNOSISVPN_WORKER_GID";
+
 #[cfg(target_os = "linux")]
 const CGROUP_MOUNT: &str = "/sys/fs/cgroup";
 
@@ -419,7 +422,10 @@ mod macos_tests {
         let members = "staff                root someone\nworkers              someone\n";
         let groups = group_records(gids, members, "");
         let workers = groups.iter().find(|group| group.name == "workers").expect("workers");
-        assert_eq!((workers.gid, workers.members.clone()), (401, vec!["someone".to_string()]));
+        assert_eq!(
+            (workers.gid, workers.members.clone()),
+            (401, vec!["someone".to_string()])
+        );
         let empty = groups.iter().find(|group| group.name == "empty").expect("empty");
         assert!(empty.members.is_empty());
 

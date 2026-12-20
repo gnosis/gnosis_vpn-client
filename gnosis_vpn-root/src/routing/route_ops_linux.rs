@@ -6,6 +6,9 @@ use async_trait::async_trait;
 use futures::TryStreamExt;
 use rtnetlink::packet_route::link::LinkAttribute;
 use rtnetlink::packet_route::route::{RouteAddress, RouteAttribute};
+use rtnetlink::packet_route::rule::{RuleAction, RuleAttribute};
+
+use gnosis_vpn_lib::worker_identity::WORKER_MARK;
 use std::net::Ipv4Addr;
 use std::str::FromStr;
 
@@ -46,6 +49,68 @@ impl NetlinkRouteOps {
             // Host route
             Ok((addr, 32))
         }
+    }
+
+    /// Marked worker sockets look routes up in table `WORKER_MARK`, ahead of the tunnel's split routes in `main`.
+    pub async fn add_worker_rule(&self) -> Result<(), Error> {
+        self.handle
+            .rule()
+            .add()
+            .v4()
+            .fw_mark(WORKER_MARK)
+            .table_id(WORKER_MARK)
+            .priority(WORKER_MARK)
+            .action(RuleAction::ToTable)
+            .execute()
+            .await?;
+        Ok(())
+    }
+
+    /// A route in the worker's table.
+    pub async fn worker_route_add(&self, dest: &str, gateway: Option<&str>, device: &str) -> Result<(), Error> {
+        let (addr, prefix_len) = Self::parse_dest(dest)?;
+        let if_index = self.resolve_ifindex(device).await?;
+        let mut builder = rtnetlink::RouteMessageBuilder::<Ipv4Addr>::default()
+            .destination_prefix(addr, prefix_len)
+            .output_interface(if_index)
+            .table_id(WORKER_MARK);
+        if let Some(gw_str) = gateway {
+            let gw = Ipv4Addr::from_str(gw_str).map_err(|e| Error::General(format!("invalid gateway address: {e}")))?;
+            builder = builder.gateway(gw);
+        }
+        self.handle.route().add(builder.build()).execute().await?;
+        Ok(())
+    }
+
+    /// Removes the worker rule and every route in its table; idempotent.
+    pub async fn remove_worker_routing(&self) -> Result<(), Error> {
+        let rules: Vec<_> = self
+            .handle
+            .rule()
+            .get(rtnetlink::IpVersion::V4)
+            .execute()
+            .try_collect()
+            .await?;
+        for rule in rules {
+            let is_worker_rule = rule.attributes.contains(&RuleAttribute::FwMark(WORKER_MARK));
+            if is_worker_rule {
+                self.handle.rule().del(rule).execute().await?;
+            }
+        }
+        let routes: Vec<_> = self
+            .handle
+            .route()
+            .get(rtnetlink::RouteMessageBuilder::<Ipv4Addr>::default().build())
+            .execute()
+            .try_collect()
+            .await?;
+        for route in routes {
+            let in_worker_table = route.attributes.contains(&RouteAttribute::Table(WORKER_MARK));
+            if in_worker_table {
+                self.handle.route().del(route).execute().await?;
+            }
+        }
+        Ok(())
     }
 
     /// Resolve a device name to its interface index.
@@ -332,5 +397,71 @@ mod tests {
     fn parse_dest_rejects_invalid_address() {
         assert!(NetlinkRouteOps::parse_dest("not-an-ip").is_err());
         assert!(NetlinkRouteOps::parse_dest("1.2.3.4/256").is_err()); // 256 overflows u8
+    }
+
+    /// The device `ip route get` picks for `dest`, optionally as marked worker traffic.
+    fn route_device(dest: &str, mark: Option<u32>) -> String {
+        let mut args = vec!["-4".to_string(), "route".into(), "get".into(), dest.into()];
+        if let Some(mark) = mark {
+            args.extend(["mark".into(), format!("{mark:#x}")]);
+        }
+        let output = std::process::Command::new("ip")
+            .args(&args)
+            .output()
+            .expect("ip route get");
+        let text = String::from_utf8_lossy(&output.stdout).to_string();
+        let tokens: Vec<&str> = text.split_whitespace().collect();
+        tokens
+            .windows(2)
+            .find(|pair| pair[0] == "dev")
+            .map(|pair| pair[1].to_string())
+            .unwrap_or_default()
+    }
+
+    /// A WAN link and a tunnel that takes over `main` with split routes, as during a connection.
+    fn wan_and_tunnel_links() {
+        let steps: [&[&str]; 8] = [
+            &["link", "add", "gvpnwan0", "type", "dummy"],
+            &["link", "set", "gvpnwan0", "up"],
+            &["addr", "add", "192.0.2.2/24", "dev", "gvpnwan0"],
+            &["link", "add", "gvpntun0", "type", "dummy"],
+            &["link", "set", "gvpntun0", "up"],
+            &["addr", "add", "10.128.0.5/32", "dev", "gvpntun0"],
+            &["route", "add", "0.0.0.0/1", "dev", "gvpntun0"],
+            &["route", "add", "128.0.0.0/1", "dev", "gvpntun0"],
+        ];
+        for args in steps {
+            let status = std::process::Command::new("ip").args(args).status().expect("ip");
+            assert!(status.success(), "ip {args:?}");
+        }
+    }
+
+    // Needs CAP_NET_ADMIN: unshare -rn <test binary> --ignored --test-threads=1 netns_
+    #[tokio::test]
+    #[ignore]
+    async fn netns_marked_worker_traffic_takes_the_wan_and_reaches_the_tunnel_subnet() {
+        wan_and_tunnel_links();
+        let (connection, handle, _) = rtnetlink::new_connection().expect("netlink");
+        tokio::spawn(connection);
+        let ops = NetlinkRouteOps::new(handle);
+
+        ops.add_worker_rule().await.expect("worker rule");
+        ops.worker_route_add("0.0.0.0/0", Some("192.0.2.1"), "gvpnwan0")
+            .await
+            .expect("worker default");
+        ops.worker_route_add("10.128.0.0/9", None, "gvpntun0")
+            .await
+            .expect("worker tunnel subnet");
+        let marked_public = route_device("198.51.100.7", Some(WORKER_MARK));
+        let unmarked_public = route_device("198.51.100.7", None);
+        let marked_gateway = route_device("10.128.0.1", Some(WORKER_MARK));
+
+        ops.remove_worker_routing().await.expect("remove worker routing");
+        let marked_after_removal = route_device("198.51.100.7", Some(WORKER_MARK));
+
+        assert_eq!(marked_public, "gvpnwan0");
+        assert_eq!(unmarked_public, "gvpntun0");
+        assert_eq!(marked_gateway, "gvpntun0");
+        assert_eq!(marked_after_removal, "gvpntun0");
     }
 }

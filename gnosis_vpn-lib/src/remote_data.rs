@@ -3,9 +3,9 @@ use edgli::{BlokliDnsOverride, BlokliEndpoint, FailureKind};
 use gnosis_vpn_ipc::StartupIssueKind;
 use reqwest::header::{self, HeaderMap, HeaderValue};
 use thiserror::Error;
-use tokio::net;
 
-use std::io;
+use crate::wan_resolver::{self, WanResolver};
+
 use std::net::{IpAddr, Ipv4Addr};
 use std::time::Duration;
 
@@ -13,14 +13,10 @@ use std::time::Duration;
 pub enum Error {
     #[error("Host not found in the provided URL")]
     NoHost,
-    #[error("Port not found or unknown in the provided URL")]
-    UnknownPort,
     #[error("Host has no IPv4 address")]
     NoIpv4,
-    #[error("IO error: {0}")]
-    IO(#[from] io::Error),
-    #[error("resolving the host timed out")]
-    ResolveTimeout,
+    #[error(transparent)]
+    Resolve(#[from] wan_resolver::Error),
     #[error("Blokli query failed: {message}")]
     Blokli { kind: FailureKind, message: String },
 }
@@ -29,10 +25,9 @@ impl Error {
     /// How the app explains this failure while it blocks startup.
     pub fn startup_issue_kind(&self) -> StartupIssueKind {
         match self {
-            // Only the system resolver does IO here.
-            Error::IO(_) | Error::NoIpv4 | Error::ResolveTimeout => StartupIssueKind::Unreachable,
+            Error::Resolve(_) | Error::NoIpv4 => StartupIssueKind::Unreachable,
             Error::Blokli { kind, .. } => crate::core::startup_issue::kind(*kind),
-            Error::NoHost | Error::UnknownPort => StartupIssueKind::Other,
+            Error::NoHost => StartupIssueKind::Other,
         }
     }
 }
@@ -65,24 +60,13 @@ pub fn backoff_expo_short_delay() -> ExponentialBuilder {
 }
 
 /// Every address, so a round-robin answer does not read as Blokli moving.
-pub async fn resolve_blokli_ips(url: &url::Url, timeout: Duration) -> Result<Vec<Ipv4Addr>, Error> {
+pub async fn resolve_blokli_ips(
+    resolver: &WanResolver,
+    url: &url::Url,
+    timeout: Duration,
+) -> Result<Vec<Ipv4Addr>, Error> {
     let host = url.host_str().ok_or(Error::NoHost)?;
-    let port = url.port_or_known_default().ok_or(Error::UnknownPort)?;
-    resolve_ipv4(host, port, timeout).await
-}
-
-/// The host's IPv4 addresses from the system resolver; bounded, since a resolver behind the armed killswitch never answers.
-pub async fn resolve_ipv4(host: &str, port: u16, timeout: Duration) -> Result<Vec<Ipv4Addr>, Error> {
-    let addrs = tokio::time::timeout(timeout, net::lookup_host((host, port)))
-        .await
-        .map_err(|_| Error::ResolveTimeout)??;
-    let ipv4_addrs = addrs
-        .filter_map(|addr| match addr.ip() {
-            IpAddr::V4(ipv4) => Some(ipv4),
-            IpAddr::V6(_) => None,
-        })
-        .collect();
-    Ok(ipv4_addrs)
+    Ok(resolver.ipv4(host, timeout).await?)
 }
 
 /// Blokli's `chainInfo.network`, through the already pinned address.
@@ -114,7 +98,7 @@ mod tests {
     #[test]
     fn a_failed_lookup_is_unreachable_and_a_bad_url_is_not() {
         assert_eq!(
-            Error::IO(io::Error::other("no such host")).startup_issue_kind(),
+            Error::Resolve(wan_resolver::Error::Timeout).startup_issue_kind(),
             StartupIssueKind::Unreachable
         );
         assert_eq!(Error::NoIpv4.startup_issue_kind(), StartupIssueKind::Unreachable);

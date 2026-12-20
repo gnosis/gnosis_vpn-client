@@ -307,6 +307,7 @@ pub fn startup_plan(persisted: &Result<Option<PersistedKillswitch>, StateError>)
     StartupPlan::Reset
 }
 
+#[cfg(target_os = "linux")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EarlyBoot {
     Block,
@@ -314,6 +315,7 @@ pub enum EarlyBoot {
 }
 
 /// Blocks exactly when the service's start would, so users who never connected see no boot-time block.
+#[cfg(target_os = "linux")]
 pub fn early_boot(persisted: &Result<Option<PersistedKillswitch>, StateError>) -> EarlyBoot {
     match startup_plan(persisted) {
         StartupPlan::Block { .. } => EarlyBoot::Block,
@@ -703,16 +705,19 @@ mod tests {
 
     // Early boot
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn early_boot_blocks_a_secured_state() {
         assert_eq!(early_boot(&Ok(Some(connected()))), EarlyBoot::Block);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn early_boot_blocks_under_lockdown() {
         assert_eq!(early_boot(&Ok(Some(idle_in_lockdown()))), EarlyBoot::Block);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn early_boot_blocks_an_unreadable_state() {
         let unreadable = Err(StateError::Untrusted {
@@ -721,6 +726,7 @@ mod tests {
         assert_eq!(early_boot(&unreadable), EarlyBoot::Block);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn early_boot_leaves_an_unsecured_host_alone() {
         assert_eq!(early_boot(&Ok(None)), EarlyBoot::LeaveAlone);

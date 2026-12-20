@@ -12,7 +12,7 @@ use tokio::task::JoinSet;
 use tokio::time;
 use tokio_util::sync::CancellationToken;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::fs::File;
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr};
@@ -29,6 +29,8 @@ use gnosis_vpn_lib::config::{self, Config};
 use gnosis_vpn_lib::event::{RequestToRoot, ResponseFromRoot, RootToWorker, WorkerToRoot};
 use gnosis_vpn_lib::killswitch::TunnelAccess;
 use gnosis_vpn_lib::worker::{self, WorkerOwner};
+#[cfg(target_os = "macos")]
+use gnosis_vpn_lib::worker_identity;
 use gnosis_vpn_lib::{dirs, hopr, logging, ping, socket};
 
 use killswitch_policy::{
@@ -43,6 +45,9 @@ mod network_info;
 mod routing;
 mod routing_actor;
 mod traffic;
+mod wan_dns;
+#[cfg(target_os = "linux")]
+mod worker_cgroup;
 
 // Avoid musl's default allocator due to degraded performance
 // https://nickb.dev/blog/default-musl-allocator-considered-harmful-to-performance
@@ -77,12 +82,10 @@ struct DaemonState {
     worker_owner: Option<WorkerOwner>,
     /// Whose killswitch is armed; outlives a crashed owner so no other user can lift it.
     killswitch_holder: Option<u32>,
-    /// The last address a worker reported; pins the next spawn while the killswitch blocks DNS.
-    blokli_ip: Option<Ipv4Addr>,
-    /// The last peer hostname answers a worker reported; pin the next spawn while the killswitch blocks DNS.
-    peer_hosts: BTreeMap<String, Vec<Ipv4Addr>>,
-    /// Mirrors the routing actor's policy: a worker can only look Blokli up while this is false.
+    /// Mirrors the routing actor's policy; a worker spawned armed keeps payment traffic off the WAN.
     killswitch_armed: bool,
+    /// The WAN link's DNS servers as last read; the worker resolves its WAN names with them.
+    wan_dns: Vec<IpAddr>,
     /// The config file as read; workers run [`DaemonState::effective_config`].
     config: Config,
     /// The mode the app asked for; a restarted service takes it from the persisted target, else runs normal mode.
@@ -126,6 +129,12 @@ struct DaemonState {
     /// A backoff respawn is due; Disconnect and StopClient cancel it.
     respawn_pending: bool,
     respawn_channel: (mpsc::Sender<()>, mpsc::Receiver<()>),
+    /// Keeps the mark program attached for this root's lifetime.
+    #[cfg(target_os = "linux")]
+    worker_cgroup: worker_cgroup::WorkerCgroup,
+    /// The only gid pf passes; the installer picks it.
+    #[cfg(target_os = "macos")]
+    worker_gid: u32,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -538,6 +547,22 @@ async fn daemon(args: cli::Cli) -> Result<(), exitcode::ExitCode> {
         }
     })?;
 
+    // Before any spawn: the worker is let out only by this identity.
+    #[cfg(target_os = "linux")]
+    let worker_cgroup = worker_cgroup::WorkerCgroup::install().map_err(|error| {
+        tracing::error!(%error, "unable to set up the worker cgroup");
+        exitcode::UNAVAILABLE
+    })?;
+    #[cfg(target_os = "macos")]
+    let worker_gid = args.worker_gid;
+    #[cfg(target_os = "macos")]
+    worker_identity::check_gid_unclaimed_in_directory(worker_gid)
+        .await
+        .map_err(|error| {
+            tracing::error!(%error, worker_gid, "refusing a worker gid another account can take");
+            exitcode::CONFIG
+        })?;
+
     let network_info = network_info::NetworkInfo::gather().await;
     tracing::info!(%network_info, "host network info");
 
@@ -593,20 +618,25 @@ async fn daemon(args: cli::Cli) -> Result<(), exitcode::ExitCode> {
     let (reconnect_tx, reconnect_rx) = mpsc::channel(1);
 
     let cancel_routing_actor = CancellationToken::new();
-    let (routing_actor_sender, routing_actor_handle) =
-        routing_actor::start(cancel_routing_actor.clone(), reconnect_tx, kept_recovery_state).map_err(|error| {
-            tracing::error!(?error, "failed to initialize firewall");
-            exitcode::UNAVAILABLE
-        })?;
+    let (routing_actor_sender, routing_actor_handle) = routing_actor::start(
+        cancel_routing_actor.clone(),
+        reconnect_tx,
+        kept_recovery_state,
+        #[cfg(target_os = "macos")]
+        worker_gid,
+    )
+    .map_err(|error| {
+        tracing::error!(?error, "failed to initialize firewall");
+        exitcode::UNAVAILABLE
+    })?;
 
     let mut state = DaemonState {
         cli: args,
         worker_binary,
         worker_owner: None,
         killswitch_holder: None,
-        blokli_ip: None,
-        peer_hosts: BTreeMap::new(),
         killswitch_armed: false,
+        wan_dns: Vec::new(),
         config,
         mode: ipc::Mode::Normal,
         config_path,
@@ -632,6 +662,10 @@ async fn daemon(args: cli::Cli) -> Result<(), exitcode::ExitCode> {
         respawn_backoff: killswitch_policy::respawn_backoff(),
         respawn_pending: false,
         respawn_channel: mpsc::channel(1),
+        #[cfg(target_os = "linux")]
+        worker_cgroup,
+        #[cfg(target_os = "macos")]
+        worker_gid,
     };
     state.apply_startup_plan(startup_plan).await;
     let res = state
@@ -849,6 +883,7 @@ async fn write_pidfile(pid_file: &Option<PathBuf>) -> Result<(), exitcode::ExitC
 async fn main() {
     let args = match cli::parse() {
         cli::Invocation::Service(args) => *args,
+        #[cfg(target_os = "linux")]
         cli::Invocation::EarlyBootBlock(args) => {
             if let Err(code) = early_boot_block(&args.config_path).await {
                 process::exit(code);
@@ -868,6 +903,7 @@ async fn main() {
 }
 
 /// Runs before `network-pre.target`: no socket, no worker; the service start takes the table over.
+#[cfg(target_os = "linux")]
 async fn early_boot_block(config_path: &Path) -> Result<(), exitcode::ExitCode> {
     logging::setup_stdout();
     let loaded = killswitch_policy::load_at(&killswitch_policy::state_dir());
@@ -895,7 +931,7 @@ async fn early_boot_block(config_path: &Path) -> Result<(), exitcode::ExitCode> 
         Err(error) => tracing::warn!(%error, "failed to capture firewall recovery state"),
     }
     firewall
-        .apply_policy(&TunnelAccess::Closed, &[], lan_lockdown)
+        .apply_policy(&TunnelAccess::Closed, lan_lockdown)
         .map_err(|error| {
             tracing::error!(%error, "failed to apply the early-boot block");
             exitcode::OSERR
@@ -941,11 +977,28 @@ impl DaemonState {
     /// Fire-and-forget: the worker sends no acknowledgment.
     async fn force_reconnect_on_network_change(&mut self) {
         tracing::info!("network changed — triggering HOPR session reconnect");
+        self.refresh_wan_dns().await;
         if matches!(self.shutdown_ongoing, Shutdown::None)
             && let Some(ref mut child) = self.worker_child
             && let Err(e) = send_to_worker(RootToWorker::ForceReconnect, &mut child.socket_writer).await
         {
             tracing::warn!(?e, "failed to send ForceReconnect to worker");
+        }
+    }
+
+    /// Re-reads the WAN servers and hands changes to a running worker; an empty read keeps the last ones.
+    async fn refresh_wan_dns(&mut self) {
+        let servers = wan_dns::read().await;
+        let changed = !servers.is_empty() && servers != self.wan_dns;
+        if !changed {
+            return;
+        }
+        tracing::info!(?servers, "WAN DNS servers changed");
+        self.wan_dns = servers.clone();
+        if matches!(self.shutdown_ongoing, Shutdown::None)
+            && let Some(ref mut child) = self.worker_child
+        {
+            send_to_worker_lossy(RootToWorker::WanDns { servers }, &mut child.socket_writer).await;
         }
     }
 
@@ -1357,13 +1410,12 @@ impl DaemonState {
         Ok(())
     }
 
-    async fn apply_killswitch(&mut self, tunnel: TunnelAccess, ips: Vec<IpAddr>) -> Result<(), String> {
+    async fn apply_killswitch(&mut self, tunnel: TunnelAccess) -> Result<(), String> {
         let tunnel_policy = tunnel.clone();
         let (reply_tx, reply_rx) = oneshot::channel();
         let _ = self
             .routing_actor_sender
-            .send(routing_actor::Msg::SetAllowedIps {
-                ips,
+            .send(routing_actor::Msg::ApplyPolicy {
                 tunnel,
                 lan_lockdown: self.config.connection.lan_lockdown,
                 reply: reply_tx,
@@ -1403,23 +1455,15 @@ impl DaemonState {
     async fn incoming_worker_request(&mut self, request: RequestToRoot) -> Result<(), exitcode::ExitCode> {
         tracing::debug!(?request, "received worker request to root");
         match request {
-            RequestToRoot::KillswitchLockdown {
-                request_id,
-                peer_ips,
-                peer_hosts,
-                blokli_ip,
-                tunnel,
-            } => {
+            RequestToRoot::KillswitchLockdown { request_id, tunnel } => {
                 // A stop may have lifted the killswitch while this request was in flight; never re-arm after it.
                 if !matches!(self.shutdown_ongoing, Shutdown::None) {
                     tracing::info!(request_id, "ignoring killswitch lockdown during worker shutdown");
                     return Ok(());
                 }
-                self.blokli_ip = Some(blokli_ip);
-                self.peer_hosts = peer_hosts;
-                let mut ips: Vec<IpAddr> = peer_ips.into_iter().map(IpAddr::V4).collect();
-                ips.push(IpAddr::V4(blokli_ip));
-                let res = self.apply_killswitch(tunnel, ips).await;
+                // Each connect starts here, so the worker's lookups for it see the current WAN.
+                self.refresh_wan_dns().await;
+                let res = self.apply_killswitch(tunnel).await;
                 self.killswitch_armed |= res.is_ok();
                 if matches!(self.shutdown_ongoing, Shutdown::None)
                     && let Some(ref mut child) = self.worker_child
@@ -1437,14 +1481,19 @@ impl DaemonState {
                 interface_address,
                 mtu,
                 dns,
-                mut peer_ips,
                 blokli_ip,
+                #[cfg(target_os = "macos")]
+                peer_ips,
             } => {
-                self.blokli_ip = Some(blokli_ip);
-                // Blokli stays on the WAN like the peers, or the worker's chain access would depend on its own tunnel.
-                peer_ips.push(blokli_ip);
                 let res = match self
-                    .setup_static_routing(interface_address, mtu, dns, peer_ips, blokli_ip)
+                    .setup_static_routing(
+                        interface_address,
+                        mtu,
+                        dns,
+                        blokli_ip,
+                        #[cfg(target_os = "macos")]
+                        peer_ips,
+                    )
                     .await
                 {
                     Ok((interface, tun_fd)) => match self.worker_child {
@@ -1523,6 +1572,7 @@ impl DaemonState {
             }
             RequestToRoot::UpdatePeerIps { peer_ips } => {
                 self.traffic.update_hopr_peers(&peer_ips);
+                #[cfg(target_os = "macos")]
                 let _ = self
                     .routing_actor_sender
                     .send(routing_actor::Msg::UpdatePeerIps { peer_ips })
@@ -1652,7 +1702,7 @@ impl DaemonState {
             resume = resume.is_some(),
             "keeping the killswitch from the previous run"
         );
-        if let Err(error) = self.apply_killswitch(TunnelAccess::Closed, Vec::new()).await {
+        if let Err(error) = self.apply_killswitch(TunnelAccess::Closed).await {
             tracing::error!(%error, "failed to apply the startup block");
         }
         self.killswitch_armed = true;
@@ -1707,7 +1757,7 @@ impl DaemonState {
             }
             StopOutcome::LiftToBlocked => {
                 self.set_secured(None);
-                if let Err(error) = self.apply_killswitch(TunnelAccess::Closed, Vec::new()).await {
+                if let Err(error) = self.apply_killswitch(TunnelAccess::Closed).await {
                     tracing::error!(%error, "failed to block on exit");
                 }
                 ExitFirewall::Keep
@@ -1771,6 +1821,15 @@ impl DaemonState {
     }
 
     /// Every failure is a reason for `SpawnFailed`, never a root exit; the caller decides what to forget.
+    /// An unmarked worker fails closed, so a failed move is a failed spawn.
+    #[cfg(target_os = "linux")]
+    fn adopt_into_worker_cgroup(&self, child: &tokio::process::Child) -> Result<(), String> {
+        let pid = child
+            .id()
+            .ok_or_else(|| "worker exited before joining its cgroup".to_string())?;
+        self.worker_cgroup.adopt(pid).map_err(|error| error.to_string())
+    }
+
     async fn setup_worker(&mut self) -> Result<(), String> {
         let owner = self
             .worker_owner
@@ -1823,10 +1882,16 @@ impl DaemonState {
             .env("HOME", &owner.home)
             .env("USER", &owner.name)
             .env("LOGNAME", &owner.name)
-            .env(hopr::CURVY_ZK_DIR_ENV, &self.config.curvy_zk_dir)
-            // std clears the supplementary groups on the uid drop; only the primary gid remains.
-            .uid(owner.uid)
-            .gid(owner.gid);
+            .env(hopr::CURVY_ZK_DIR_ENV, &self.config.curvy_zk_dir);
+        // std clears the supplementary groups on the uid drop; only the primary gid remains.
+        #[cfg(target_os = "linux")]
+        worker_command.uid(owner.uid).gid(owner.gid);
+        // pf passes the worker by this gid; the worker verifies it holds nothing else.
+        #[cfg(target_os = "macos")]
+        {
+            let ids = worker_identity::spawn_ids(&owner, self.worker_gid);
+            worker_command.uid(ids.uid).gid(ids.gid);
+        }
 
         // Before spawn, so only the startup send can fail with a worker running, and that path kills it.
         parent_socket.set_nonblocking(true).map_err(|err| {
@@ -1850,6 +1915,12 @@ impl DaemonState {
             tracing::error!(error = ?err, uid = owner.uid, "unable to spawn worker process");
             format!("spawn: {err}")
         })?;
+        #[cfg(target_os = "linux")]
+        if let Err(error) = self.adopt_into_worker_cgroup(&child) {
+            tracing::error!(%error, "unable to move the worker into its cgroup");
+            let _ = child.start_kill();
+            return Err(error);
+        }
 
         // root <-> worker communication setup
         tracing::debug!("splitting unix stream into reader and writer halves");
@@ -1859,17 +1930,14 @@ impl DaemonState {
         let mut socket_writer = BufWriter::new(writer_half);
 
         // send initial configuration and resources to worker
-        // Armed means DNS is blocked, so the new worker cannot look Blokli up itself.
-        let pinned_blokli_ip = self.blokli_ip.filter(|_| self.killswitch_armed);
-        let pinned_peer_hosts = if self.killswitch_armed {
-            self.peer_hosts.clone()
-        } else {
-            BTreeMap::new()
-        };
-        let spawn_params = self
+        self.refresh_wan_dns().await;
+        let mut spawn_params = self
             .cli
-            .spawn_params(pinned_blokli_ip, owner.dirs.clone())
-            .with_pinned_peer_hosts(pinned_peer_hosts);
+            .spawn_params(owner.dirs.clone())
+            .with_wan_dns(self.wan_dns.clone());
+        if self.killswitch_armed {
+            spawn_params = spawn_params.armed();
+        }
         self.worker_mode = Some(self.mode);
         let delivered = send_to_worker(
             RootToWorker::StartupParams {
@@ -1980,9 +2048,21 @@ impl DaemonState {
         interface_address: String,
         mtu: u32,
         dns: Option<String>,
-        peer_ips: Vec<Ipv4Addr>,
         blokli_ip: Ipv4Addr,
+        #[cfg(target_os = "macos")] peer_ips: Vec<Ipv4Addr>,
     ) -> Result<(String, OwnedFd), String> {
+        // macOS still routes the worker's WAN destinations by address; Linux routes it by its mark.
+        #[cfg(target_os = "macos")]
+        let worker_remotes = {
+            let wan_dns_v4 = self.wan_dns.iter().filter_map(|ip| match ip {
+                IpAddr::V4(v4) => Some(*v4),
+                IpAddr::V6(_) => None,
+            });
+            let mut remotes: Vec<Ipv4Addr> = peer_ips.into_iter().chain([blokli_ip]).chain(wan_dns_v4).collect();
+            remotes.sort();
+            remotes.dedup();
+            remotes
+        };
         let (reply_tx, reply_rx) = oneshot::channel();
         let _ = self
             .routing_actor_sender
@@ -1990,8 +2070,9 @@ impl DaemonState {
                 interface_address,
                 mtu,
                 dns,
-                peer_ips,
                 blokli_ip,
+                #[cfg(target_os = "macos")]
+                worker_remotes,
                 reply: reply_tx,
             })
             .await;

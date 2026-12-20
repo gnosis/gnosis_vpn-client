@@ -10,7 +10,6 @@ use tokio::fs;
 use tokio::io::AsyncWriteExt;
 use url::Url;
 
-use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -21,6 +20,7 @@ use crate::dirs::{self, UserDirs};
 use crate::hopr::blokli_config::BlokliConfig;
 use crate::hopr::{config, identity};
 use crate::remote_data;
+use crate::wan_resolver::WanResolver;
 
 const TICKET_STORE_FILE: &str = "tickets.redb";
 
@@ -46,11 +46,11 @@ pub struct SpawnParams {
     allow_insecure: bool,
     allow_experimental: bool,
     blokli_url: Url,
-    /// Set while root's killswitch blocks DNS: the address the previous worker used.
-    pinned_blokli_ip: Option<Ipv4Addr>,
     cow_api_url: Url,
-    /// Set while root's killswitch blocks DNS: what announced peer hostnames resolved to for the previous worker.
-    pinned_peer_hosts: BTreeMap<String, Vec<Ipv4Addr>>,
+    /// Root's killswitch is armed, so the worker must keep payment traffic off the WAN.
+    killswitch_armed: bool,
+    /// The WAN link's DNS servers, which the worker resolves its WAN names with.
+    wan_dns: Vec<IpAddr>,
     user_dirs: UserDirs,
 }
 
@@ -61,10 +61,10 @@ pub struct WorkerParams {
     blokli_url: Url,
     /// Fixed for edgli's lifetime; a move is only picked up by a new worker.
     blokli_ip: Ipv4Addr,
-    /// The killswitch was armed when this worker spawned, so DNS stays blocked.
+    /// The killswitch was armed when this worker spawned.
     spawned_armed: bool,
     cow_api_url: Url,
-    pinned_peer_hosts: BTreeMap<String, Vec<Ipv4Addr>>,
+    wan_resolver: WanResolver,
     user_dirs: UserDirs,
     /// Blokli's `chainInfo.network`; it keys identity, safe cache and PIX state.
     network: String,
@@ -99,54 +99,52 @@ pub struct AllowFlags {
 }
 
 impl SpawnParams {
-    pub fn new(
-        allow: AllowFlags,
-        blokli_url: Url,
-        pinned_blokli_ip: Option<Ipv4Addr>,
-        cow_api_url: Url,
-        user_dirs: UserDirs,
-    ) -> Self {
+    pub fn new(allow: AllowFlags, blokli_url: Url, cow_api_url: Url, user_dirs: UserDirs) -> Self {
         Self {
             allow_insecure: allow.insecure,
             allow_experimental: allow.experimental,
             blokli_url,
-            pinned_blokli_ip,
             cow_api_url,
-            pinned_peer_hosts: BTreeMap::new(),
+            killswitch_armed: false,
+            wan_dns: Vec::new(),
             user_dirs,
         }
     }
 
-    pub fn with_pinned_peer_hosts(self, pinned_peer_hosts: BTreeMap<String, Vec<Ipv4Addr>>) -> Self {
+    pub fn with_wan_dns(self, wan_dns: Vec<IpAddr>) -> Self {
+        Self { wan_dns, ..self }
+    }
+
+    pub fn armed(self) -> Self {
         Self {
-            pinned_peer_hosts,
+            killswitch_armed: true,
             ..self
         }
     }
 
-    /// Root lifted the killswitch, so DNS works again and the pins would only hide a move.
-    pub fn without_pin(self) -> Self {
-        Self {
-            pinned_blokli_ip: None,
-            pinned_peer_hosts: BTreeMap::new(),
-            ..self
-        }
+    pub fn lift_killswitch(&mut self) {
+        self.killswitch_armed = false;
     }
 
-    pub fn is_pinned(&self) -> bool {
-        self.pinned_blokli_ip.is_some()
+    pub fn killswitch_armed(&self) -> bool {
+        self.killswitch_armed
+    }
+
+    pub fn wan_dns(&self) -> Vec<IpAddr> {
+        self.wan_dns.clone()
     }
 
     /// Retries until Blokli names a usable network; every failure goes to `on_failure` for status.
     pub async fn query_network(
         self,
+        wan_resolver: WanResolver,
         request_timeout: Duration,
         resolve_timeout: Duration,
         on_failure: impl Fn(StartupIssueKind, String),
     ) -> WorkerParams {
         let mut delays = remote_data::backoff_expo_long_delay().without_max_times().build();
         loop {
-            let error = match self.try_network(request_timeout, resolve_timeout).await {
+            let error = match self.try_network(&wan_resolver, request_timeout, resolve_timeout).await {
                 Ok(params) => return params,
                 Err(error) => error,
             };
@@ -159,24 +157,30 @@ impl SpawnParams {
 
     async fn try_network(
         &self,
+        wan_resolver: &WanResolver,
         request_timeout: Duration,
         resolve_timeout: Duration,
     ) -> Result<WorkerParams, NetworkLookupError> {
-        let blokli_ip = match self.pinned_blokli_ip {
-            Some(pinned) => pinned,
-            None => {
-                let ips = remote_data::resolve_blokli_ips(&self.blokli_url, resolve_timeout).await?;
-                ips.first().copied().ok_or(remote_data::Error::NoIpv4)?
-            }
-        };
+        let ips = remote_data::resolve_blokli_ips(wan_resolver, &self.blokli_url, resolve_timeout).await?;
+        let blokli_ip = ips.first().copied().ok_or(remote_data::Error::NoIpv4)?;
         let network = remote_data::query_blokli_network(&self.blokli_url, blokli_ip, request_timeout).await?;
-        Ok(WorkerParams::new(self.clone(), blokli_ip, network)?)
+        Ok(WorkerParams::new(
+            self.clone(),
+            wan_resolver.clone(),
+            blokli_ip,
+            network,
+        )?)
     }
 }
 
 impl WorkerParams {
     /// The network name becomes a directory name under the user's home.
-    pub fn new(spawn: SpawnParams, blokli_ip: Ipv4Addr, network: String) -> Result<Self, InvalidNetworkName> {
+    pub fn new(
+        spawn: SpawnParams,
+        wan_resolver: WanResolver,
+        blokli_ip: Ipv4Addr,
+        network: String,
+    ) -> Result<Self, InvalidNetworkName> {
         if !valid_network_name(&network) {
             return Err(InvalidNetworkName(network));
         }
@@ -184,9 +188,9 @@ impl WorkerParams {
             allow_insecure,
             allow_experimental,
             blokli_url,
-            pinned_blokli_ip,
             cow_api_url,
-            pinned_peer_hosts,
+            killswitch_armed,
+            wan_dns: _,
             user_dirs,
         } = spawn;
         Ok(Self {
@@ -194,9 +198,9 @@ impl WorkerParams {
             allow_experimental,
             blokli_url,
             blokli_ip,
-            spawned_armed: pinned_blokli_ip.is_some(),
+            spawned_armed: killswitch_armed,
             cow_api_url,
-            pinned_peer_hosts,
+            wan_resolver,
             user_dirs,
             network,
         })
@@ -315,7 +319,7 @@ impl WorkerParams {
         self.cow_api_url.clone()
     }
 
-    /// The address edgli's clients are built with; root exempts it from the killswitch and routes it via the WAN.
+    /// The address edgli's clients are built with; root routes it via the WAN.
     pub fn blokli_ip(&self) -> Ipv4Addr {
         self.blokli_ip
     }
@@ -324,14 +328,13 @@ impl WorkerParams {
         self.spawned_armed
     }
 
-    /// What the previous worker's peer hostnames resolved to, as this one cannot look them up while armed.
-    pub fn pinned_peer_hosts(&self) -> HashMap<String, Vec<Ipv4Addr>> {
-        self.pinned_peer_hosts.clone().into_iter().collect()
+    pub fn wan_resolver(&self) -> &WanResolver {
+        &self.wan_resolver
     }
 
-    /// Only meaningful while DNS is open; a failed lookup keeps the current address.
+    /// A failed lookup keeps the current address.
     pub async fn blokli_moved(&self, resolve_timeout: Duration) -> bool {
-        match remote_data::resolve_blokli_ips(&self.blokli_url, resolve_timeout).await {
+        match remote_data::resolve_blokli_ips(&self.wan_resolver, &self.blokli_url, resolve_timeout).await {
             Ok(ips) if ips.is_empty() || ips.contains(&self.blokli_ip) => false,
             Ok(ips) => {
                 tracing::info!(old = %self.blokli_ip, new = ?ips, "blokli address changed");
@@ -427,7 +430,6 @@ mod tests {
         SpawnParams::new(
             AllowFlags::default(),
             blokli_url,
-            Some(BLOKLI_IP),
             crate::hopr::DEFAULT_COW_API_URL.parse().unwrap(),
             user_dirs,
         )
@@ -439,7 +441,13 @@ mod tests {
             cache: PathBuf::from("/tmp/gnosisvpn/cache"),
             logs: PathBuf::from("/tmp/gnosisvpn/logs"),
         };
-        WorkerParams::new(spawn(blokli_url, user_dirs), BLOKLI_IP, "jura-dev".to_string()).unwrap()
+        WorkerParams::new(
+            spawn(blokli_url, user_dirs).armed(),
+            WanResolver::default(),
+            BLOKLI_IP,
+            "jura-dev".to_string(),
+        )
+        .unwrap()
     }
 
     fn url(raw: &str) -> Url {
@@ -469,39 +477,28 @@ mod tests {
         assert!(endpoint.dns_override.is_some());
     }
 
-    /// Root hands `SpawnParams` to the worker serialized, so the pin must survive that hop.
+    /// Root hands `SpawnParams` to the worker serialized.
     #[test]
-    fn the_pinned_address_survives_a_serde_roundtrip() {
-        let spawn = spawn(
-            url("https://blokli.example.com/"),
-            dirs::user_dirs(std::path::Path::new("/tmp")),
-        );
-
-        let json = serde_json::to_string(&spawn).unwrap();
-        let restored: SpawnParams = serde_json::from_str(&json).unwrap();
-
-        assert_eq!(restored.pinned_blokli_ip, Some(BLOKLI_IP));
-    }
-
-    /// The peer host answers ride the same hop, and only while DNS is blocked.
-    #[test]
-    fn pinned_peer_hosts_survive_a_serde_roundtrip_until_the_pins_are_lifted() {
-        let hosts = BTreeMap::from([("relay.example.com".to_string(), vec![Ipv4Addr::new(79, 184, 15, 90)])]);
+    fn the_armed_flag_and_wan_dns_survive_a_serde_roundtrip() {
+        let wan_dns = vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 53))];
         let spawn = spawn(
             url("https://blokli.example.com/"),
             dirs::user_dirs(std::path::Path::new("/tmp")),
         )
-        .with_pinned_peer_hosts(hosts.clone());
+        .armed()
+        .with_wan_dns(wan_dns.clone());
 
         let json = serde_json::to_string(&spawn).unwrap();
-        let restored: SpawnParams = serde_json::from_str(&json).unwrap();
+        let mut restored: SpawnParams = serde_json::from_str(&json).unwrap();
 
-        assert_eq!(restored.pinned_peer_hosts, hosts);
-        assert!(restored.without_pin().pinned_peer_hosts.is_empty());
+        assert!(restored.killswitch_armed());
+        assert_eq!(restored.wan_dns(), wan_dns);
+        restored.lift_killswitch();
+        assert!(!restored.killswitch_armed());
     }
 
     #[test]
-    fn a_pinned_spawn_starts_armed() {
+    fn an_armed_spawn_starts_armed() {
         let params = params(url("https://blokli.example.com/"));
 
         assert!(params.spawned_armed());
@@ -524,14 +521,14 @@ mod tests {
         for good in ["jura-dev", "piz-palu-dev", "Jura_Dev"] {
             let spawn = spawn(url("https://blokli.example.com/"), dirs.clone());
             assert!(
-                WorkerParams::new(spawn, BLOKLI_IP, good.to_string()).is_ok(),
+                WorkerParams::new(spawn, WanResolver::default(), BLOKLI_IP, good.to_string()).is_ok(),
                 "{good:?} refused"
             );
         }
         for bad in ["", ".", "..", "../jura", "jura/dev", "/etc", "jura\0dev"] {
             let spawn = spawn(url("https://blokli.example.com/"), dirs.clone());
             assert!(
-                WorkerParams::new(spawn, BLOKLI_IP, bad.to_string()).is_err(),
+                WorkerParams::new(spawn, WanResolver::default(), BLOKLI_IP, bad.to_string()).is_err(),
                 "{bad:?} accepted"
             );
         }
@@ -560,7 +557,7 @@ mod tests {
 
     fn params_in(tmp: &std::path::Path) -> WorkerParams {
         let spawn = spawn(url("https://blokli.example.com/"), dirs::user_dirs(tmp));
-        WorkerParams::new(spawn, BLOKLI_IP, "jura-dev".to_string()).unwrap()
+        WorkerParams::new(spawn, WanResolver::default(), BLOKLI_IP, "jura-dev".to_string()).unwrap()
     }
 
     #[tokio::test]

@@ -20,6 +20,7 @@ pub mod recent_exits;
 pub mod route_health;
 pub mod shell_command_ext;
 pub mod socket;
+pub mod wan_resolver;
 pub mod wg_tunnel;
 pub mod wire;
 pub mod wireguard;

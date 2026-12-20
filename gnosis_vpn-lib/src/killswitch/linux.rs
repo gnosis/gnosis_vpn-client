@@ -7,20 +7,19 @@
 //! - NDP (IPv6 neighbor discovery)
 //! - WireGuard tunnel interface — name-based matching (`meta oifname`/`iifname`)
 //!   so the rule safely no-ops when `wg0_gnosisvpn` doesn't yet exist
-//! - Outbound to each IP in the allowed sets; inbound from them if ESTABLISHED
+//! - The worker's sockets, by the mark its cgroup's BPF program sets; replies by conntrack mark
 
-use std::collections::BTreeSet;
 use std::ffi::CString;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use ipnetwork::{IpNetwork, Ipv6Network};
 
 use super::{LAN_MULTICAST_NETS, LAN_NETS, TunnelAccess};
+use crate::worker_identity::WORKER_MARK;
 use nftnl::{
     Batch, Chain, FinalizedBatch, Hook, MsgType, Policy, ProtoFamily, Rule, Table,
     expr::{self, Payload, Verdict},
     nft_expr,
-    set::Set,
 };
 use thiserror::Error;
 
@@ -34,10 +33,6 @@ const TABLE_NAME: &std::ffi::CStr = c"gnosis_vpn_ks";
 const IN_CHAIN_NAME: &std::ffi::CStr = c"input";
 const OUT_CHAIN_NAME: &std::ffi::CStr = c"output";
 const FORWARD_CHAIN_NAME: &std::ffi::CStr = c"forward";
-const ALLOWED_V4_SET_NAME: &std::ffi::CStr = c"allowed_v4";
-const ALLOWED_V6_SET_NAME: &std::ffi::CStr = c"allowed_v6";
-const ALLOWED_V4_SET_ID: u32 = 1;
-const ALLOWED_V6_SET_ID: u32 = 2;
 
 const DHCPV4_SERVER_PORT: u16 = 67;
 const DHCPV4_CLIENT_PORT: u16 = 68;
@@ -73,8 +68,7 @@ enum Protocol {
 /// Killswitch firewall using nftables.
 ///
 /// Applies a default-drop policy: all traffic blocked unless it matches
-/// loopback, DHCP, NDP, the WireGuard tunnel interface, or an explicitly
-/// listed IP.
+/// loopback, DHCP, NDP, the WireGuard tunnel interface, or the worker's mark.
 pub struct Firewall;
 
 impl Firewall {
@@ -91,15 +85,10 @@ impl Firewall {
     /// Take over recovery state a previous process recorded for a policy that is kept.
     pub fn adopt_recovery_state(&mut self, _was_enabled: Option<bool>) {}
 
-    /// Apply killswitch policy: block everything except `allowed_ips` and infrastructure.
+    /// Apply killswitch policy: block everything except the worker and infrastructure.
     /// When `lan_lockdown` is false, private LAN ranges are also let through.
-    pub fn apply_policy(
-        &mut self,
-        tunnel: &TunnelAccess,
-        allowed_ips: &[IpAddr],
-        lan_lockdown: bool,
-    ) -> Result<(), Error> {
-        let Err(error) = send_policy(tunnel, allowed_ips, lan_lockdown) else {
+    pub fn apply_policy(&mut self, tunnel: &TunnelAccess, lan_lockdown: bool) -> Result<(), Error> {
+        let Err(error) = send_policy(tunnel, lan_lockdown) else {
             return Ok(());
         };
         // A lost ACK can hide a committed table; don't leave a lockdown root thinks failed.
@@ -111,13 +100,8 @@ impl Firewall {
 
     /// Re-assert an already applied policy (e.g. after a network change).
     /// Applying is an atomic table replace; on failure the armed lockdown is kept.
-    pub fn reapply_policy(
-        &mut self,
-        tunnel: &TunnelAccess,
-        allowed_ips: &[IpAddr],
-        lan_lockdown: bool,
-    ) -> Result<(), Error> {
-        send_policy(tunnel, allowed_ips, lan_lockdown)
+    pub fn reapply_policy(&mut self, tunnel: &TunnelAccess, lan_lockdown: bool) -> Result<(), Error> {
+        send_policy(tunnel, lan_lockdown)
     }
 
     /// Remove the killswitch table, restoring normal networking.
@@ -137,14 +121,13 @@ impl Firewall {
     }
 }
 
-fn send_policy(tunnel: &TunnelAccess, allowed_ips: &[IpAddr], lan_lockdown: bool) -> Result<(), Error> {
+fn send_policy(tunnel: &TunnelAccess, lan_lockdown: bool) -> Result<(), Error> {
     let table = Table::new(TABLE_NAME, ProtoFamily::Inet);
-    let batch = PolicyBatch::new(&table).finalize(tunnel, allowed_ips, lan_lockdown);
+    let batch = PolicyBatch::new(&table).finalize(tunnel, lan_lockdown);
     send_batch(&batch)
 }
 
 struct PolicyBatch<'a> {
-    table: &'a Table,
     batch: Batch,
     in_chain: Chain<'a>,
     out_chain: Chain<'a>,
@@ -176,7 +159,6 @@ impl<'a> PolicyBatch<'a> {
         batch.add(&forward_chain, MsgType::Add);
 
         PolicyBatch {
-            table,
             batch,
             in_chain,
             out_chain,
@@ -184,8 +166,9 @@ impl<'a> PolicyBatch<'a> {
         }
     }
 
-    fn finalize(mut self, tunnel: &TunnelAccess, allowed_ips: &[IpAddr], lan_lockdown: bool) -> FinalizedBatch {
+    fn finalize(mut self, tunnel: &TunnelAccess, lan_lockdown: bool) -> FinalizedBatch {
         self.add_loopback_rules();
+        self.add_worker_rules();
         // The DHCP and NDP exceptions match any interface, so the tunnel verdict must come first.
         match tunnel {
             TunnelAccess::Closed => {}
@@ -194,7 +177,6 @@ impl<'a> PolicyBatch<'a> {
         }
         self.add_dhcp_client_rules();
         self.add_ndp_rules();
-        self.add_allowed_ip_rules(allowed_ips);
         if !lan_lockdown {
             self.add_lan_rules();
         }
@@ -209,6 +191,22 @@ impl<'a> PolicyBatch<'a> {
 
         let mut in_rule = Rule::new(&self.in_chain);
         check_iface_by_name(&mut in_rule, Direction::In, "lo");
+        in_rule.add_expr(&Verdict::Accept);
+        self.batch.add(&in_rule, MsgType::Add);
+    }
+
+    /// The worker passes by identity in every state; replies follow the conntrack mark set on the way out.
+    fn add_worker_rules(&mut self) {
+        let mut out_rule = Rule::new(&self.out_chain);
+        out_rule.add_expr(&nft_expr!(meta mark));
+        out_rule.add_expr(&nft_expr!(cmp == WORKER_MARK));
+        out_rule.add_expr(&nft_expr!(ct mark set));
+        out_rule.add_expr(&Verdict::Accept);
+        self.batch.add(&out_rule, MsgType::Add);
+
+        let mut in_rule = Rule::new(&self.in_chain);
+        in_rule.add_expr(&nft_expr!(ct mark));
+        in_rule.add_expr(&nft_expr!(cmp == WORKER_MARK));
         in_rule.add_expr(&Verdict::Accept);
         self.batch.add(&in_rule, MsgType::Add);
     }
@@ -406,66 +404,6 @@ impl<'a> PolicyBatch<'a> {
             self.batch.add(&rule, MsgType::Add);
         }
     }
-
-    fn add_allowed_ip_rules(&mut self, allowed_ips: &[IpAddr]) {
-        // Sets keep the batch size fixed; one ACKed rule per IP overflowed the netlink socket (ENOBUFS).
-        // Set elements are created with NLM_F_EXCL, so a duplicate would fail the batch.
-        let unique_ips: BTreeSet<IpAddr> = allowed_ips.iter().copied().collect();
-
-        let mut v4_set =
-            Set::<Ipv4Addr>::new_named(ALLOWED_V4_SET_NAME, ALLOWED_V4_SET_ID, self.table, ProtoFamily::Inet);
-        let mut v6_set =
-            Set::<Ipv6Addr>::new_named(ALLOWED_V6_SET_NAME, ALLOWED_V6_SET_ID, self.table, ProtoFamily::Inet);
-        for ip in unique_ips {
-            match ip {
-                IpAddr::V4(addr) => v4_set.add(&addr),
-                IpAddr::V6(addr) => v6_set.add(&addr),
-            }
-        }
-        self.batch.add(&v4_set, MsgType::Add);
-        self.batch.add_iter(v4_set.elems_iter(), MsgType::Add);
-        self.batch.add(&v6_set, MsgType::Add);
-        self.batch.add_iter(v6_set.elems_iter(), MsgType::Add);
-
-        let v4_lookup = expr::Lookup::new(&v4_set);
-        self.add_set_rules(
-            libc::NFPROTO_IPV4 as u8,
-            &v4_lookup,
-            nft_expr!(payload ipv4 daddr),
-            nft_expr!(payload ipv4 saddr),
-        );
-        let v6_lookup = expr::Lookup::new(&v6_set);
-        self.add_set_rules(
-            libc::NFPROTO_IPV6 as u8,
-            &v6_lookup,
-            nft_expr!(payload ipv6 daddr),
-            nft_expr!(payload ipv6 saddr),
-        );
-    }
-
-    fn add_set_rules(&mut self, nfproto: u8, lookup: &expr::Lookup, daddr: Payload, saddr: Payload) {
-        // Allow all outgoing traffic to a listed IP
-        let mut out_rule = Rule::new(&self.out_chain);
-        out_rule.add_expr(&nft_expr!(meta nfproto));
-        out_rule.add_expr(&nft_expr!(cmp == nfproto));
-        out_rule.add_expr(&daddr);
-        out_rule.add_expr(lookup);
-        out_rule.add_expr(&Verdict::Accept);
-        self.batch.add(&out_rule, MsgType::Add);
-
-        // Allow incoming traffic from a listed IP only if ESTABLISHED (return traffic only)
-        let established_bits = nftnl::expr::ct::States::ESTABLISHED.bits();
-        let mut in_rule = Rule::new(&self.in_chain);
-        in_rule.add_expr(&nft_expr!(meta nfproto));
-        in_rule.add_expr(&nft_expr!(cmp == nfproto));
-        in_rule.add_expr(&saddr);
-        in_rule.add_expr(lookup);
-        in_rule.add_expr(&nft_expr!(ct state));
-        in_rule.add_expr(&nft_expr!(bitwise mask established_bits, xor 0u32));
-        in_rule.add_expr(&nft_expr!(cmp != 0u32));
-        in_rule.add_expr(&Verdict::Accept);
-        self.batch.add(&in_rule, MsgType::Add);
-    }
 }
 
 /// Match interface by name (safe to use for non-existent interfaces — rule simply never matches).
@@ -581,17 +519,6 @@ fn send_batch(batch: &FinalizedBatch) -> Result<(), Error> {
 mod tests {
     use super::*;
 
-    fn mixed_ips(count: u32) -> Vec<IpAddr> {
-        (0..count)
-            .map(|i| match i % 2 {
-                0 => IpAddr::V4(Ipv4Addr::from(0x0a00_0000 + i)),
-                _ => IpAddr::V6(Ipv6Addr::from(
-                    0x2001_0db8_0000_0000_0000_0000_0000_0000u128 + u128::from(i),
-                )),
-            })
-            .collect()
-    }
-
     fn open_tunnel() -> TunnelAccess {
         TunnelAccess::Open {
             interface: "wg0_gnosisvpn".into(),
@@ -607,9 +534,9 @@ mod tests {
         };
         let count = |batch: &FinalizedBatch| batch.sequence_numbers().len();
         for lan_lockdown in [true, false] {
-            let closed = PolicyBatch::new(&table).finalize(&TunnelAccess::Closed, &[], lan_lockdown);
-            let gateway = PolicyBatch::new(&table).finalize(&gateway_only, &[], lan_lockdown);
-            let open = PolicyBatch::new(&table).finalize(&open_tunnel(), &[], lan_lockdown);
+            let closed = PolicyBatch::new(&table).finalize(&TunnelAccess::Closed, lan_lockdown);
+            let gateway = PolicyBatch::new(&table).finalize(&gateway_only, lan_lockdown);
+            let open = PolicyBatch::new(&table).finalize(&open_tunnel(), lan_lockdown);
 
             assert_eq!(count(&gateway) - count(&closed), 6);
             assert_eq!(count(&open) - count(&closed), 4);
@@ -617,32 +544,20 @@ mod tests {
     }
 
     #[test]
-    fn policy_batch_size_does_not_grow_with_allowed_ips() {
+    fn policy_batch_carries_no_ip_set() {
         let table = Table::new(TABLE_NAME, ProtoFamily::Inet);
-        let without_ips = PolicyBatch::new(&table).finalize(&open_tunnel(), &[], false);
-        let with_ips = PolicyBatch::new(&table).finalize(&open_tunnel(), &mixed_ips(500), false);
-
-        let grown = with_ips.sequence_numbers().len() - without_ips.sequence_numbers().len();
-        assert!(grown <= 4, "batch grew by {grown} messages for 500 allowed IPs");
-    }
-
-    #[test]
-    fn policy_batch_carries_no_peer_ip_set() {
-        let table = Table::new(TABLE_NAME, ProtoFamily::Inet);
-        let batch = PolicyBatch::new(&table).finalize(&open_tunnel(), &[], false);
+        let batch = PolicyBatch::new(&table).finalize(&open_tunnel(), false);
         let bytes: Vec<u8> = batch.iter().flatten().copied().collect();
 
-        for set_name in [ALLOWED_V4_SET_NAME, ALLOWED_V6_SET_NAME] {
+        for set_name in [c"allowed_v4", c"allowed_v6"] {
             let name = set_name.to_bytes_with_nul();
             let carries_set = bytes.windows(name.len()).any(|window| window == name);
             assert!(!carries_set, "batch carries set {set_name:?}");
         }
     }
 
-    const WORKER_MARK: u32 = 0x6776;
     const TEST_NET_IFACE: &str = "gvpntest0";
-    const PEER: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 7);
-    const NON_PEER: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 8);
+    const PUBLIC_HOST: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 7);
 
     /// Routes 198.51.100.0/24 into a dummy link, so a send reaches the output hook.
     fn route_test_net() {
@@ -672,17 +587,17 @@ mod tests {
     // Needs CAP_NET_ADMIN: unshare -rn <test binary> --ignored --test-threads=1 netns_
     #[test]
     #[ignore]
-    fn netns_unmarked_traffic_to_an_announced_peer_is_dropped() {
+    fn netns_unmarked_traffic_is_dropped() {
         route_test_net();
         let mut firewall = Firewall::new().expect("firewall");
         firewall
-            .apply_policy(&TunnelAccess::Closed, &[IpAddr::V4(PEER)], true)
+            .apply_policy(&TunnelAccess::Closed, true)
             .expect("apply policy");
 
-        let sent = send_udp(PEER, None);
+        let sent = send_udp(PUBLIC_HOST, None);
         firewall.reset_policy().expect("reset policy");
 
-        let error = sent.expect_err("unmarked send to a peer passed the killswitch");
+        let error = sent.expect_err("unmarked send passed the killswitch");
         assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
     }
 
@@ -693,10 +608,10 @@ mod tests {
         route_test_net();
         let mut firewall = Firewall::new().expect("firewall");
         firewall
-            .apply_policy(&TunnelAccess::Closed, &[], true)
+            .apply_policy(&TunnelAccess::Closed, true)
             .expect("apply policy");
 
-        let sent = send_udp(NON_PEER, Some(WORKER_MARK));
+        let sent = send_udp(PUBLIC_HOST, Some(WORKER_MARK));
         firewall.reset_policy().expect("reset policy");
 
         sent.expect("marked send was dropped");
@@ -705,18 +620,14 @@ mod tests {
     // Needs CAP_NET_ADMIN; a throwaway user+net namespace works: unshare -rn <test binary> --ignored
     #[test]
     #[ignore]
-    fn arms_with_500_allowed_ips() {
+    fn arms_and_rearms_every_tunnel_state() {
         let mut firewall = Firewall::new().expect("firewall");
         let gateway_only = TunnelAccess::GatewayOnly {
             interface: "wg0_gnosisvpn".into(),
             gateway: IpAddr::V4(Ipv4Addr::new(10, 128, 0, 1)),
         };
-        firewall
-            .apply_policy(&gateway_only, &mixed_ips(500), true)
-            .expect("apply policy");
-        firewall
-            .reapply_policy(&open_tunnel(), &mixed_ips(500), true)
-            .expect("reapply policy");
+        firewall.apply_policy(&gateway_only, true).expect("apply policy");
+        firewall.reapply_policy(&open_tunnel(), true).expect("reapply policy");
         firewall.reset_policy().expect("reset policy");
     }
 }

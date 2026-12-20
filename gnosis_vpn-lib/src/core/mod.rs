@@ -358,7 +358,6 @@ impl Core {
         let target = target_dest_id;
 
         let (incoming_sender, incoming_receiver) = mpsc::channel(32);
-        let pinned_peer_hosts = worker_params.pinned_peer_hosts();
         let core = Core {
             // config data
             config,
@@ -426,7 +425,7 @@ impl Core {
             pending_unregisters: Vec::new(),
             route_healths,
             announced_peers: None,
-            peer_hosts: pinned_peer_hosts,
+            peer_hosts: HashMap::new(),
             peer_hosts_lookup: 0,
             pending_peer_hosts_lookup: None,
             connection_probe: None,
@@ -455,7 +454,7 @@ impl Core {
         self.config.destinations.refresh_geo(&announced_ipv4, &self.geoip);
     }
 
-    /// Every announced peer address, the allowlist of the killswitch and the bypass routes.
+    /// Every announced peer address, for traffic accounting and the macOS bypass routes.
     fn peer_ips(&self) -> Vec<net::Ipv4Addr> {
         let Some(peers) = &self.announced_peers else {
             return Vec::new();
@@ -475,11 +474,10 @@ impl Core {
             .await;
     }
 
-    /// Only while unarmed: the system resolver then goes over the WAN, never through the exit's tunnel DNS.
     fn spawn_peer_hosts_resolve(&mut self, results_sender: &mpsc::Sender<Results>) {
         let Some(peers) = &self.announced_peers else { return };
         let hosts: BTreeSet<String> = peers.values().flat_map(|peer| peer.hosts.iter().cloned()).collect();
-        if self.killswitch_armed || hosts.is_empty() {
+        if hosts.is_empty() {
             return;
         }
         self.peer_hosts_lookup += 1;
@@ -487,9 +485,10 @@ impl Core {
         self.pending_peer_hosts_lookup = Some(lookup);
         let cancel = self.cancel_on_shutdown.clone();
         let results_sender = results_sender.clone();
+        let resolver = self.worker_params.wan_resolver().clone();
         tokio::spawn(async move {
             cancel
-                .run_until_cancelled(runner::resolve_peer_hosts(lookup, hosts, results_sender))
+                .run_until_cancelled(runner::resolve_peer_hosts(resolver, lookup, hosts, results_sender))
                 .await
         });
     }
@@ -759,7 +758,6 @@ impl Core {
                     WorkerCommand::Disconnect => {
                         // Root lifts the killswitch on every disconnect.
                         self.killswitch_armed = false;
-                        self.spawn_peer_hosts_resolve(results_sender);
                         self.target = None;
                         self.target_since = None;
                         self.reconnecting_since = None;
@@ -1127,8 +1125,7 @@ impl Core {
                 if is_pending {
                     self.pending_peer_hosts_lookup = None;
                 }
-                // A lockdown since the lookup started clears it: answers may have come through the exit's tunnel DNS.
-                if !is_pending || self.killswitch_armed {
+                if !is_pending {
                     tracing::debug!(lookup, num_resolved = %resolved.len(), "dropping superseded peer host answers");
                     self.act_on_target(results_sender);
                     return true;
@@ -1507,24 +1504,16 @@ impl Core {
 
             Results::ConnectionRequestToRoot(respondable_request) => match respondable_request {
                 RunnerToRoot::KillswitchLockdown { tunnel, resp } => {
-                    // Last chance before DNS closes: edgli keeps its spawn-time address, so only a new worker follows a move.
+                    // edgli keeps its spawn-time address, so only a new worker follows a move.
                     let resolve_timeout = self.config.blokli.resolve_timeout;
-                    if !self.killswitch_armed && self.worker_params.blokli_moved(resolve_timeout).await {
+                    if self.worker_params.blokli_moved(resolve_timeout).await {
                         tracing::info!("blokli moved - exiting so root restarts the worker on the new address");
                         self.shut_down().await;
                         return false;
                     }
-                    // Answers from here on may come through the exit's tunnel DNS.
-                    self.pending_peer_hosts_lookup = None;
                     let request_id = self.next_request_id();
                     self.responders.insert(request_id, Responder::Unit(resp));
-                    let request = RequestToRoot::KillswitchLockdown {
-                        request_id,
-                        peer_ips: self.peer_ips(),
-                        peer_hosts: self.peer_hosts.clone().into_iter().collect(),
-                        blokli_ip: self.worker_params.blokli_ip(),
-                        tunnel,
-                    };
+                    let request = RequestToRoot::KillswitchLockdown { request_id, tunnel };
                     let _ = self.outgoing_sender.send(CoreToWorker::RequestToRoot(request)).await;
                 }
 
@@ -1541,8 +1530,9 @@ impl Core {
                         interface_address,
                         mtu,
                         dns,
-                        peer_ips: self.peer_ips(),
                         blokli_ip: self.worker_params.blokli_ip(),
+                        #[cfg(target_os = "macos")]
+                        peer_ips: self.peer_ips(),
                     };
                     let _ = self.outgoing_sender.send(CoreToWorker::RequestToRoot(request)).await;
                 }
@@ -4453,14 +4443,18 @@ mod tests {
         let spawn = crate::worker_params::SpawnParams::new(
             crate::worker_params::AllowFlags::default(),
             "https://blokli.invalid".parse().expect("valid url"),
-            None,
             cowswap::DEFAULT_API_URL.parse().expect("valid url"),
             crate::dirs::user_dirs(state_home.path()),
         );
         let spawn = adjust(spawn);
         let blokli_ip = net::Ipv4Addr::new(203, 0, 113, 7);
-        let worker_params =
-            crate::worker_params::WorkerParams::new(spawn, blokli_ip, "test-net".to_string()).expect("valid network");
+        let worker_params = crate::worker_params::WorkerParams::new(
+            spawn,
+            crate::wan_resolver::WanResolver::default(),
+            blokli_ip,
+            "test-net".to_string(),
+        )
+        .expect("valid network");
         // The worker creates this before Core::init; the generated pass file lands in it.
         worker_params.ensure_dirs().expect("state home layout");
         let (outgoing, from_core) = mpsc::channel(32);
@@ -7051,9 +7045,9 @@ mod tests {
         Results::ConnectionRequestToRoot(RunnerToRoot::KillswitchLockdown { tunnel, resp })
     }
 
-    // gnosis_vpn-client#1118: a relay announcing only a hostname had no killswitch exception.
+    // gnosis_vpn-client#1118: a relay announcing only a hostname still reaches root's peer list.
     #[tokio::test]
-    async fn the_lockdown_carries_the_resolved_address_of_a_hostname_only_peer() {
+    async fn the_resolved_address_of_a_hostname_only_peer_reaches_root() {
         let TestCore {
             mut core,
             mut from_core,
@@ -7066,54 +7060,18 @@ mod tests {
         ]));
         core.pending_peer_hosts_lookup = Some(1);
         let resolved = answers(&[(RELAY, &["79.184.15.90"])]);
-        core.on_results(Results::PeerHostsResolved { lookup: 1, resolved }, &results)
-            .await;
-        let update = update_peer_ips(from_core.try_recv());
-        // Skips the blokli move check, which would hit the system resolver.
-        core.killswitch_armed = true;
 
-        core.on_results(lockdown(crate::killswitch::TunnelAccess::Closed), &results)
+        core.on_results(Results::PeerHostsResolved { lookup: 1, resolved }, &results)
             .await;
 
         let expected = vec![ipv4("78.60.147.136"), ipv4("79.184.15.90")];
-        assert_eq!(update, Some(expected.clone()));
+        assert_eq!(update_peer_ips(from_core.try_recv()), Some(expected));
         assert_eq!(core.pending_peer_hosts_lookup, None, "a connect is no longer held");
-        let request = from_core.try_recv();
-        assert!(
-            matches!(&request, Ok(CoreToWorker::RequestToRoot(RequestToRoot::KillswitchLockdown { peer_ips, peer_hosts, .. }))
-                if *peer_ips == expected && peer_hosts.get(RELAY) == Some(&vec![ipv4("79.184.15.90")])),
-            "{request:?}"
-        );
     }
 
-    // Once armed, DNS may run through the exit's tunnel, which could hand out any address.
+    // The worker's own resolver uses the WAN link's servers, so an armed killswitch changes nothing.
     #[tokio::test]
-    async fn answers_from_a_lookup_that_outlived_a_lockdown_are_dropped() {
-        let TestCore {
-            mut core,
-            mut from_core,
-            results,
-            ..
-        } = fresh_core().await;
-        core.announced_peers = Some(HashMap::from([peer(1, &[], &[RELAY])]));
-        core.pending_peer_hosts_lookup = Some(1);
-        core.killswitch_armed = true;
-        core.on_results(lockdown(crate::killswitch::TunnelAccess::Closed), &results)
-            .await;
-        let _lockdown_request = from_core.try_recv();
-        core.killswitch_armed = false;
-
-        let resolved = answers(&[(RELAY, &["79.184.15.90"])]);
-        core.on_results(Results::PeerHostsResolved { lookup: 1, resolved }, &results)
-            .await;
-
-        assert!(core.peer_hosts.is_empty());
-        assert!(from_core.try_recv().is_err());
-    }
-
-    // A lookup started between a lockdown request and its answer settles armed; a reconnect must not wait on it forever.
-    #[tokio::test]
-    async fn a_pending_lookup_answered_while_armed_still_releases_the_connect() {
+    async fn answers_arriving_while_armed_are_kept() {
         let TestCore { mut core, results, .. } = fresh_core().await;
         core.announced_peers = Some(HashMap::from([peer(1, &[], &[RELAY])]));
         core.pending_peer_hosts_lookup = Some(1);
@@ -7124,76 +7082,55 @@ mod tests {
             .await;
 
         assert_eq!(core.pending_peer_hosts_lookup, None);
-        assert!(core.peer_hosts.is_empty());
+        assert_eq!(core.peer_hosts, answers(&[(RELAY, &["79.184.15.90"])]));
     }
 
     #[tokio::test]
-    async fn hostnames_are_looked_up_only_while_unarmed() {
+    async fn hostnames_are_looked_up_while_armed() {
         let TestCore { mut core, .. } = fresh_core().await;
-        core.announced_peers = Some(HashMap::from([peer(1, &[], &["localhost"])]));
+        core.announced_peers = Some(HashMap::from([peer(1, &[], &[RELAY])]));
+        core.killswitch_armed = true;
         let (results, mut lookups) = mpsc::channel(4);
 
-        core.killswitch_armed = true;
         core.spawn_peer_hosts_resolve(&results);
-        let while_armed = tokio::time::timeout(Duration::from_millis(200), lookups.recv()).await;
-        let pending_while_armed = core.pending_peer_hosts_lookup;
-        core.killswitch_armed = false;
-        core.spawn_peer_hosts_resolve(&results);
-        let while_unarmed = tokio::time::timeout(Duration::from_secs(5), lookups.recv()).await;
+        let lookup = tokio::time::timeout(Duration::from_secs(5), lookups.recv()).await;
 
-        assert!(while_armed.is_err(), "no lookup while armed");
-        assert_eq!(pending_while_armed, None);
         assert!(
-            matches!(while_unarmed, Ok(Some(Results::PeerHostsResolved { lookup, .. })) if Some(lookup) == core.pending_peer_hosts_lookup),
-            "a lookup while unarmed, which a connect waits for"
+            matches!(lookup, Ok(Some(Results::PeerHostsResolved { lookup, .. })) if Some(lookup) == core.pending_peer_hosts_lookup),
+            "a lookup, which a connect waits for"
         );
         core.cancel_on_shutdown.cancel();
     }
 
-    // Answers from before the last connection may be stale, and the next connect must not arm with them.
     #[tokio::test]
-    async fn a_disconnect_looks_the_hostnames_up_again() {
-        let TestCore { mut core, .. } = fresh_core().await;
-        core.announced_peers = Some(HashMap::from([peer(1, &[], &["localhost"])]));
-        core.killswitch_armed = true;
-        let (results, mut lookups) = mpsc::channel(4);
-        let (resp, _) = oneshot::channel();
-
-        core.on_event(
-            WorkerToCore::WorkerCommand {
-                cmd: WorkerCommand::Disconnect,
-                resp,
-            },
-            &results,
-        )
-        .await;
-
-        assert!(core.pending_peer_hosts_lookup.is_some());
-        let lookup = tokio::time::timeout(Duration::from_secs(5), lookups.recv()).await;
-        assert!(matches!(lookup, Ok(Some(Results::PeerHostsResolved { .. }))));
-        core.cancel_on_shutdown.cancel();
-    }
-
-    // A worker respawned while armed cannot resolve, so it starts from what root kept.
-    #[tokio::test]
-    async fn a_worker_spawned_armed_starts_from_the_pinned_answers() {
-        let pinned = answers(&[(RELAY, &["79.184.15.90"])]);
+    async fn the_lockdown_request_names_only_the_tunnel() {
         let TestCore {
             mut core,
             mut from_core,
             results,
             ..
-        } = core_spawned_with(|spawn| spawn.with_pinned_peer_hosts(pinned.into_iter().collect())).await;
+        } = fresh_core().await;
 
-        core.on_results(
-            Results::AnnouncedPeers {
-                res: Ok(HashMap::from([peer(1, &[], &[RELAY])])),
-            },
-            &results,
-        )
-        .await;
+        core.on_results(lockdown(crate::killswitch::TunnelAccess::Closed), &results)
+            .await;
 
-        assert_eq!(update_peer_ips(from_core.try_recv()), Some(vec![ipv4("79.184.15.90")]));
+        let request = from_core.try_recv();
+        assert!(
+            matches!(
+                &request,
+                Ok(CoreToWorker::RequestToRoot(RequestToRoot::KillswitchLockdown {
+                    tunnel: crate::killswitch::TunnelAccess::Closed,
+                    ..
+                }))
+            ),
+            "{request:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_worker_spawned_armed_starts_armed() {
+        let TestCore { core, .. } = core_spawned_with(|spawn| spawn.armed()).await;
+        assert!(core.killswitch_armed);
     }
 
     #[tokio::test]
