@@ -89,11 +89,14 @@ pub enum Invocation {
     EarlyBootBlock(EarlyBootCli),
 }
 
+pub const EARLY_BOOT_FLAG: &str = "--early-boot-block";
+
 pub fn parse() -> Invocation {
-    match EarlyBootCli::try_parse() {
-        Ok(early_boot) => Invocation::EarlyBootBlock(early_boot),
-        Err(_) => Invocation::Service(Box::new(Cli::parse())),
+    let is_early_boot = std::env::args().any(|arg| arg == EARLY_BOOT_FLAG);
+    if is_early_boot {
+        return Invocation::EarlyBootBlock(EarlyBootCli::parse());
     }
+    Invocation::Service(Box::new(Cli::parse()))
 }
 
 impl Cli {
@@ -153,14 +156,23 @@ mod tests {
 
     #[test]
     fn early_boot_block_needs_no_service_arguments() -> anyhow::Result<()> {
-        let args = EarlyBootCli::try_parse_from(["gnosis_vpn-root", "--early-boot-block"])?;
+        let args = EarlyBootCli::try_parse_from(["gnosis_vpn-root", EARLY_BOOT_FLAG])?;
         assert!(args.early_boot_block);
         Ok(())
     }
 
     #[test]
-    fn service_arguments_are_not_an_early_boot_block() {
-        assert!(EarlyBootCli::try_parse_from(base_args()).is_err());
+    fn early_boot_block_refuses_service_arguments() {
+        let mut args = base_args();
+        args.push(EARLY_BOOT_FLAG);
+        assert!(EarlyBootCli::try_parse_from(args).is_err());
+    }
+
+    #[test]
+    fn the_service_refuses_the_early_boot_flag() {
+        let mut args = base_args();
+        args.push(EARLY_BOOT_FLAG);
+        assert!(Cli::try_parse_from(args).is_err());
     }
 
     /// There is deliberately no fallback Blokli endpoint: a deployment must say which one it talks to.

@@ -850,7 +850,9 @@ async fn main() {
     let args = match cli::parse() {
         cli::Invocation::Service(args) => *args,
         cli::Invocation::EarlyBootBlock(args) => {
-            early_boot_block(&args.config_path).await;
+            if let Err(code) = early_boot_block(&args.config_path).await {
+                process::exit(code);
+            }
             return;
         }
     };
@@ -866,7 +868,7 @@ async fn main() {
 }
 
 /// Runs before `network-pre.target`: no socket, no worker; the service start takes the table over.
-async fn early_boot_block(config_path: &Path) {
+async fn early_boot_block(config_path: &Path) -> Result<(), exitcode::ExitCode> {
     logging::setup_stdout();
     let loaded = killswitch_policy::load_at(&killswitch_policy::state_dir());
     if let Err(error) = &loaded {
@@ -874,7 +876,7 @@ async fn early_boot_block(config_path: &Path) {
     }
     if killswitch_policy::early_boot(&loaded) == killswitch_policy::EarlyBoot::LeaveAlone {
         tracing::info!("killswitch not secured - leaving the firewall alone");
-        return;
+        return Ok(());
     }
     // An unreadable config must not open the LAN.
     let lan_lockdown = match config::read(config_path).await {
@@ -884,21 +886,22 @@ async fn early_boot_block(config_path: &Path) {
             true
         }
     };
-    let mut firewall = match gnosis_vpn_lib::killswitch::Firewall::new() {
-        Ok(firewall) => firewall,
-        Err(error) => {
-            tracing::error!(%error, "failed to open the firewall for the early-boot block");
-            return;
-        }
-    };
+    let mut firewall = gnosis_vpn_lib::killswitch::Firewall::new().map_err(|error| {
+        tracing::error!(%error, "failed to open the firewall for the early-boot block");
+        exitcode::OSERR
+    })?;
     match firewall.capture_recovery_state() {
         Ok(recovery_state) => routing::sweep::record_killswitch(recovery_state),
         Err(error) => tracing::warn!(%error, "failed to capture firewall recovery state"),
     }
-    match firewall.apply_policy(&TunnelAccess::Closed, &[], lan_lockdown) {
-        Ok(()) => tracing::info!(lan_lockdown, "applied the early-boot block"),
-        Err(error) => tracing::error!(%error, "failed to apply the early-boot block"),
-    }
+    firewall
+        .apply_policy(&TunnelAccess::Closed, &[], lan_lockdown)
+        .map_err(|error| {
+            tracing::error!(%error, "failed to apply the early-boot block");
+            exitcode::OSERR
+        })?;
+    tracing::info!(lan_lockdown, "applied the early-boot block");
+    Ok(())
 }
 
 impl DaemonState {
