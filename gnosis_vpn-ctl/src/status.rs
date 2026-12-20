@@ -75,7 +75,26 @@ fn node_lines(status: &ipc::Status) -> String {
     if !status.other_vpns.is_empty() {
         out.push_str(&format!("Another VPN is active on {}\n", status.other_vpns.join(", ")));
     }
+    if let Some(line) = killswitch_line(&status.killswitch.policy) {
+        out.push_str(&line);
+    }
     out
+}
+
+/// Off is the normal idle state and stays silent.
+fn killswitch_line(policy: &ipc::Policy) -> Option<String> {
+    let text = match policy {
+        ipc::Policy::Off => return None,
+        ipc::Policy::Connecting => "connecting, only the tunnel gateway passes".to_string(),
+        ipc::Policy::Connected => "connected, traffic only through the tunnel".to_string(),
+        ipc::Policy::Blocked { reason } => match reason {
+            ipc::BlockReason::Lockdown => "blocked by lockdown".to_string(),
+            ipc::BlockReason::Reconnecting => "blocked until the worker reconnects".to_string(),
+            ipc::BlockReason::WorkerFailed { error } => format!("blocked, worker failed: {error}"),
+            ipc::BlockReason::StateUnreadable => "blocked, persisted state unreadable; disconnect lifts it".to_string(),
+        },
+    };
+    Some(format!("Killswitch: {text}\n"))
 }
 
 fn summary_lines(status: &ipc::Status) -> String {
@@ -342,6 +361,7 @@ mod tests {
             mode: ipc::Mode::Normal,
             bootstrap_available: false,
             other_vpns: vec![],
+            killswitch: ipc::KillswitchStatus::default(),
         }
     }
 
@@ -418,6 +438,27 @@ mod tests {
         berlin.quick_probe = Some(quick_check(Some("0.9.2")));
         let out = overview(&status);
         assert!(out.lines().any(|l| l.starts_with("· berlin")), "{out}");
+    }
+
+    #[test]
+    fn a_blocked_killswitch_names_its_reason() {
+        let mut status = status();
+        status.killswitch.policy = ipc::Policy::Blocked {
+            reason: ipc::BlockReason::WorkerFailed {
+                error: "exit code 73".to_string(),
+            },
+        };
+        let out = overview(&status);
+        assert!(
+            out.contains("Killswitch: blocked, worker failed: exit code 73\n"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn an_off_killswitch_shows_no_line() {
+        let out = overview(&status());
+        assert!(!out.contains("Killswitch"), "{out}");
     }
 
     #[test]
