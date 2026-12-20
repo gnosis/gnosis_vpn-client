@@ -213,8 +213,8 @@ ExecStart=/usr/bin/gnosis_vpn-root --early-boot-block
 WantedBy=gnosisvpn.service
 ```
 
-- Secured, lockdown or unreadable state: apply Blocked without the worker exemption (no worker
-  cgroup exists yet). Otherwise exit without touching anything. Unlike Mullvad, users who never
+- Secured, lockdown or unreadable state: apply Blocked. Its worker rule matches nothing yet: no
+  mark program is attached before the service starts. Otherwise exit without touching anything. Unlike Mullvad, users who never
   connected see no boot-time block.
 - `After=nftables.service` is required: Debian's `flush ruleset` otherwise wipes our table.
 - Measured on Debian 13, Ubuntu 24.04 and Fedora 45: the table was loaded before the first link-up
