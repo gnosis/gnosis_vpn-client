@@ -464,4 +464,37 @@ mod tests {
         assert_eq!(marked_gateway, "gvpntun0");
         assert_eq!(marked_after_removal, "gvpntun0");
     }
+
+    // After a crash an entry can vanish between the dump and its delete; removal must still clear the rest.
+    // Needs CAP_NET_ADMIN: unshare -rn <test binary> --ignored --test-threads=1 netns_
+    #[tokio::test]
+    #[ignore]
+    async fn netns_worker_routing_removal_skips_entries_already_gone() {
+        let steps: [&[&str]; 3] = [
+            &["link", "add", "gvpnwan1", "type", "dummy"],
+            &["link", "set", "gvpnwan1", "up"],
+            &["addr", "add", "203.0.113.2/24", "dev", "gvpnwan1"],
+        ];
+        for args in steps {
+            let status = std::process::Command::new("ip").args(args).status().expect("ip");
+            assert!(status.success(), "ip {args:?}");
+        }
+        let (connection, handle, _) = rtnetlink::new_connection().expect("netlink");
+        tokio::spawn(connection);
+        let ops = NetlinkRouteOps::new(handle);
+        ops.add_worker_rule().await.expect("worker rule");
+        ops.worker_route_add("0.0.0.0/0", Some("203.0.113.1"), "gvpnwan1")
+            .await
+            .expect("worker default");
+        ops.worker_route_add("198.51.100.7/32", None, "gvpnwan1")
+            .await
+            .expect("worker host route");
+
+        // Both dump the same entries, so the second deletes ones the first already removed.
+        let (first, second) = tokio::join!(ops.remove_worker_routing(), ops.remove_worker_routing());
+
+        first.expect("first removal");
+        second.expect("second removal");
+        assert_eq!(route_device("198.51.100.7", Some(WORKER_MARK)), "");
+    }
 }
