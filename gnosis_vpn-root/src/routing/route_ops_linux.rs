@@ -24,6 +24,18 @@ fn covers(prefix: Ipv4Addr, len: u8, dest: Ipv4Addr) -> bool {
     (u32::from(prefix) & mask) == (u32::from(dest) & mask)
 }
 
+/// The kernel can drop an entry between the dump and its delete; netlink has no table flush to avoid the race.
+fn skip_already_gone(result: Result<(), rtnetlink::Error>) -> Result<(), rtnetlink::Error> {
+    match result {
+        Err(rtnetlink::Error::NetlinkError(message))
+            if matches!(message.to_io().raw_os_error(), Some(libc::ESRCH | libc::ENOENT)) =>
+        {
+            Ok(())
+        }
+        other => other,
+    }
+}
+
 /// Production [`RouteOps`] for Linux backed by an `rtnetlink::Handle`.
 pub struct NetlinkRouteOps {
     handle: rtnetlink::Handle,
@@ -94,7 +106,7 @@ impl NetlinkRouteOps {
         for rule in rules {
             let is_worker_rule = rule.attributes.contains(&RuleAttribute::FwMark(WORKER_MARK));
             if is_worker_rule {
-                self.handle.rule().del(rule).execute().await?;
+                skip_already_gone(self.handle.rule().del(rule).execute().await)?;
             }
         }
         let routes: Vec<_> = self
@@ -107,7 +119,7 @@ impl NetlinkRouteOps {
         for route in routes {
             let in_worker_table = route.attributes.contains(&RouteAttribute::Table(WORKER_MARK));
             if in_worker_table {
-                self.handle.route().del(route).execute().await?;
+                skip_already_gone(self.handle.route().del(route).execute().await)?;
             }
         }
         Ok(())
@@ -495,6 +507,10 @@ mod tests {
 
         first.expect("first removal");
         second.expect("second removal");
-        assert_eq!(route_device("198.51.100.7", Some(WORKER_MARK)), "");
+        let table = std::process::Command::new("ip")
+            .args(["-4", "route", "show", "table", &WORKER_MARK.to_string()])
+            .output()
+            .expect("ip route show");
+        assert_eq!(String::from_utf8_lossy(&table.stdout), "");
     }
 }
