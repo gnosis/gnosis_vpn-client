@@ -874,4 +874,20 @@ mod tests {
         assert_eq!(delays[1], Duration::from_secs(2));
         assert_eq!(delays[7], Duration::from_secs(30));
     }
+
+    // Whoever can write the state dir could otherwise make root overwrite any file through the temp path.
+    #[test]
+    fn a_symlink_at_the_temp_path_is_not_followed() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let victim = dir.path().join("victim");
+        std::fs::write(&victim, "untouched")?;
+        let temporary = dir.path().join(format!(".{STATE_FILE}.{}.tmp", std::process::id()));
+        std::os::unix::fs::symlink(&victim, &temporary)?;
+
+        store_at(dir.path(), &connected())?;
+
+        assert_eq!(std::fs::read_to_string(&victim)?, "untouched");
+        assert_eq!(load_at(dir.path())?, Some(connected()));
+        Ok(())
+    }
 }
