@@ -1768,9 +1768,7 @@ impl DaemonState {
             }
             StopOutcome::LiftToBlocked => {
                 self.set_secured(None);
-                if let Err(error) = self.apply_killswitch(TunnelAccess::Closed, Vec::new()).await {
-                    tracing::error!(%error, "failed to block on exit");
-                }
+                self.block(ipc::BlockReason::Lockdown).await;
                 ExitFirewall::Keep
             }
         };
