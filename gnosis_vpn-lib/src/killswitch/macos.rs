@@ -297,6 +297,27 @@ mod lan_and_dns_tests {
         }
     }
 
+    // A renew goes unicast to the server; a broadcast-only pass delays the lease to the rebind.
+    #[test]
+    fn a_unicast_dhcp_renew_passes_in_every_tunnel_state() {
+        let renew = pfctl::FilterRuleBuilder::default()
+            .action(FilterRuleAction::Pass)
+            .quick(true)
+            .af(pfctl::AddrFamily::Ipv4)
+            .proto(pfctl::Proto::Udp)
+            .direction(pfctl::Direction::Out)
+            .from(pfctl::Port::from(DHCPV4_CLIENT_PORT))
+            .to(pfctl::Port::from(DHCPV4_SERVER_PORT))
+            .build()
+            .expect("renew rule");
+        for tunnel in every_tunnel_state() {
+            for lan_lockdown in [true, false] {
+                let rules = filter_rules(&tunnel, WORKER_GID, lan_lockdown).expect("filter rules");
+                assert!(rules.contains(&renew), "{tunnel:?} lan_lockdown={lan_lockdown}");
+            }
+        }
+    }
+
     #[test]
     fn dns_is_dropped_after_the_tunnel_and_before_dhcp() {
         let first_dhcp = dhcp_rules().expect("dhcp rules").remove(0);
