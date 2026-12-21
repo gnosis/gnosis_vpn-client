@@ -1787,17 +1787,15 @@ impl DaemonState {
             .await;
     }
 
-    /// A change restarts a running worker in the new mode, like a config reload does. The target is
-    /// dropped because the new mode has other exits; the killswitch stays until the next connect or
-    /// a disconnect, so no traffic leaks while the app reconnects.
+    /// A switch disconnects, since the target is an exit of the old mode, then restarts a running worker in the new mode.
     async fn set_mode(&mut self, mode: ipc::Mode) -> ipc::SetModeResponse {
         let response = mode_change(self.mode, mode, self.config.bootstrap.is_some());
         if response != ipc::SetModeResponse::Switching {
             return response;
         }
         tracing::info!(?mode, "switching mode");
+        self.disconnect_now().await;
         self.mode = mode;
-        self.target_dest_id = None;
         // A switch back before the old worker exits would otherwise let its replies match again.
         self.worker_mode = None;
         if matches!(self.shutdown_ongoing, Shutdown::None)
@@ -2101,6 +2099,11 @@ impl DaemonState {
             return;
         }
         tracing::debug!("clearing target destination from disconnect command");
+        self.disconnect_now().await;
+    }
+
+    /// Disconnect's root half; idempotent, so callers need not know whether anything is connected.
+    async fn disconnect_now(&mut self) {
         self.target_dest_id = None;
         // The killswitch must not open while the exit's routes and DNS are still in place.
         self.teardown_any_routing().await;
