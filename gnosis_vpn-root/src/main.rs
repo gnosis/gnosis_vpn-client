@@ -2579,6 +2579,58 @@ mod tests {
         Ok(())
     }
 
+    /// A state dir that cannot be created, so every killswitch write fails.
+    fn unwritable_state_dir(dir: &Path) -> PathBuf {
+        let blocker = dir.join("blocker");
+        std::fs::write(&blocker, "x").expect("blocker file");
+        blocker.join("state")
+    }
+
+    // An acknowledged lift that the disk did not take would come back as a block after a restart.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_lift_that_could_not_be_saved_is_reported() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (mut state, _applied) = daemon_state(dir.path());
+        state.state_dir = unwritable_state_dir(dir.path());
+        state.persisted.secured = Some(Secured {
+            owner_uid: ALICE,
+            target: ipc::DestinationId::from("exit-a".to_string()),
+            mode: ipc::Mode::Normal,
+        });
+        state.policy = ipc::Policy::Blocked {
+            reason: ipc::BlockReason::Reconnecting,
+        };
+        let (resp, reply) = oneshot::channel();
+
+        let socket_cmd = SocketCmd {
+            request: Request::StopClient,
+            resp,
+            peer_uid: 0,
+        };
+        let _ = state.incoming_socket_command(socket_cmd).await;
+
+        assert!(matches!(reply.await, Ok(Reply::Err { .. })));
+    }
+
+    // An acknowledged connect that the disk did not take would not survive a restart.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_connect_that_could_not_be_saved_is_reported() -> anyhow::Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir()?;
+        let (mut state, _applied) = daemon_state(dir.path());
+        state.state_dir = unwritable_state_dir(dir.path());
+        state.worker_owner = Some(WorkerOwner::from_uid(dir.path().metadata()?.uid())?);
+        state.worker_mode = Some(ipc::Mode::Normal);
+        let (resp, reply) = oneshot::channel();
+        state.pending_response_counter = 1;
+        state.pending_responses.insert(1, resp);
+
+        let _ = state.incoming_worker_response(1, connecting_to("exit-a")).await;
+
+        assert!(matches!(reply.await, Ok(Reply::Err { .. })));
+        Ok(())
+    }
+
     /// INFO lines this thread logs while the guard lives.
     #[derive(Clone, Default)]
     struct InfoLines(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
