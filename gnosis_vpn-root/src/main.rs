@@ -82,8 +82,6 @@ struct DaemonState {
     blokli_ip: Option<Ipv4Addr>,
     /// The last peer hostname answers a worker reported; pin the next spawn while the killswitch blocks DNS.
     peer_hosts: BTreeMap<String, Vec<Ipv4Addr>>,
-    /// Mirrors the routing actor's policy: a worker can only look Blokli up while this is false.
-    killswitch_armed: bool,
     /// The config file as read; workers run [`DaemonState::effective_config`].
     config: Config,
     /// The mode the app asked for; a restarted service takes it from the persisted target, else runs normal mode.
@@ -620,7 +618,6 @@ async fn daemon(args: cli::Cli) -> Result<(), exitcode::ExitCode> {
         killswitch_holder: None,
         blokli_ip: None,
         peer_hosts: BTreeMap::new(),
-        killswitch_armed: false,
         config,
         mode: ipc::Mode::Normal,
         config_path,
@@ -1430,13 +1427,16 @@ impl DaemonState {
         if let Err(error) = self.send_policy(TunnelAccess::Closed, Vec::new()).await {
             tracing::error!(%error, ?reason, "failed to apply the block");
         }
-        self.killswitch_armed = true;
         self.policy = ipc::Policy::Blocked { reason };
+    }
+
+    /// Any policy but Off blocks DNS, so a worker can only look Blokli up while this is false.
+    fn killswitch_armed(&self) -> bool {
+        self.policy != ipc::Policy::Off
     }
 
     /// Lifting: what Disconnect and StopClient do, and what a lifting service stop persists.
     async fn disable_killswitch(&mut self) {
-        self.killswitch_armed = false;
         self.killswitch_holder = None;
         self.policy = ipc::Policy::Off;
         self.respawn_at = None;
@@ -1467,7 +1467,6 @@ impl DaemonState {
                 let mut ips: Vec<IpAddr> = peer_ips.into_iter().map(IpAddr::V4).collect();
                 ips.push(IpAddr::V4(blokli_ip));
                 let res = self.apply_killswitch(tunnel, ips).await;
-                self.killswitch_armed |= res.is_ok();
                 if matches!(self.shutdown_ongoing, Shutdown::None)
                     && let Some(ref mut child) = self.worker_child
                 {
@@ -1923,8 +1922,9 @@ impl DaemonState {
 
         // send initial configuration and resources to worker
         // Armed means DNS is blocked, so the new worker cannot look Blokli up itself.
-        let pinned_blokli_ip = self.blokli_ip.filter(|_| self.killswitch_armed);
-        let pinned_peer_hosts = if self.killswitch_armed {
+        let killswitch_armed = self.killswitch_armed();
+        let pinned_blokli_ip = self.blokli_ip.filter(|_| killswitch_armed);
+        let pinned_peer_hosts = if killswitch_armed {
             self.peer_hosts.clone()
         } else {
             BTreeMap::new()
@@ -2323,7 +2323,6 @@ mod tests {
             killswitch_holder: None,
             blokli_ip: None,
             peer_hosts: BTreeMap::new(),
-            killswitch_armed: false,
             config: config::parse("version = 7").expect("minimal config"),
             mode: ipc::Mode::Normal,
             config_path: PathBuf::from("/nonexistent/config.toml"),
