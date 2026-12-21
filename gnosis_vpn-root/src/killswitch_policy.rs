@@ -307,6 +307,21 @@ pub fn startup_plan(persisted: &Result<Option<PersistedKillswitch>, StateError>)
     StartupPlan::Reset
 }
 
+/// What root does with the firewall before it reads the config or opens its socket.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StartupFirewall {
+    Reset,
+    KeepLeftover,
+    BlockFirst,
+}
+
+pub fn startup_firewall(plan: &StartupPlan) -> StartupFirewall {
+    match plan {
+        StartupPlan::Reset => StartupFirewall::Reset,
+        StartupPlan::Block { .. } => StartupFirewall::KeepLeftover,
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EarlyBoot {
     Block,
@@ -723,6 +738,23 @@ mod tests {
             startup_plan(&Ok(Some(PersistedKillswitch::default()))),
             StartupPlan::Reset
         );
+    }
+
+    // After a reboot on macOS no firewall is left, so traffic flows until root blocks.
+    #[test]
+    fn a_start_that_keeps_the_block_applies_it_before_the_config_is_read() {
+        let unreadable = Err(StateError::Untrusted {
+            path: PathBuf::from(STATE_FILE),
+        });
+        for loaded in [Ok(Some(connected())), Ok(Some(idle_in_lockdown())), unreadable] {
+            let plan = startup_plan(&loaded);
+            assert_eq!(startup_firewall(&plan), StartupFirewall::BlockFirst, "{plan:?}");
+        }
+    }
+
+    #[test]
+    fn an_unsecured_start_resets_the_firewall() {
+        assert_eq!(startup_firewall(&StartupPlan::Reset), StartupFirewall::Reset);
     }
 
     // Early boot
