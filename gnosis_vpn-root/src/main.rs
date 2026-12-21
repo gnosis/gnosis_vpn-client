@@ -32,7 +32,8 @@ use gnosis_vpn_lib::worker::{self, WorkerOwner};
 use gnosis_vpn_lib::{dirs, hopr, logging, ping, socket};
 
 use killswitch_policy::{
-    Markers, PersistedKillswitch, Secured, StartupPlan, StopOutcome, StopSignal, SystemState, WorkerExitAction,
+    Markers, PersistedKillswitch, Secured, SpawnDecision, SpawnRequest, StartupPlan, StopOutcome, StopSignal,
+    SystemState, WorkerExitAction,
 };
 use routing_actor::ExitFirewall;
 
@@ -1035,6 +1036,7 @@ impl DaemonState {
         match CommandRoute::from(request) {
             CommandRoute::Worker(w_cmd) => {
                 self.handle_disconnect_cmd(&w_cmd).await;
+                self.retry_failed_worker_on_connect(&w_cmd).await;
                 if matches!(self.shutdown_ongoing, Shutdown::None)
                     && let Some(ref mut child) = self.worker_child
                 {
@@ -1206,6 +1208,14 @@ impl DaemonState {
                     Ok(Response::StartClient(ipc::StartClientResponse::AlreadyRunning))
                 }
                 (Shutdown::None, None) => {
+                    if let SpawnDecision::Refuse { error } =
+                        killswitch_policy::spawn_decision(&self.policy, SpawnRequest::StartClient)
+                    {
+                        tracing::debug!(%error, "refusing start client after a permanent worker failure");
+                        return Ok(Response::StartClient(ipc::StartClientResponse::SpawnFailed {
+                            reason: error,
+                        }));
+                    }
                     let owner = match WorkerOwner::from_uid(peer_uid) {
                         Ok(owner) => owner,
                         Err(error) => {
@@ -1590,6 +1600,23 @@ impl DaemonState {
                 self.worker_failed(reason);
             }
         }
+    }
+
+    /// A new Connect is the user's retry after a permanent worker failure; it is forwarded once the worker is up.
+    async fn retry_failed_worker_on_connect(&mut self, cmd: &WorkerCommand) {
+        let is_connect = matches!(cmd, WorkerCommand::Connect { .. });
+        let worker_down = self.worker_child.is_none() && matches!(self.shutdown_ongoing, Shutdown::None);
+        if !is_connect || !worker_down {
+            return;
+        }
+        if killswitch_policy::spawn_decision(&self.policy, SpawnRequest::Connect) != SpawnDecision::Spawn {
+            return;
+        }
+        tracing::info!("new connect after a permanent worker failure - respawning the worker");
+        self.policy = ipc::Policy::Blocked {
+            reason: ipc::BlockReason::Reconnecting,
+        };
+        self.respawn_or_forget().await;
     }
 
     /// Secured: stay blocked with owner and target, no retry. Otherwise the owner goes.

@@ -381,13 +381,27 @@ pub enum SpawnRequest {
 pub enum SpawnDecision {
     Spawn,
     /// Answer with the stored error; the worker stays down.
-    Refuse { error: String },
+    Refuse {
+        error: String,
+    },
     /// Answer as today without a worker.
     StayOffline,
 }
 
-pub fn spawn_decision(_policy: &ipc::Policy, _request: SpawnRequest) -> SpawnDecision {
-    SpawnDecision::Spawn
+/// A permanent failure only clears on Disconnect or a new Connect, never on the app's repeated StartClient.
+pub fn spawn_decision(policy: &ipc::Policy, request: SpawnRequest) -> SpawnDecision {
+    let failed_error = match policy {
+        ipc::Policy::Blocked {
+            reason: ipc::BlockReason::WorkerFailed { error },
+        } => Some(error.clone()),
+        _ => None,
+    };
+    match (request, failed_error) {
+        (SpawnRequest::StartClient, Some(error)) => SpawnDecision::Refuse { error },
+        (SpawnRequest::StartClient, None) => SpawnDecision::Spawn,
+        (SpawnRequest::Connect, Some(_)) => SpawnDecision::Spawn,
+        (SpawnRequest::Connect, None) => SpawnDecision::StayOffline,
+    }
 }
 
 /// No retry limit: only a permanent exit or the user's Disconnect ends the retries.
