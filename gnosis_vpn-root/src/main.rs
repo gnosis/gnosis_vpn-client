@@ -2460,10 +2460,7 @@ mod tests {
         let (child, _worker_end) = idle_worker_child()?;
         state.worker_child = Some(child);
 
-        state
-            .keep_alive_expired(Duration::from_secs(60))
-            .await
-            .expect("handled");
+        state.keep_alive_expired(Duration::from_secs(60)).await.expect("handled");
 
         assert_eq!(state.target_dest_id, None);
         assert_eq!(state.persisted.secured, None);
