@@ -7,7 +7,8 @@ RUN \
     rm -rf /tmp/*
 
 # The worker runs as whoever calls `start-client`, so ctl runs as this user (`docker exec -u gnosisvpn`), which needs a home.
-RUN adduser -D -h /var/lib/gnosisvpn gnosisvpn
+# Not /var/lib/gnosisvpn: that is root's killswitch state dir, which the worker's user must not own.
+RUN adduser -D -h /home/gnosisvpn gnosisvpn && install -d -m 700 /var/lib/gnosisvpn
 
 WORKDIR /app
 

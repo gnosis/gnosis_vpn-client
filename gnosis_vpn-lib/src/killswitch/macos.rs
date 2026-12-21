@@ -145,6 +145,9 @@ impl Firewall {
         }
     }
 
+    /// Take over the anchor a previous process kept; PF's apply never removes it on failure.
+    pub fn adopt_kept_policy(&mut self) {}
+
     /// Apply killswitch policy: block everything except the worker gid and infrastructure.
     /// When `lan_lockdown` is false, private LAN ranges are also let through.
     pub fn apply_policy(
