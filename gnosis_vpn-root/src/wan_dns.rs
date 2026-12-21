@@ -1,7 +1,7 @@
 //! Reads the WAN link's DNS servers for the worker, never the tunnel's, which would carry its own lookups.
 
 use std::net::{IpAddr, Ipv4Addr};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 
 use gnosis_vpn_lib::shell_command_ext::{Logs, ShellCommandExt};
 use gnosis_vpn_lib::wireguard;
@@ -12,53 +12,62 @@ use crate::routing::VPN_TUNNEL_SUBNET;
 #[cfg(target_os = "linux")]
 use crate::routing::resolv_conf;
 
-/// Root and the routing actor both read; the route is the host's, so one state serves both.
-static WAN_ROUTE: RouteState = RouteState::online();
+/// Root and the routing actor both read; the WAN is the host's, so one state serves both.
+static WAN: WanTracker = WanTracker::usable();
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum RouteSeen {
-    Present,
-    Missing,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WanState {
+    Usable,
+    Offline,
+    NoServers,
 }
 
-/// Every network burst re-reads, so the offline notice is logged only when it changes.
-struct RouteState {
-    missing: AtomicBool,
+/// Every network burst re-reads, so an unusable WAN is logged only when its state changes.
+struct WanTracker {
+    state: Mutex<WanState>,
 }
 
-impl RouteState {
-    const fn online() -> Self {
+impl WanTracker {
+    const fn usable() -> Self {
         Self {
-            missing: AtomicBool::new(false),
+            state: Mutex::new(WanState::Usable),
         }
     }
 
-    /// Whether this read changed the state.
-    fn record(&self, seen: RouteSeen) -> bool {
-        let missing = seen == RouteSeen::Missing;
-        self.missing.swap(missing, Ordering::Relaxed) != missing
+    /// The previous state, when this read changed it.
+    fn record(&self, next: WanState) -> Option<WanState> {
+        let mut state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let previous = std::mem::replace(&mut *state, next);
+        (previous != next).then_some(previous)
     }
 }
 
 /// Empty when nothing usable was found; the worker then keeps the servers it has.
 pub async fn read() -> Vec<IpAddr> {
     let Some(route) = network_info::gather_ipv4_route().await else {
-        if WAN_ROUTE.record(RouteSeen::Missing) {
+        if WAN.record(WanState::Offline).is_some() {
             tracing::warn!("no WAN default route - no WAN DNS servers");
         }
         return Vec::new();
     };
-    if WAN_ROUTE.record(RouteSeen::Present) {
-        tracing::info!(interface = %route.interface, "WAN default route back");
-    }
     // macOS answers the default lookup through the tunnel's split routes while connected.
     if is_tunnel_interface(&route.interface) {
         return Vec::new();
     }
     let servers = read_for(&route.interface).await;
     let usable: Vec<IpAddr> = servers.into_iter().filter(|ip| is_wan_server(*ip)).collect();
-    if usable.is_empty() {
+    let next = if usable.is_empty() {
+        WanState::NoServers
+    } else {
+        WanState::Usable
+    };
+    let Some(previous) = WAN.record(next) else {
+        return usable;
+    };
+    if next == WanState::NoServers {
         tracing::warn!(interface = %route.interface, "no usable WAN DNS servers");
+    } else {
+        tracing::info!(interface = %route.interface, ?previous, "WAN usable again");
     }
     usable
 }
@@ -192,14 +201,16 @@ mod tests {
         raw.parse().expect("valid ip")
     }
 
-    // Every network burst re-reads while offline; field disks are capped.
+    // Every network burst re-reads while the WAN is unusable; field disks are capped.
     #[test]
-    fn a_missing_wan_route_is_reported_only_on_entering_and_leaving() {
-        let route = RouteState::online();
-        assert!(route.record(RouteSeen::Missing));
-        assert!(!route.record(RouteSeen::Missing));
-        assert!(route.record(RouteSeen::Present));
-        assert!(!route.record(RouteSeen::Present));
+    fn an_unusable_wan_is_reported_only_on_entering_and_leaving() {
+        let wan = WanTracker::usable();
+        assert_eq!(wan.record(WanState::Offline), Some(WanState::Usable));
+        assert_eq!(wan.record(WanState::Offline), None);
+        assert_eq!(wan.record(WanState::NoServers), Some(WanState::Offline));
+        assert_eq!(wan.record(WanState::NoServers), None);
+        assert_eq!(wan.record(WanState::Usable), Some(WanState::NoServers));
+        assert_eq!(wan.record(WanState::Usable), None);
     }
 
     #[test]
