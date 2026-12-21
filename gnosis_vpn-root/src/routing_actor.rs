@@ -7,7 +7,7 @@
 
 #[cfg(target_os = "macos")]
 use std::collections::HashSet;
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::os::fd::OwnedFd;
 use std::time::Duration;
 #[cfg(target_os = "macos")]
@@ -22,6 +22,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::device_monitor::{self, NetworkEvent};
 use crate::routing::{self, Routing};
+use crate::wan_dns;
 
 const DEBOUNCE_SETTLE: Duration = Duration::from_millis(250);
 const DEBOUNCE_MAX: Duration = Duration::from_secs(1);
@@ -47,6 +48,8 @@ pub enum Msg {
         reply: oneshot::Sender<Result<(), String>>,
     },
     DisableKillswitch,
+    WorkerStarted,
+    WorkerExited,
     /// Fire-and-forget: update the peer bypass routes from a snapshot of announced peer IPv4 addresses.
     /// The actor applies hysteresis and diffs against its current active set.
     #[cfg(target_os = "macos")]
@@ -65,10 +68,19 @@ pub enum ExitFirewall {
     Reset,
 }
 
-/// Returned by `Actor::handle` to tell `run` whether to start or stop the device monitor.
-enum MonitorAction {
-    Start,
-    Stop,
+/// A settled burst of network events, as root acts on it.
+#[derive(Debug, PartialEq)]
+pub struct NetworkChange {
+    /// The WAN link's DNS servers now; empty when none could be read.
+    pub wan_dns: Vec<IpAddr>,
+    pub session: SessionAction,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum SessionAction {
+    Keep,
+    /// The tunnel or the WAN under it changed.
+    Reconnect,
 }
 
 #[cfg(target_os = "macos")]
@@ -104,6 +116,7 @@ struct Actor {
     wg_interface_name: Option<String>,
     /// What the live router was built for; a matching request reuses the device instead of rebuilding it.
     last_setup: Option<SetupRequest>,
+    worker_running: bool,
 }
 
 /// The parameters that decide whether an existing TUN device can serve a new connection.
@@ -137,6 +150,7 @@ impl Actor {
             active_bypass: HashSet::new(),
             wg_interface_name: None,
             last_setup: None,
+            worker_running: false,
         })
     }
 
@@ -144,7 +158,7 @@ impl Actor {
     // so they run inline. Routing setup/teardown (wg-quick, route changes) is
     // genuinely async and may take seconds — queued messages simply wait,
     // which is exactly the serialization we want.
-    async fn handle(&mut self, msg: Msg) -> Option<MonitorAction> {
+    async fn handle(&mut self, msg: Msg) {
         match msg {
             Msg::SetupRouting {
                 interface_address,
@@ -161,12 +175,10 @@ impl Actor {
                 }
                 let result = self.setup_routing(interface_address, mtu, dns, blokli_ip).await;
                 let _ = reply.send(result);
-                None
             }
             Msg::TeardownRouting { reply } => {
                 self.teardown_routing().await;
                 let _ = reply.send(());
-                None
             }
             Msg::ApplyPolicy {
                 tunnel,
@@ -174,13 +186,7 @@ impl Actor {
                 reply,
             } => {
                 let result = self.apply_policy(tunnel, lan_lockdown);
-                let start_monitor = result.is_ok();
                 let _ = reply.send(result);
-                if start_monitor {
-                    Some(MonitorAction::Start)
-                } else {
-                    None
-                }
             }
             Msg::DisableKillswitch => {
                 self.applied_policy = None;
@@ -189,15 +195,30 @@ impl Actor {
                 } else {
                     routing::sweep::clear_killswitch();
                 }
-                Some(MonitorAction::Stop)
             }
+            Msg::WorkerStarted => self.worker_running = true,
+            Msg::WorkerExited => self.worker_running = false,
             #[cfg(target_os = "macos")]
-            Msg::UpdatePeerIps { peer_ips } => {
-                self.update_peer_ips(peer_ips).await;
-                None
-            }
+            Msg::UpdatePeerIps { peer_ips } => self.update_peer_ips(peer_ips).await,
             // `run` intercepts it.
-            Msg::Stop { .. } => None,
+            Msg::Stop { .. } => {}
+        }
+    }
+
+    /// The worker resolves with the WAN's DNS servers in every policy; applied rules re-apply on link changes.
+    fn wants_monitor(&self) -> bool {
+        self.worker_running || self.applied_policy.is_some()
+    }
+
+    async fn settle(&mut self, removed_link: Option<String>) -> NetworkChange {
+        let session = if self.should_reconnect(removed_link).await {
+            SessionAction::Reconnect
+        } else {
+            SessionAction::Keep
+        };
+        NetworkChange {
+            wan_dns: wan_dns::read().await,
+            session,
         }
     }
 
@@ -486,7 +507,7 @@ impl Actor {
 
 pub fn start(
     cancel: CancellationToken,
-    reconnect_tx: mpsc::Sender<()>,
+    network_change_tx: mpsc::UnboundedSender<NetworkChange>,
     kept_recovery_state: Option<bool>,
     #[cfg(target_os = "macos")] worker_gid: u32,
 ) -> Result<(mpsc::Sender<Msg>, tokio::task::JoinHandle<()>), String> {
@@ -496,7 +517,7 @@ pub fn start(
         worker_gid,
     )?;
     let (sender, receiver) = mpsc::channel(32);
-    let handle = tokio::spawn(run(actor, receiver, cancel, reconnect_tx));
+    let handle = tokio::spawn(run(actor, receiver, cancel, network_change_tx));
     Ok((sender, handle))
 }
 
@@ -504,10 +525,10 @@ async fn run(
     mut actor: Actor,
     receiver: mpsc::Receiver<Msg>,
     cancel: CancellationToken,
-    reconnect_tx: mpsc::Sender<()>,
+    network_change_tx: mpsc::UnboundedSender<NetworkChange>,
 ) {
     tracing::info!("routing actor started");
-    let exit_firewall = serve(&mut actor, receiver, cancel, reconnect_tx).await;
+    let exit_firewall = serve(&mut actor, receiver, cancel, network_change_tx).await;
     actor.teardown(exit_firewall).await;
 }
 
@@ -516,7 +537,7 @@ async fn serve(
     actor: &mut Actor,
     mut receiver: mpsc::Receiver<Msg>,
     cancel: CancellationToken,
-    reconnect_tx: mpsc::Sender<()>,
+    network_change_tx: mpsc::UnboundedSender<NetworkChange>,
 ) -> ExitFirewall {
     let (network_tx, mut network_rx) = mpsc::unbounded_channel::<NetworkEvent>();
     let mut monitor_cancel: Option<CancellationToken> = None;
@@ -542,29 +563,27 @@ async fn serve(
                         break;
                     }
                     Some(msg) => {
-                        match actor.handle(msg).await {
-                            Some(MonitorAction::Start) => {
-                                if monitor_cancel.is_none() {
-                                    match device_monitor::start(network_tx.clone()) {
-                                        Ok((cancel_dm, _handle)) => {
-                                            tracing::debug!("device monitor started");
-                                            monitor_cancel = Some(cancel_dm);
-                                        }
-                                        Err(error) => tracing::error!(?error, "failed to start device monitor"),
-                                    }
+                        actor.handle(msg).await;
+                        let wants_monitor = actor.wants_monitor();
+                        if wants_monitor && monitor_cancel.is_none() {
+                            match device_monitor::start(network_tx.clone()) {
+                                Ok((cancel_dm, _handle)) => {
+                                    tracing::debug!("device monitor started");
+                                    monitor_cancel = Some(cancel_dm);
+                                    // Changes before the start went unseen, e.g. the network coming up after root.
+                                    debounce.as_mut().reset(time::Instant::now() + DEBOUNCE_SETTLE);
+                                    debounce_pending = true;
                                 }
+                                Err(error) => tracing::error!(?error, "failed to start device monitor"),
                             }
-                            Some(MonitorAction::Stop) => {
-                                if let Some(c) = monitor_cancel.take() {
-                                    c.cancel();
-                                    tracing::debug!("device monitor stopped");
-                                }
-                                debounce_pending = false;
-                                debounce_started = None;
-                                removed_link = None;
-                                burst_affects_firewall = false;
-                            }
-                            None => {}
+                        }
+                        if !wants_monitor && let Some(c) = monitor_cancel.take() {
+                            c.cancel();
+                            tracing::debug!("device monitor stopped");
+                            debounce_pending = false;
+                            debounce_started = None;
+                            removed_link = None;
+                            burst_affects_firewall = false;
                         }
                     }
                     None => {
@@ -599,12 +618,10 @@ async fn serve(
                     actor.reapply_policy();
                 }
                 burst_affects_firewall = false;
-                if actor.should_reconnect(removed_link.take()).await {
-                    tracing::info!("network changed — notifying daemon to reconnect");
-                    let _ = reconnect_tx.send(()).await;
-                } else {
-                    tracing::debug!("network event burst, no reconnect needed");
-                }
+                let change = actor.settle(removed_link.take()).await;
+                tracing::debug!(?change, "network change settled");
+                // Unbounded: root may be awaiting this actor's reply, so a bounded send could deadlock.
+                let _ = network_change_tx.send(change);
             }
         }
     }
@@ -678,7 +695,7 @@ mod tests {
         for _ in 0..64 {
             let mut actor = Actor::new(None).expect("actor");
             let (sender, receiver) = mpsc::channel(1);
-            let (reconnect_tx, _reconnect_rx) = mpsc::channel(1);
+            let (network_change_tx, _network_change_rx) = mpsc::unbounded_channel();
             let cancel = CancellationToken::new();
             sender
                 .send(Msg::Stop {
@@ -689,7 +706,7 @@ mod tests {
             cancel.cancel();
 
             assert_eq!(
-                serve(&mut actor, receiver, cancel, reconnect_tx).await,
+                serve(&mut actor, receiver, cancel, network_change_tx).await,
                 ExitFirewall::Reset
             );
         }

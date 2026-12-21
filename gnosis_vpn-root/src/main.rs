@@ -636,12 +636,12 @@ async fn daemon(args: cli::Cli) -> Result<(), exitcode::ExitCode> {
     let (keep_alive_instruction_sender, keep_alive_instruction_receiver) = mpsc::channel(32);
     let (cancel_keep_alive_timer, keep_alive_expired) = keep_alive_timer(keep_alive_instruction_receiver).await?;
 
-    let (reconnect_tx, reconnect_rx) = mpsc::channel(1);
+    let (network_change_tx, network_change_rx) = mpsc::unbounded_channel();
 
     let cancel_routing_actor = CancellationToken::new();
     let (routing_actor_sender, routing_actor_handle) = routing_actor::start(
         cancel_routing_actor.clone(),
-        reconnect_tx,
+        network_change_tx,
         recovery_state,
         #[cfg(target_os = "macos")]
         worker_gid,
@@ -695,7 +695,7 @@ async fn daemon(args: cli::Cli) -> Result<(), exitcode::ExitCode> {
             socket_listener,
             config_receiver,
             keep_alive_expired,
-            reconnect_rx,
+            network_change_rx,
         )
         .await;
 
@@ -981,7 +981,7 @@ impl DaemonState {
         mut socket_listener: mpsc::Receiver<SocketCmd>,
         mut config_receiver: mpsc::Receiver<()>,
         mut keep_alive_expired: mpsc::Receiver<Duration>,
-        mut reconnect_rx: mpsc::Receiver<()>,
+        mut network_change_rx: mpsc::UnboundedReceiver<routing_actor::NetworkChange>,
     ) -> Result<(), exitcode::ExitCode> {
         tracing::info!("entering root main loop");
         loop {
@@ -996,7 +996,7 @@ impl DaemonState {
                 Some(line) = self.incoming_worker_channel.1.recv() => self.incoming_worker_line(line).await?,
                 Some(res) = self.worker_exit_channel.1.recv() => self.incoming_worker_exit(res).await?,
                 Some(dur) = keep_alive_expired.recv() => self.keep_alive_expired(dur).await?,
-                Some(()) = reconnect_rx.recv() => self.force_reconnect_on_network_change().await,
+                Some(change) = network_change_rx.recv() => self.incoming_network_change(change).await,
                 Some(()) = self.respawn_channel.1.recv() => self.respawn_due().await,
                 else => {
                     tracing::error!("unexpected channel closure");
@@ -1006,12 +1006,13 @@ impl DaemonState {
         }
     }
 
-    /// Sends ForceReconnect to the worker so the HOPR session restarts after a network change.
-    /// The worker tears down and re-establishes routing and the HOPR connection.
-    /// Fire-and-forget: the worker sends no acknowledgment.
-    async fn force_reconnect_on_network_change(&mut self) {
+    /// Hands new WAN servers to the worker; a changed tunnel or WAN also restarts its HOPR session, fire-and-forget.
+    async fn incoming_network_change(&mut self, change: routing_actor::NetworkChange) {
+        self.offer_wan_dns(change.wan_dns).await;
+        if change.session == routing_actor::SessionAction::Keep {
+            return;
+        }
         tracing::info!("network changed — triggering HOPR session reconnect");
-        self.refresh_wan_dns().await;
         if matches!(self.shutdown_ongoing, Shutdown::None)
             && let Some(ref mut child) = self.worker_child
             && let Err(e) = send_to_worker(RootToWorker::ForceReconnect, &mut child.socket_writer).await
@@ -1020,9 +1021,13 @@ impl DaemonState {
         }
     }
 
-    /// Re-reads the WAN servers and hands changes to a running worker; an empty read keeps the last ones.
     async fn refresh_wan_dns(&mut self) {
         let servers = wan_dns::read().await;
+        self.offer_wan_dns(servers).await;
+    }
+
+    /// Hands changed servers to a running worker; an empty read keeps the last ones.
+    async fn offer_wan_dns(&mut self, servers: Vec<IpAddr>) {
         let changed = !servers.is_empty() && servers != self.wan_dns;
         if !changed {
             return;
@@ -1642,6 +1647,7 @@ impl DaemonState {
     async fn incoming_worker_exit(&mut self, status: process::ExitStatus) -> Result<(), exitcode::ExitCode> {
         // Gone first, so a drained SetupTunnel hits the "worker gone" arm instead of a dead socket.
         self.worker_child = None;
+        let _ = self.routing_actor_sender.send(routing_actor::Msg::WorkerExited).await;
         // Lines were sent before the exit but select! may pick the exit first; a late connect would leak the target to the next owner.
         while let Ok(line) = self.incoming_worker_channel.1.try_recv() {
             self.incoming_worker_line(line).await?;
@@ -2082,6 +2088,7 @@ impl DaemonState {
             _child_tun_socket: child_tun_socket,
             kill,
         });
+        let _ = self.routing_actor_sender.send(routing_actor::Msg::WorkerStarted).await;
         if let Some(reason) = killswitch_policy::block_on_spawn(&self.policy, self.persisted.secured.is_some()) {
             self.block(reason).await;
         }

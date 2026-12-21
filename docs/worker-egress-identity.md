@@ -62,8 +62,9 @@ System resolvers (systemd-resolved, mDNSResponder) send from their own identity,
 never carry the worker's mark or gid. The worker resolves Blokli and the peers' `/dns4` names with
 an in-process resolver and the WAN link's servers.
 
-Root reads the WAN servers before each spawn, each connect and each WAN change, and sends them in
-`SpawnParams` and as `RootToWorker::WanDns`:
+Root reads the WAN servers before each spawn and each connect, and after each settled network change
+while a worker runs or the killswitch holds, including the network coming up after root. It sends
+them in `SpawnParams`, and as `RootToWorker::WanDns` only when they differ from the last ones sent:
 
 | OS    | Source, first match wins                                                       |
 | ----- | ------------------------------------------------------------------------------ |
