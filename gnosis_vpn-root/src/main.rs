@@ -2422,6 +2422,43 @@ mod tests {
         Ok(())
     }
 
+    // Disconnect cancels a pending respawn; its timer must not serve the next crash's longer backoff.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_cancelled_respawns_stale_timer_does_not_respawn_early() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (mut state, _applied) = daemon_state(dir.path());
+        accepted_connect_without_rules(&mut state);
+        state.schedule_respawn();
+        state.disable_killswitch().await;
+        accepted_connect_without_rules(&mut state);
+        // The second backoff step: due 2 s from now, while the cancelled one was due after 1 s.
+        state.schedule_respawn();
+
+        // Without an owner a due respawn fails at once, so a WorkerFailed policy marks when it ran.
+        let (_signal_tx, signal_rx) = mpsc::channel(1);
+        let (_socket_tx, socket_rx) = mpsc::channel(1);
+        let (_config_tx, config_rx) = mpsc::channel(1);
+        let (_expired_tx, expired_rx) = mpsc::channel(1);
+        let (_reconnect_tx, reconnect_rx) = mpsc::channel(1);
+        let main_loop = state.daemon_loop(signal_rx, socket_rx, config_rx, expired_rx, reconnect_rx);
+        let _ = time::timeout(Duration::from_millis(1500), main_loop).await;
+        assert_eq!(state.policy, ipc::Policy::Connecting, "respawned before its backoff");
+
+        let (_signal_tx, signal_rx) = mpsc::channel(1);
+        let (_socket_tx, socket_rx) = mpsc::channel(1);
+        let (_config_tx, config_rx) = mpsc::channel(1);
+        let (_expired_tx, expired_rx) = mpsc::channel(1);
+        let (_reconnect_tx, reconnect_rx) = mpsc::channel(1);
+        let main_loop = state.daemon_loop(signal_rx, socket_rx, config_rx, expired_rx, reconnect_rx);
+        let _ = time::timeout(Duration::from_secs(1), main_loop).await;
+        assert!(
+            killswitch_policy::is_worker_failed(&state.policy),
+            "no respawn once the backoff passed: {:?}",
+            state.policy
+        );
+        Ok(())
+    }
+
     /// INFO lines this thread logs while the guard lives.
     #[derive(Clone, Default)]
     struct InfoLines(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
