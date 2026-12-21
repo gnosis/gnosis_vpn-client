@@ -408,6 +408,15 @@ pub fn spawn_decision(policy: &ipc::Policy, request: SpawnRequest) -> SpawnDecis
     }
 }
 
+pub fn policy_after_spawn(policy: &ipc::Policy, secured: bool) -> ipc::Policy {
+    if secured {
+        return ipc::Policy::Blocked {
+            reason: ipc::BlockReason::Reconnecting,
+        };
+    }
+    policy.clone()
+}
+
 /// No retry limit: only a permanent exit or the user's Disconnect ends the retries.
 pub fn respawn_backoff() -> ExponentialBackoff {
     ExponentialBuilder::default()
@@ -877,6 +886,27 @@ mod tests {
                 "{policy:?}"
             );
         }
+    }
+
+    // The app re-sends StartClient while it shows the failure; each attempt must not flip Status.
+    #[test]
+    fn a_respawn_keeps_a_permanent_worker_failure_in_status() {
+        assert_eq!(policy_after_spawn(&worker_failed(), true), worker_failed());
+    }
+
+    #[test]
+    fn a_respawn_of_a_secured_worker_otherwise_reconnects() {
+        let reconnecting = ipc::Policy::Blocked {
+            reason: ipc::BlockReason::Reconnecting,
+        };
+        for policy in [ipc::Policy::Off, ipc::Policy::Connected, reconnecting.clone()] {
+            assert_eq!(policy_after_spawn(&policy, true), reconnecting, "{policy:?}");
+        }
+    }
+
+    #[test]
+    fn a_respawn_of_an_unsecured_worker_keeps_the_policy() {
+        assert_eq!(policy_after_spawn(&ipc::Policy::Off, false), ipc::Policy::Off);
     }
 
     #[test]
