@@ -206,7 +206,7 @@ pub enum BlockReason {
     StateUnreadable,
 }
 
-/// Why the worker cannot run; a respawn would fail the same way.
+/// Why the worker cannot run; respawns fail the same way until the cause is fixed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum WorkerFailure {
