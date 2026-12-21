@@ -112,6 +112,8 @@ struct DaemonState {
     // root process will keep track of worker requests and map their responses
     // so that the requesting stream on the socket receives it's answer
     pending_response_counter: u64,
+    /// The last command id issued before the latest lift; a Connect accepted up to it was withdrawn.
+    lifted_through_id: u64,
     pending_responses: HashMap<u64, oneshot::Sender<Reply>>,
     // keepalive instructions from service to timer loop
     keep_alive_instruction_sender: mpsc::Sender<KeepAliveInstruction>,
@@ -133,6 +135,8 @@ struct DaemonState {
     /// The only gid pf passes; the installer picks it.
     #[cfg(target_os = "macos")]
     worker_gid: u32,
+    /// Why the last killswitch write failed; every later write stores the whole state again.
+    state_not_saved: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -642,6 +646,7 @@ async fn daemon(args: cli::Cli) -> Result<(), exitcode::ExitCode> {
         cancel_routing_actor.clone(),
         network_change_tx,
         recovery_state,
+        leftover_killswitch,
         lan_lockdown,
         #[cfg(target_os = "macos")]
         worker_gid,
@@ -662,6 +667,7 @@ async fn daemon(args: cli::Cli) -> Result<(), exitcode::ExitCode> {
         config_path,
         incoming_worker_channel: mpsc::channel(32),
         pending_response_counter: 0,
+        lifted_through_id: 0,
         pending_responses: HashMap::new(),
         ping_tasks: JoinSet::new(),
         reload_handle,
@@ -685,6 +691,7 @@ async fn daemon(args: cli::Cli) -> Result<(), exitcode::ExitCode> {
         worker_cgroup_dir: worker_cgroup.dir().to_path_buf(),
         #[cfg(target_os = "macos")]
         worker_gid,
+        state_not_saved: None,
     };
     state.apply_startup_plan(startup_plan).await;
     let res = state
@@ -950,6 +957,8 @@ fn block_now(
 ) -> Result<Option<PfWasEnabled>, gnosis_vpn_lib::killswitch::Error> {
     let mut firewall = gnosis_vpn_lib::killswitch::Firewall::new()?;
     firewall.adopt_recovery_state(kept_recovery_state);
+    // A failed block must leave the kept or early-boot table that blocks the host until now.
+    firewall.adopt_kept_policy();
     let recovery_state = match firewall.capture_recovery_state() {
         Ok(recovery_state) => recovery_state,
         Err(error) => {
@@ -1161,8 +1170,13 @@ impl DaemonState {
                 }
             }
             CommandRoute::Root(root_cmd) => {
+                let changes_intent = matches!(root_cmd, RootCommand::StopClient | RootCommand::SetMode(_));
                 let response = self.incoming_root_command(root_cmd, peer_uid).await?;
-                let _ = resp.send(Reply::Ok { response }).map_err(|error| {
+                let reply = match self.unsaved_state_error() {
+                    Some(error) if changes_intent => Reply::Err { error },
+                    _ => Reply::Ok { response },
+                };
+                let _ = resp.send(reply).map_err(|error| {
                     tracing::error!(?error, "socket command response channel closed");
                 });
                 Ok(())
@@ -1417,7 +1431,10 @@ impl DaemonState {
             status.killswitch = self.killswitch_status();
         }
         // Only an accepted connect sets the target, and as the connect id, not the typed token.
-        if let Response::Connect(
+        let issued_before_lift = id <= self.lifted_through_id;
+        if issued_before_lift && matches!(resp, Response::Connect(_)) {
+            tracing::debug!(id, "ignoring a connect reply the user withdrew");
+        } else if let Response::Connect(
             ipc::ConnectResponse::Connecting { destination }
             | ipc::ConnectResponse::WaitingToConnect { destination, .. }
             | ipc::ConnectResponse::AlreadyConnected { destination },
@@ -1440,8 +1457,13 @@ impl DaemonState {
             }
             self.sync_idle_hold().await;
         }
+        let changes_intent = matches!(resp, Response::Connect(_) | Response::Disconnect(_));
+        let reply = match self.unsaved_state_error() {
+            Some(error) if changes_intent => Reply::Err { error },
+            _ => Reply::Ok { response: resp },
+        };
         if let Some(resp_sender) = self.pending_responses.remove(&id) {
-            if resp_sender.send(Reply::Ok { response: resp }).is_err() {
+            if resp_sender.send(reply).is_err() {
                 tracing::error!(id, "unexpected channel closure");
             }
         } else {
@@ -1498,6 +1520,7 @@ impl DaemonState {
 
     /// Lifting: what Disconnect and StopClient do; lockdown lowers only to Blocked.
     async fn disable_killswitch(&mut self) {
+        self.lifted_through_id = self.pending_response_counter;
         self.killswitch_holder = None;
         self.respawn_at = None;
         self.set_secured(None);
@@ -1510,7 +1533,8 @@ impl DaemonState {
     /// Closed rules that no worker asked for, so no holder; Status never says Blocked without them.
     async fn block(&mut self, reason: ipc::BlockReason) {
         if let Err(error) = self.send_policy(TunnelAccess::Closed).await {
-            tracing::error!(%error, ?reason, "failed to apply the block");
+            tracing::error!(%error, ?reason, kept = ?self.policy, "failed to apply the block");
+            return;
         }
         self.policy = ipc::Policy::Blocked { reason };
     }
@@ -1816,9 +1840,19 @@ impl DaemonState {
     /// Always writes, so a lift also replaces an unreadable file.
     fn set_secured(&mut self, secured: Option<Secured>) {
         self.persisted.secured = secured;
-        if let Err(error) = killswitch_policy::store_at(&self.state_dir, &self.persisted) {
-            tracing::error!(%error, "failed to persist killswitch state");
+        match killswitch_policy::store_at(&self.state_dir, &self.persisted) {
+            Ok(()) => self.state_not_saved = None,
+            Err(error) => {
+                tracing::error!(%error, "failed to persist killswitch state");
+                self.state_not_saved = Some(error.to_string());
+            }
         }
+    }
+
+    /// A command that changes what a restart resumes must not be acknowledged while the disk lags behind.
+    fn unsaved_state_error(&self) -> Option<ServiceError> {
+        let reason = self.state_not_saved.clone()?;
+        Some(ServiceError::StateNotSaved { reason })
     }
 
     /// Blocked again through the routing actor, which re-asserts it on network changes, then the persisted owner's worker reconnects to its target.
@@ -1878,7 +1912,13 @@ impl DaemonState {
         let outcome = self.stop_outcome.unwrap_or_else(unclassified);
         tracing::info!(?outcome, "finishing the killswitch on exit");
         let firewall = match outcome {
-            StopOutcome::Keep => ExitFirewall::Keep,
+            StopOutcome::Keep => {
+                // Retries an earlier failed write, so the next root resumes what this one held.
+                if self.state_not_saved.is_some() {
+                    self.set_secured(self.persisted.secured.clone());
+                }
+                ExitFirewall::Keep
+            }
             StopOutcome::LiftToOff => {
                 self.set_secured(None);
                 ExitFirewall::Reset
@@ -1955,6 +1995,8 @@ impl DaemonState {
     }
 
     async fn setup_worker(&mut self) -> Result<(), String> {
+        // This attempt supersedes a scheduled one; after a permanent failure that deadline would spawn again.
+        self.respawn_at = None;
         let owner = self
             .worker_owner
             .clone()
@@ -2488,6 +2530,7 @@ mod tests {
             config_path: PathBuf::from("/nonexistent/config.toml"),
             incoming_worker_channel: mpsc::channel(32),
             pending_response_counter: 0,
+            lifted_through_id: 0,
             pending_responses: HashMap::new(),
             ping_tasks: JoinSet::new(),
             reload_handle: None,
@@ -2511,6 +2554,7 @@ mod tests {
             worker_cgroup_dir: state_dir.join("worker"),
             #[cfg(target_os = "macos")]
             worker_gid: 0,
+            state_not_saved: None,
         };
         (state, applied_rx)
     }
@@ -2724,6 +2768,149 @@ mod tests {
         assert_eq!(state.target_dest_id, None);
         let persisted = killswitch_policy::load_at(dir.path())?.expect("state file written");
         assert_eq!(persisted.secured, None);
+        Ok(())
+    }
+
+    // A StartClient during the backoff spawns early; the old deadline would spawn again after a permanent failure.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_spawn_attempt_cancels_a_pending_respawn() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (mut state, _applied) = daemon_state(dir.path());
+        state.respawn_at = Some(time::Instant::now() + Duration::from_secs(4));
+
+        let _ = state.setup_worker().await;
+
+        assert_eq!(state.respawn_at, None);
+    }
+
+    /// A routing actor whose firewall refuses every policy.
+    fn refusing_routing_actor() -> mpsc::Sender<routing_actor::Msg> {
+        let (sender, mut receiver) = mpsc::channel(32);
+        tokio::spawn(async move {
+            while let Some(msg) = receiver.recv().await {
+                if let routing_actor::Msg::ApplyPolicy { reply, .. } = msg {
+                    let _ = reply.send(Err("nft refused".to_string()));
+                }
+            }
+        });
+        sender
+    }
+
+    // Status must never claim a block the firewall does not enforce.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_refused_block_keeps_the_last_confirmed_policy() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (mut state, _applied) = daemon_state(dir.path());
+        state.routing_actor_sender = refusing_routing_actor();
+        state.policy = ipc::Policy::Connected;
+
+        state.block(ipc::BlockReason::Reconnecting).await;
+
+        assert_eq!(state.policy, ipc::Policy::Connected);
+    }
+
+    fn connecting_to(id: &str) -> Response {
+        Response::Connect(ipc::ConnectResponse::Connecting {
+            destination: Box::new(ipc::Destination {
+                id: id.to_string().into(),
+                meta: ipc::Meta::default(),
+                geo: None,
+                address: ipc::Address::new([1; 20]),
+                hops: ipc::Hops::try_from(1).expect("hops"),
+                gnosis_vpn_server: "10.0.0.1:8000".parse().expect("addr"),
+                wireguard_server: "10.0.0.1:51820".parse().expect("addr"),
+                source: ipc::DestinationSource::Discovered,
+                overrides: ipc::Overrides::default(),
+            }),
+        })
+    }
+
+    // The worker answered a Connect the user already withdrew; securing it would resume after a restart.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_connect_reply_from_before_a_disconnect_secures_nothing() -> anyhow::Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir()?;
+        let (mut state, _applied) = daemon_state(dir.path());
+        state.worker_owner = Some(WorkerOwner::from_uid(dir.path().metadata()?.uid())?);
+        state.worker_mode = Some(ipc::Mode::Normal);
+        let (stale_tx, _stale_rx) = oneshot::channel();
+        state.pending_response_counter = 1;
+        state.pending_responses.insert(1, stale_tx);
+
+        state.handle_disconnect_cmd(&WorkerCommand::Disconnect).await;
+        let _ = state.incoming_worker_response(1, connecting_to("exit-a")).await;
+
+        assert_eq!(state.target_dest_id, None);
+        assert_eq!(killswitch_policy::load_at(dir.path())?.and_then(|p| p.secured), None);
+
+        let (fresh_tx, _fresh_rx) = oneshot::channel();
+        state.pending_response_counter = 2;
+        state.pending_responses.insert(2, fresh_tx);
+        let _ = state.incoming_worker_response(2, connecting_to("exit-b")).await;
+
+        assert_eq!(state.target_dest_id.as_deref(), Some("exit-b"));
+        Ok(())
+    }
+
+    /// A state dir that cannot be created, so every killswitch write fails.
+    fn unwritable_state_dir(dir: &Path) -> PathBuf {
+        let blocker = dir.join("blocker");
+        std::fs::write(&blocker, "x").expect("blocker file");
+        blocker.join("state")
+    }
+
+    // An acknowledged lift that the disk did not take would come back as a block after a restart.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_lift_that_could_not_be_saved_is_reported() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (mut state, _applied) = daemon_state(dir.path());
+        state.state_dir = unwritable_state_dir(dir.path());
+        state.persisted.secured = Some(Secured {
+            owner_uid: ALICE,
+            target: ipc::DestinationId::from("exit-a".to_string()),
+            mode: ipc::Mode::Normal,
+        });
+        state.policy = ipc::Policy::Blocked {
+            reason: ipc::BlockReason::Reconnecting,
+        };
+        let (resp, reply) = oneshot::channel();
+
+        let socket_cmd = SocketCmd {
+            request: Request::StopClient,
+            resp,
+            peer_uid: 0,
+        };
+        let _ = state.incoming_socket_command(socket_cmd).await;
+
+        assert!(matches!(
+            reply.await,
+            Ok(Reply::Err {
+                error: ServiceError::StateNotSaved { .. }
+            })
+        ));
+    }
+
+    // An acknowledged connect that the disk did not take would not survive a restart.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_connect_that_could_not_be_saved_is_reported() -> anyhow::Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir()?;
+        let (mut state, _applied) = daemon_state(dir.path());
+        state.state_dir = unwritable_state_dir(dir.path());
+        state.worker_owner = Some(WorkerOwner::from_uid(dir.path().metadata()?.uid())?);
+        state.worker_mode = Some(ipc::Mode::Normal);
+        let (resp, reply) = oneshot::channel();
+        state.pending_response_counter = 1;
+        state.pending_responses.insert(1, resp);
+
+        let _ = state.incoming_worker_response(1, connecting_to("exit-a")).await;
+
+        assert!(matches!(
+            reply.await,
+            Ok(Reply::Err {
+                error: ServiceError::StateNotSaved { .. }
+            })
+        ));
         Ok(())
     }
 

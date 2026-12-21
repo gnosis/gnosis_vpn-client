@@ -141,12 +141,16 @@ fn can_reuse(last_setup: Option<&SetupRequest>, request: &SetupRequest, wan_chan
 impl Actor {
     fn new(
         kept_recovery_state: Option<PfWasEnabled>,
+        leftover: ExitFirewall,
         lan_lockdown: bool,
         network_change_tx: mpsc::UnboundedSender<NetworkChange>,
         #[cfg(target_os = "macos")] worker_gid: u32,
     ) -> Result<Self, String> {
         let mut firewall = Firewall::new().map_err(|e| e.to_string())?;
         firewall.adopt_recovery_state(kept_recovery_state);
+        if leftover == ExitFirewall::Keep {
+            firewall.adopt_kept_policy();
+        }
         Ok(Actor {
             firewall,
             router: None,
@@ -548,11 +552,13 @@ pub fn start(
     cancel: CancellationToken,
     network_change_tx: mpsc::UnboundedSender<NetworkChange>,
     kept_recovery_state: Option<PfWasEnabled>,
+    leftover: ExitFirewall,
     lan_lockdown: bool,
     #[cfg(target_os = "macos")] worker_gid: u32,
 ) -> Result<(mpsc::Sender<Msg>, tokio::task::JoinHandle<()>), String> {
     let actor = Actor::new(
         kept_recovery_state,
+        leftover,
         lan_lockdown,
         network_change_tx,
         #[cfg(target_os = "macos")]
@@ -736,7 +742,7 @@ mod tests {
     async fn a_queued_stop_decides_the_exit_firewall_even_when_cancelled() {
         for _ in 0..64 {
             let (network_change_tx, _network_change_rx) = mpsc::unbounded_channel();
-            let mut actor = Actor::new(None, true, network_change_tx).expect("actor");
+            let mut actor = Actor::new(None, ExitFirewall::Reset, true, network_change_tx).expect("actor");
             let (sender, receiver) = mpsc::channel(1);
             let cancel = CancellationToken::new();
             sender
@@ -756,7 +762,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn the_device_monitor_watches_while_a_worker_runs_or_rules_hold() {
         let (network_change_tx, _network_change_rx) = mpsc::unbounded_channel();
-        let mut actor = Actor::new(None, false, network_change_tx).expect("actor");
+        let mut actor = Actor::new(None, ExitFirewall::Reset, false, network_change_tx).expect("actor");
         assert!(!actor.wants_monitor());
 
         actor.handle(Msg::WorkerStarted).await;
@@ -773,7 +779,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn a_device_monitor_start_reports_a_network_change_without_a_tunnel() {
         let (network_change_tx, mut network_change_rx) = mpsc::unbounded_channel();
-        let mut actor = Actor::new(None, false, network_change_tx).expect("actor");
+        let mut actor = Actor::new(None, ExitFirewall::Reset, false, network_change_tx).expect("actor");
         let (sender, receiver) = mpsc::channel(4);
         let cancel = CancellationToken::new();
         sender.send(Msg::WorkerStarted).await.expect("send");

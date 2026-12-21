@@ -70,11 +70,14 @@ enum Protocol {
 ///
 /// Applies a default-drop policy: all traffic blocked unless it matches
 /// loopback, DHCP, NDP, the WireGuard tunnel interface, or the worker's mark.
-pub struct Firewall;
+pub struct Firewall {
+    /// A previous process's table: until an apply of ours succeeds, a failed one must not remove it.
+    kept_table: bool,
+}
 
 impl Firewall {
     pub fn new() -> Result<Self, Error> {
-        Ok(Firewall)
+        Ok(Firewall { kept_table: false })
     }
 
     /// Capture platform firewall state that must survive a daemon crash.
@@ -86,12 +89,21 @@ impl Firewall {
     /// Take over recovery state a previous process recorded for a policy that is kept.
     pub fn adopt_recovery_state(&mut self, _was_enabled: Option<PfWasEnabled>) {}
 
+    /// Take over the table a previous process kept.
+    pub fn adopt_kept_policy(&mut self) {
+        self.kept_table = true;
+    }
+
     /// Apply killswitch policy: block everything except the worker and infrastructure.
     /// When `lan_lockdown` is false, private LAN ranges are also let through.
     pub fn apply_policy(&mut self, tunnel: &TunnelAccess, lan_lockdown: bool) -> Result<(), Error> {
         let Err(error) = send_policy(tunnel, lan_lockdown) else {
+            self.kept_table = false;
             return Ok(());
         };
+        if self.kept_table {
+            return Err(error);
+        }
         // A lost ACK can hide a committed table; don't leave a lockdown root thinks failed.
         if let Err(reset_error) = self.reset_policy() {
             tracing::warn!(error = %reset_error, "failed to remove killswitch table after failed apply");
@@ -107,6 +119,7 @@ impl Firewall {
 
     /// Remove the killswitch table, restoring normal networking.
     pub fn reset_policy(&mut self) -> Result<(), Error> {
+        self.kept_table = false;
         let table = Table::new(TABLE_NAME, ProtoFamily::Inet);
         let mut batch = Batch::new();
         // Add-then-Del avoids ENOENT if the table was never created.
@@ -745,6 +758,31 @@ mod tests {
         firewall.apply_policy(&gateway_only, true).expect("apply policy");
         firewall.reapply_policy(&open_tunnel(), true).expect("reapply policy");
         firewall.reset_policy().expect("reset policy");
+    }
+
+    // Root's startup block must not remove the table that kept the host blocked so far.
+    // Needs CAP_NET_ADMIN: unshare -rn <test binary> --ignored --test-threads=1 netns_
+    #[test]
+    #[ignore]
+    fn netns_a_failed_first_apply_leaves_an_adopted_table_in_place() {
+        route_test_net();
+        let mut previous_root = Firewall::new().expect("firewall");
+        previous_root
+            .apply_policy(&TunnelAccess::Closed, true)
+            .expect("apply policy");
+        let mut firewall = Firewall::new().expect("firewall");
+        firewall.adopt_kept_policy();
+        // The kernel rejects interface names of IFNAMSIZ (16) bytes and more.
+        let rejected = TunnelAccess::Open {
+            interface: "x".repeat(16),
+        };
+
+        let applied = firewall.apply_policy(&rejected, true);
+        let sent = send_udp(PUBLIC_HOST, None);
+        firewall.reset_policy().expect("reset policy");
+
+        assert!(applied.is_err());
+        assert_eq!(sent.map_err(|error| error.raw_os_error()), Err(Some(libc::EPERM)));
     }
 
     fn send_to_dhcp_server(src_port: u16) -> std::io::Result<usize> {

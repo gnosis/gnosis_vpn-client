@@ -17,6 +17,9 @@ fn sigterm_ends_the_worker() {
     let (_root_end, worker_end) = UnixStream::pair().expect("socket pair");
     let mut worker = Command::new(env!("CARGO_BIN_EXE_gnosis_vpn-worker"))
         .env_remove("GNOSISVPN_LOG_FILE")
+        // The start line below is INFO and must not depend on the caller's log settings.
+        .env("RUST_LOG", "info")
+        .env_remove("GNOSISVPN_STARTUP_LOG")
         .stdin(Stdio::from(std::os::fd::OwnedFd::from(worker_end)))
         .stdout(Stdio::piped())
         .spawn()

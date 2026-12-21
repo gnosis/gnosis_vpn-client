@@ -595,6 +595,16 @@ fn ownership_refusals_are_service_errors() {
 }
 
 #[test]
+fn an_unsaved_killswitch_state_names_its_reason() {
+    round_trips(
+        &ServiceError::StateNotSaved {
+            reason: "disk full".into(),
+        },
+        json!({"type": "state_not_saved", "reason": "disk full"}),
+    );
+}
+
+#[test]
 fn a_failed_spawn_names_its_reason() {
     round_trips(
         &Response::StartClient(StartClientResponse::SpawnFailed {
