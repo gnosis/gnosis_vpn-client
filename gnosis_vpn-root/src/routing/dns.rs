@@ -317,6 +317,8 @@ fn resolvconf_in_use(binary_target: &Path, resolv_conf_target: Option<&Path>, re
     let generated_by_resolvconf = resolv_conf
         .lines()
         .any(|line| line.starts_with('#') && line.contains("resolvconf"));
+    // Tailscale's header links its resolvconf-overwrite page, yet tailscaled writes the file itself.
+    let generated_by_resolvconf = generated_by_resolvconf && !resolv_conf::written_by_tailscale(resolv_conf);
     !is_resolvectl_alias && (links_into_run || generated_by_resolvconf)
 }
 

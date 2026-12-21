@@ -71,12 +71,9 @@ async fn read_for(interface: &str) -> Vec<IpAddr> {
 
 #[cfg(target_os = "linux")]
 fn resolv_conf_servers(paths: &resolv_conf::Paths) -> Vec<IpAddr> {
-    // Our own rewrite of resolv.conf holds the tunnel's servers; the backup holds the WAN's.
-    let resolv_conf = match std::fs::read_to_string(&paths.backup) {
-        Ok(backup) => backup,
-        Err(_) => std::fs::read_to_string(&paths.resolv_conf).unwrap_or_default(),
-    };
-    parse_resolv_conf(&resolv_conf)
+    // Our rewrite holds the tunnel's servers and Tailscale's holds MagicDNS; the host file holds the WAN's.
+    let host = resolv_conf::host_original(paths).unwrap_or_default();
+    parse_resolv_conf(&host)
 }
 
 #[cfg(target_os = "macos")]
