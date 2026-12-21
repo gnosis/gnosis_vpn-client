@@ -428,8 +428,9 @@ pub fn worker_exit_action(shutdown: Shutdown, exit: WorkerExit, persisted: &Pers
     }
 }
 
-pub fn arm_request_is_current(shutdown: Shutdown, _connect_in_force: bool) -> bool {
-    matches!(shutdown, Shutdown::None)
+/// Only the connect in force may arm: root sets its target before the worker's first arm request, and Disconnect clears it.
+pub fn arm_request_is_current(shutdown: Shutdown, connect_in_force: bool) -> bool {
+    matches!(shutdown, Shutdown::None) && connect_in_force
 }
 
 /// No retry limit: only a permanent exit or the user's Disconnect ends the retries.
