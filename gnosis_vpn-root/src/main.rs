@@ -1113,10 +1113,10 @@ impl DaemonState {
         match config::read(self.config_path.as_path()).await {
             Ok(new_config) => {
                 self.config = new_config;
-                // Leaving bootstrap mode this way drops its exit, like a mode switch does.
+                // Leaving bootstrap mode this way disconnects, like a mode switch does.
                 if self.config.bootstrap.is_none() && self.mode == ipc::Mode::Bootstrap {
+                    self.disconnect_now().await;
                     self.mode = ipc::Mode::Normal;
-                    self.target_dest_id = None;
                 }
                 if matches!(self.shutdown_ongoing, Shutdown::None)
                     && let Some(ref mut child) = self.worker_child
