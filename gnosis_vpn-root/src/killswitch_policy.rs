@@ -48,7 +48,7 @@ pub struct Secured {
     pub mode: ipc::Mode,
 }
 
-/// Persisted for C3 and C4; C1 changes none of them.
+/// User settings that shape the block; persisted with the secured target.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KillswitchSettings {
     pub lockdown: bool,
@@ -307,6 +307,21 @@ pub fn startup_plan(persisted: &Result<Option<PersistedKillswitch>, StateError>)
     StartupPlan::Reset
 }
 
+/// What root does with the firewall before it reads the config or opens its socket.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StartupFirewall {
+    Reset,
+    /// After a reboot on macOS no firewall is left, so traffic flows until root blocks.
+    BlockFirst,
+}
+
+pub fn startup_firewall(plan: &StartupPlan) -> StartupFirewall {
+    match plan {
+        StartupPlan::Reset => StartupFirewall::Reset,
+        StartupPlan::Block { .. } => StartupFirewall::BlockFirst,
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EarlyBoot {
@@ -376,37 +391,23 @@ pub fn worker_exit_action(shutdown: Shutdown, exit: WorkerExit, persisted: &Pers
     }
 }
 
-/// A request that may bring a worker up while none runs.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SpawnRequest {
-    StartClient,
-    Connect,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum SpawnDecision {
-    Spawn,
-    /// Answer with the stored cause; the worker stays down.
-    Refuse {
-        cause: ipc::WorkerFailure,
-    },
-    /// Answer as today without a worker.
-    StayOffline,
-}
-
-/// A permanent failure only clears on Disconnect or a new Connect, never on the app's repeated StartClient.
-pub fn spawn_decision(policy: &ipc::Policy, request: SpawnRequest) -> SpawnDecision {
-    let failed_cause = match policy {
+/// A Connect respawns the worker only here; elsewhere it needs a running worker.
+pub fn is_worker_failed(policy: &ipc::Policy) -> bool {
+    matches!(
+        policy,
         ipc::Policy::Blocked {
-            reason: ipc::BlockReason::WorkerFailed { cause },
-        } => Some(*cause),
-        _ => None,
-    };
-    match (request, failed_cause) {
-        (SpawnRequest::StartClient, Some(cause)) => SpawnDecision::Refuse { cause },
-        (SpawnRequest::StartClient, None) => SpawnDecision::Spawn,
-        (SpawnRequest::Connect, Some(_)) => SpawnDecision::Spawn,
-        (SpawnRequest::Connect, None) => SpawnDecision::StayOffline,
+            reason: ipc::BlockReason::WorkerFailed { .. }
+        }
+    )
+}
+
+/// The failure stays in Status until the respawned worker arms the killswitch, so repeated StartClient attempts don't flip it.
+pub fn policy_after_spawn(policy: &ipc::Policy, secured: bool) -> ipc::Policy {
+    if !secured || is_worker_failed(policy) {
+        return policy.clone();
+    }
+    ipc::Policy::Blocked {
+        reason: ipc::BlockReason::Reconnecting,
     }
 }
 
@@ -741,6 +742,22 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_start_that_keeps_the_block_applies_it_before_the_config_is_read() {
+        let unreadable = Err(StateError::Untrusted {
+            path: PathBuf::from(STATE_FILE),
+        });
+        for loaded in [Ok(Some(connected())), Ok(Some(idle_in_lockdown())), unreadable] {
+            let plan = startup_plan(&loaded);
+            assert_eq!(startup_firewall(&plan), StartupFirewall::BlockFirst, "{plan:?}");
+        }
+    }
+
+    #[test]
+    fn an_unsecured_start_resets_the_firewall() {
+        assert_eq!(startup_firewall(&StartupPlan::Reset), StartupFirewall::Reset);
+    }
+
     // Early boot
 
     #[cfg(target_os = "linux")]
@@ -837,52 +854,40 @@ mod tests {
         }
     }
 
-    // The app re-sends StartClient every few seconds; a permanent failure must not respawn on each.
     #[test]
-    fn start_client_after_a_permanent_worker_failure_is_refused_with_the_stored_error() {
-        let decision = spawn_decision(&worker_failed(), SpawnRequest::StartClient);
-        assert_eq!(
-            decision,
-            SpawnDecision::Refuse {
-                cause: ipc::WorkerFailure::DataUnavailable
-            }
-        );
+    fn a_permanent_worker_failure_is_recognised() {
+        assert!(is_worker_failed(&worker_failed()));
     }
 
     #[test]
-    fn start_client_spawns_when_off_or_reconnecting() {
+    fn other_policies_are_no_worker_failure() {
         let reconnecting = ipc::Policy::Blocked {
             reason: ipc::BlockReason::Reconnecting,
         };
         for policy in [ipc::Policy::Off, reconnecting] {
-            assert_eq!(
-                spawn_decision(&policy, SpawnRequest::StartClient),
-                SpawnDecision::Spawn,
-                "{policy:?}"
-            );
+            assert!(!is_worker_failed(&policy), "{policy:?}");
         }
     }
 
+    // Clients repeat StartClient while the failure lasts; each attempt must not flip Status.
     #[test]
-    fn a_new_connect_after_a_permanent_worker_failure_spawns() {
-        assert_eq!(
-            spawn_decision(&worker_failed(), SpawnRequest::Connect),
-            SpawnDecision::Spawn
-        );
+    fn a_respawn_keeps_a_permanent_worker_failure_in_status() {
+        assert_eq!(policy_after_spawn(&worker_failed(), true), worker_failed());
     }
 
     #[test]
-    fn connect_without_a_worker_otherwise_stays_offline() {
+    fn a_respawn_of_a_secured_worker_otherwise_reconnects() {
         let reconnecting = ipc::Policy::Blocked {
             reason: ipc::BlockReason::Reconnecting,
         };
-        for policy in [ipc::Policy::Off, reconnecting] {
-            assert_eq!(
-                spawn_decision(&policy, SpawnRequest::Connect),
-                SpawnDecision::StayOffline,
-                "{policy:?}"
-            );
+        for policy in [ipc::Policy::Off, ipc::Policy::Connected, reconnecting.clone()] {
+            assert_eq!(policy_after_spawn(&policy, true), reconnecting, "{policy:?}");
         }
+    }
+
+    #[test]
+    fn a_respawn_of_an_unsecured_worker_keeps_the_policy() {
+        assert_eq!(policy_after_spawn(&ipc::Policy::Off, false), ipc::Policy::Off);
     }
 
     #[test]
