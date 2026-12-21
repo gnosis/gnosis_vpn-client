@@ -31,6 +31,24 @@ fn route_add_args(dest: &str, gateway: Option<&str>, device: &str) -> Vec<String
     args
 }
 
+/// `route` arguments for the WAN default scoped to `device`, which tailscaled's interface-bound sockets need.
+fn scoped_default_add_args(gateway: &str, device: &str) -> Vec<String> {
+    let _ = (gateway, device);
+    vec![]
+}
+
+/// Without `-ifscope` this would delete the main default route.
+fn scoped_default_delete_args(device: &str) -> Vec<String> {
+    let _ = device;
+    vec![]
+}
+
+/// Whether `netstat -rn -f inet` lists a default scoped (`I` flag) to `device`.
+fn has_scoped_default(netstat_output: &str, device: &str) -> bool {
+    let _ = (netstat_output, device);
+    false
+}
+
 /// Production [`RouteOps`] for macOS backed by the `route` command.
 pub struct DarwinRouteOps;
 
@@ -185,6 +203,25 @@ mod tests {
             args,
             vec!["-n", "add", "-inet", "35.213.7.172", "192.168.88.1", "-ifp", "en0"]
         );
+    }
+
+    #[test]
+    fn scoped_default_is_added_and_deleted_with_ifscope() {
+        assert_eq!(
+            scoped_default_add_args("192.168.1.1", "en0"),
+            vec!["-n", "add", "-inet", "default", "192.168.1.1", "-ifscope", "en0"]
+        );
+        assert_eq!(
+            scoped_default_delete_args("en0"),
+            vec!["-n", "delete", "-inet", "default", "-ifscope", "en0"]
+        );
+    }
+
+    #[test]
+    fn scoped_default_already_held_is_seen() {
+        assert!(has_scoped_default(NETSTAT_OUTPUT, "utun5"));
+        assert!(!has_scoped_default(NETSTAT_OUTPUT, "en0"));
+        assert!(!has_scoped_default(NETSTAT_OUTPUT, "en1"));
     }
 
     #[test]

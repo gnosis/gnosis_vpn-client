@@ -65,6 +65,7 @@ pub enum Request {
     SetKillswitch {
         lockdown: Option<bool>,
         lan_lockdown: Option<bool>,
+        allow_tailnet: Option<bool>,
     },
     /// List interfaces the service may capture traffic on
     TrafficInterfaces,
@@ -175,6 +176,8 @@ pub struct KillswitchSettings {
     pub lockdown: bool,
     /// No LAN access outside the tunnel while the killswitch is up.
     pub lan_lockdown: bool,
+    /// Tailnet traffic passes next to an up tunnel.
+    pub allow_tailnet: bool,
 }
 
 /// The firewall policy root holds.

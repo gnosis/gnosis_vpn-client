@@ -2,7 +2,8 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use ipnetwork::{IpNetwork, Ipv6Network};
 
-use super::{DNS_PORTS, LAN_MULTICAST_NETS, LAN_NETS, TunnelAccess};
+use super::{DNS_PORTS, LAN_MULTICAST_NETS, LAN_NETS, TunnelAccess, tailnet_passes};
+use crate::tailnet::{TAILNET_V4, TAILNET_V6};
 use pfctl::{DropAction, FilterRuleAction};
 use thiserror::Error;
 
@@ -28,6 +29,35 @@ const ROUTER_SOLICITATION_OUT_DST_ADDR: Ipv6Addr = Ipv6Addr::new(0xff02, 0, 0, 0
 const SOLICITED_NODE_MULTICAST: Ipv6Network =
     Ipv6Network::new_checked(Ipv6Addr::new(0xff02, 0, 0, 0, 0, 1, 0xFF00, 0), 104).unwrap();
 
+/// What `allow_tailnet` lets through next to an up tunnel.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Tailnet {
+    /// The tailnet's utun.
+    pub interface: String,
+    /// Tailscale's network extension binds its control and DERP sockets here.
+    pub wan_interface: String,
+    /// Public unicast addresses of the control server and the DERP nodes.
+    pub control_servers: Vec<IpAddr>,
+}
+
+/// What the rules let pass besides the worker; closing any of it must cut the flows it admitted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Openings {
+    tunnel: bool,
+    lan: bool,
+    tailnet: bool,
+}
+
+impl Openings {
+    fn of(tunnel: &TunnelAccess, lan_lockdown: bool, tailnet: Option<&Tailnet>) -> Self {
+        Openings {
+            tunnel: matches!(tunnel, TunnelAccess::Open { .. }),
+            lan: !lan_lockdown,
+            tailnet: tailnet.is_some() && tailnet_passes(tunnel),
+        }
+    }
+}
+
 /// Killswitch firewall using macOS PF (packet filter).
 ///
 /// Applies a default-drop policy via a named PF anchor (`gnosis_vpn_ks`).
@@ -37,13 +67,12 @@ pub struct Firewall {
     pf: pfctl::PfCtl,
     // Saved so reset_policy can restore PF to its original state.
     pf_was_enabled: Option<bool>,
-    tunnel_open: bool,
-    lan_locked: bool,
+    openings: Openings,
 }
 
-fn must_flush(tunnel_was_open: bool, tunnel_opens: bool, lan_was_locked: bool, lan_locks: bool) -> bool {
-    let tunnel_closes = tunnel_was_open && !tunnel_opens;
-    let lan_closes = lan_locks && !lan_was_locked;
+fn must_flush(before: Openings, after: Openings) -> bool {
+    let tunnel_closes = before.tunnel && !after.tunnel;
+    let lan_closes = before.lan && !after.lan;
     tunnel_closes || lan_closes
 }
 
@@ -68,8 +97,11 @@ impl Firewall {
         Ok(Firewall {
             pf: pfctl::PfCtl::new()?,
             pf_was_enabled: None,
-            tunnel_open: false,
-            lan_locked: false,
+            openings: Openings {
+                tunnel: false,
+                lan: true,
+                tailnet: false,
+            },
         })
     }
 
@@ -91,34 +123,39 @@ impl Firewall {
 
     /// Apply killswitch policy: block everything except the worker gid and infrastructure.
     /// When `lan_lockdown` is false, private LAN ranges are also let through.
-    pub fn apply_policy(&mut self, tunnel: &TunnelAccess, worker_gid: u32, lan_lockdown: bool) -> Result<(), Error> {
+    pub fn apply_policy(
+        &mut self,
+        tunnel: &TunnelAccess,
+        worker_gid: u32,
+        lan_lockdown: bool,
+        tailnet: Option<&Tailnet>,
+    ) -> Result<(), Error> {
         self.enable()?;
         self.add_anchor()?;
-        self.set_rules(tunnel, worker_gid, lan_lockdown)?;
+        self.set_rules(tunnel, worker_gid, lan_lockdown, tailnet)?;
         self.flush_states(&[]);
-        self.tunnel_open = matches!(tunnel, TunnelAccess::Open { .. });
-        self.lan_locked = lan_lockdown;
+        self.openings = Openings::of(tunnel, lan_lockdown, tailnet);
         Ok(())
     }
 
-    /// Flushes PF states only when the tunnel or the LAN closes; states carry no gid, so `worker_remotes` keeps the worker's.
+    /// Flushes PF states only when the tunnel, the LAN or the tailnet closes; states carry no gid, so `worker_remotes` keeps the worker's.
     pub fn reapply_policy(
         &mut self,
         tunnel: &TunnelAccess,
         worker_gid: u32,
         lan_lockdown: bool,
+        tailnet: Option<&Tailnet>,
         worker_remotes: &[IpAddr],
     ) -> Result<(), Error> {
         self.enable()?;
         self.add_anchor()?;
-        self.set_rules(tunnel, worker_gid, lan_lockdown)?;
-        let opens = matches!(tunnel, TunnelAccess::Open { .. });
+        self.set_rules(tunnel, worker_gid, lan_lockdown, tailnet)?;
+        let openings = Openings::of(tunnel, lan_lockdown, tailnet);
         // PF states bypass the rules, so flows the old rules admitted would outlive the change.
-        if must_flush(self.tunnel_open, opens, self.lan_locked, lan_lockdown) {
+        if must_flush(self.openings, openings) {
             self.flush_states(worker_remotes);
         }
-        self.tunnel_open = opens;
-        self.lan_locked = lan_lockdown;
+        self.openings = openings;
         Ok(())
     }
 
@@ -151,10 +188,16 @@ impl Firewall {
         Ok(())
     }
 
-    fn set_rules(&mut self, tunnel: &TunnelAccess, worker_gid: u32, lan_lockdown: bool) -> Result<(), Error> {
+    fn set_rules(
+        &mut self,
+        tunnel: &TunnelAccess,
+        worker_gid: u32,
+        lan_lockdown: bool,
+        tailnet: Option<&Tailnet>,
+    ) -> Result<(), Error> {
         let mut anchor_change = pfctl::AnchorChange::new();
         anchor_change.set_scrub_rules(scrub_rules()?);
-        anchor_change.set_filter_rules(filter_rules(tunnel, worker_gid, lan_lockdown)?);
+        anchor_change.set_filter_rules(filter_rules(tunnel, worker_gid, lan_lockdown, tailnet)?);
         Ok(self.pf.set_rules(ANCHOR_NAME, anchor_change)?)
     }
 
@@ -226,7 +269,7 @@ mod worker_egress_tests {
             },
         ];
         for tunnel in tunnels {
-            let rules = filter_rules(&tunnel, WORKER_GID, true).expect("filter rules");
+            let rules = filter_rules(&tunnel, WORKER_GID, true, None).expect("filter rules");
             assert_eq!(rules.get(1), Some(&worker_pass_rule(WORKER_GID)), "{tunnel:?}");
         }
     }
@@ -262,19 +305,29 @@ mod lan_and_dns_tests {
             .expect("dns drop rule")
     }
 
+    fn openings(tunnel: bool, lan: bool, tailnet: bool) -> Openings {
+        Openings { tunnel, lan, tailnet }
+    }
+
     #[test]
     fn locking_the_lan_flushes_pf_states_like_closing_the_tunnel() {
-        assert!(must_flush(false, false, false, true));
-        assert!(must_flush(true, false, false, false));
-        assert!(!must_flush(true, true, false, false));
-        assert!(!must_flush(true, true, true, false));
+        assert!(must_flush(openings(false, true, false), openings(false, false, false)));
+        assert!(must_flush(openings(true, true, false), openings(false, true, false)));
+        assert!(!must_flush(openings(true, true, false), openings(true, true, false)));
+        assert!(!must_flush(openings(true, false, false), openings(true, true, false)));
+    }
+
+    #[test]
+    fn closing_the_tailnet_flushes_pf_states() {
+        assert!(must_flush(openings(true, true, true), openings(true, true, false)));
+        assert!(!must_flush(openings(true, true, false), openings(true, true, true)));
     }
 
     #[test]
     fn lan_lockdown_passes_nothing_to_or_from_the_lan() {
         let lan = lan_rules().expect("lan rules");
         for tunnel in every_tunnel_state() {
-            let rules = filter_rules(&tunnel, WORKER_GID, true).expect("filter rules");
+            let rules = filter_rules(&tunnel, WORKER_GID, true, None).expect("filter rules");
             let leaking = rules.iter().find(|rule| lan.contains(rule));
             assert_eq!(leaking, None, "{tunnel:?}");
         }
@@ -290,7 +343,7 @@ mod lan_and_dns_tests {
             .build()
             .expect("loopback rule");
         for tunnel in every_tunnel_state() {
-            let rules = filter_rules(&tunnel, WORKER_GID, true).expect("filter rules");
+            let rules = filter_rules(&tunnel, WORKER_GID, true, None).expect("filter rules");
             assert_eq!(rules.first(), Some(&loopback), "{tunnel:?}");
         }
     }
@@ -300,7 +353,7 @@ mod lan_and_dns_tests {
         let first_dhcp = dhcp_rules().expect("dhcp rules").remove(0);
         for tunnel in every_tunnel_state() {
             for lan_lockdown in [true, false] {
-                let rules = filter_rules(&tunnel, WORKER_GID, lan_lockdown).expect("filter rules");
+                let rules = filter_rules(&tunnel, WORKER_GID, lan_lockdown, None).expect("filter rules");
                 let position = |rule: &pfctl::FilterRule| rules.iter().position(|candidate| candidate == rule);
                 let dhcp_at = position(&first_dhcp).expect("dhcp rule");
                 let tunnel_at = match &tunnel {
@@ -325,6 +378,137 @@ mod lan_and_dns_tests {
 }
 
 #[cfg(test)]
+mod tailnet_tests {
+    use std::net::SocketAddr;
+
+    use super::*;
+
+    const WORKER_GID: u32 = 26486;
+    const TAILNET_UTUN: &str = "utun5";
+    const WAN: &str = "en0";
+
+    fn tailnet() -> Tailnet {
+        Tailnet {
+            interface: TAILNET_UTUN.into(),
+            wan_interface: WAN.into(),
+            control_servers: vec![
+                "1.1.1.1".parse().expect("ip"),
+                "2606:4700:4700::1111".parse().expect("ip"),
+            ],
+        }
+    }
+
+    fn tunnels_up() -> [TunnelAccess; 2] {
+        [
+            TunnelAccess::GatewayOnly {
+                interface: "utun9".into(),
+                gateway: IpAddr::V4(Ipv4Addr::new(10, 128, 0, 1)),
+            },
+            TunnelAccess::Open {
+                interface: "utun9".into(),
+            },
+        ]
+    }
+
+    fn range_pass(direction: pfctl::Direction, net: IpNetwork) -> pfctl::FilterRule {
+        let mut builder = pfctl::FilterRuleBuilder::default();
+        builder
+            .action(FilterRuleAction::Pass)
+            .quick(true)
+            .direction(direction)
+            .interface(TAILNET_UTUN)
+            .keep_state(pfctl::StatePolicy::Keep);
+        match direction {
+            pfctl::Direction::In => builder.from(pfctl::Ip::from(net)),
+            _ => builder.to(pfctl::Ip::from(net)),
+        };
+        builder.build().expect("range pass")
+    }
+
+    fn range_passes() -> Vec<pfctl::FilterRule> {
+        let mut rules = vec![];
+        for net in [TAILNET_V4, TAILNET_V6] {
+            rules.push(range_pass(pfctl::Direction::Out, net));
+            rules.push(range_pass(pfctl::Direction::In, net));
+        }
+        rules
+    }
+
+    fn control_pass(proto: pfctl::Proto, server: IpAddr, port: u16) -> pfctl::FilterRule {
+        pfctl::FilterRuleBuilder::default()
+            .action(FilterRuleAction::Pass)
+            .quick(true)
+            .direction(pfctl::Direction::Out)
+            .interface(WAN)
+            .proto(proto)
+            .to(pfctl::Endpoint::from(SocketAddr::new(server, port)))
+            .user(0u32)
+            .keep_state(pfctl::StatePolicy::Keep)
+            .build()
+            .expect("control pass")
+    }
+
+    #[test]
+    fn tailnet_passes_its_ranges_after_the_tunnel_and_before_dns() {
+        let first_dns = dns_rules().expect("dns rules").remove(0);
+        for tunnel in tunnels_up() {
+            let rules = filter_rules(&tunnel, WORKER_GID, true, Some(&tailnet())).expect("filter rules");
+            let position = |rule: &pfctl::FilterRule| rules.iter().position(|candidate| candidate == rule);
+            let dns_at = position(&first_dns).expect("dns drop");
+            let tunnel_at = match &tunnel {
+                TunnelAccess::Open { interface } => position(&tunnel_rule(interface).expect("tunnel rule")),
+                _ => position(
+                    &gateway_rules("utun9", IpAddr::V4(Ipv4Addr::new(10, 128, 0, 1)))
+                        .expect("gateway")
+                        .remove(2),
+                ),
+            };
+            for pass in range_passes() {
+                let at = position(&pass).unwrap_or_else(|| panic!("no {pass:?} for {tunnel:?}"));
+                assert!(at > tunnel_at.expect("tunnel verdict"), "{tunnel:?}");
+                assert!(at < dns_at, "{tunnel:?}");
+            }
+        }
+        let closed = filter_rules(&TunnelAccess::Closed, WORKER_GID, true, Some(&tailnet())).expect("filter rules");
+        assert!(
+            range_passes().iter().all(|pass| !closed.contains(pass)),
+            "tailnet passed while Closed"
+        );
+    }
+
+    #[test]
+    fn the_tailnet_utun_never_passes_whole() {
+        let whole = tunnel_rule(TAILNET_UTUN).expect("whole utun");
+        for tunnel in tunnels_up() {
+            let rules = filter_rules(&tunnel, WORKER_GID, false, Some(&tailnet())).expect("filter rules");
+            assert!(!rules.contains(&whole), "{tunnel:?}");
+        }
+    }
+
+    #[test]
+    fn tailnet_control_passes_only_root_on_the_wan() {
+        let tailnet = tailnet();
+        let open = TunnelAccess::Open {
+            interface: "utun9".into(),
+        };
+        let rules = filter_rules(&open, WORKER_GID, true, Some(&tailnet)).expect("filter rules");
+        for server in &tailnet.control_servers {
+            assert!(
+                rules.contains(&control_pass(pfctl::Proto::Tcp, *server, 443)),
+                "{server}"
+            );
+            assert!(
+                rules.contains(&control_pass(pfctl::Proto::Udp, *server, 3478)),
+                "{server}"
+            );
+        }
+        let closed = filter_rules(&TunnelAccess::Closed, WORKER_GID, true, Some(&tailnet)).expect("filter rules");
+        let control = control_pass(pfctl::Proto::Tcp, tailnet.control_servers[0], 443);
+        assert!(!closed.contains(&control), "control passed while Closed");
+    }
+}
+
+#[cfg(test)]
 mod recovery_tests {
     use super::*;
 
@@ -339,7 +523,13 @@ mod recovery_tests {
     }
 }
 
-fn filter_rules(tunnel: &TunnelAccess, worker_gid: u32, lan_lockdown: bool) -> Result<Vec<pfctl::FilterRule>, Error> {
+fn filter_rules(
+    tunnel: &TunnelAccess,
+    worker_gid: u32,
+    lan_lockdown: bool,
+    tailnet: Option<&Tailnet>,
+) -> Result<Vec<pfctl::FilterRule>, Error> {
+    let _ = tailnet;
     let mut rules = vec![];
 
     rules.append(&mut loopback_rules()?);
@@ -358,6 +548,11 @@ fn filter_rules(tunnel: &TunnelAccess, worker_gid: u32, lan_lockdown: bool) -> R
     }
     rules.append(&mut drop_rules()?);
     Ok(rules)
+}
+
+fn tailnet_rules(tailnet: &Tailnet) -> Result<Vec<pfctl::FilterRule>, Error> {
+    let _ = (tailnet, TAILNET_V4, TAILNET_V6);
+    Ok(vec![])
 }
 
 fn scrub_rules() -> Result<Vec<pfctl::ScrubRule>, Error> {

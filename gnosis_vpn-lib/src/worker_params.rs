@@ -51,6 +51,8 @@ pub struct SpawnParams {
     killswitch_armed: bool,
     /// The WAN link's DNS servers, which the worker resolves its WAN names with.
     wan_dns: Vec<IpAddr>,
+    /// Root's `allow_tailnet` at spawn; changes follow as `RootToWorker::AllowTailnet`.
+    allow_tailnet: bool,
     user_dirs: UserDirs,
 }
 
@@ -63,6 +65,7 @@ pub struct WorkerParams {
     blokli_ip: Ipv4Addr,
     /// The killswitch was armed when this worker spawned.
     spawned_armed: bool,
+    allow_tailnet: bool,
     cow_api_url: Url,
     wan_resolver: WanResolver,
     user_dirs: UserDirs,
@@ -107,8 +110,17 @@ impl SpawnParams {
             cow_api_url,
             killswitch_armed: false,
             wan_dns: Vec::new(),
+            allow_tailnet: false,
             user_dirs,
         }
+    }
+
+    pub fn with_allow_tailnet(self, allow_tailnet: bool) -> Self {
+        Self { allow_tailnet, ..self }
+    }
+
+    pub fn set_allow_tailnet(&mut self, allow_tailnet: bool) {
+        self.allow_tailnet = allow_tailnet;
     }
 
     pub fn with_wan_dns(self, wan_dns: Vec<IpAddr>) -> Self {
@@ -191,6 +203,7 @@ impl WorkerParams {
             cow_api_url,
             killswitch_armed,
             wan_dns: _,
+            allow_tailnet: _,
             user_dirs,
         } = spawn;
         Ok(Self {
@@ -199,6 +212,7 @@ impl WorkerParams {
             blokli_url,
             blokli_ip,
             spawned_armed: killswitch_armed,
+            allow_tailnet: false,
             cow_api_url,
             wan_resolver,
             user_dirs,
@@ -326,6 +340,10 @@ impl WorkerParams {
 
     pub fn spawned_armed(&self) -> bool {
         self.spawned_armed
+    }
+
+    pub fn allow_tailnet(&self) -> bool {
+        self.allow_tailnet
     }
 
     pub fn wan_resolver(&self) -> &WanResolver {
@@ -495,6 +513,22 @@ mod tests {
         assert_eq!(restored.wan_dns(), wan_dns);
         restored.lift_killswitch();
         assert!(!restored.killswitch_armed());
+    }
+
+    #[test]
+    fn allow_tailnet_reaches_the_worker_params() {
+        let spawn = spawn(
+            url("https://blokli.example.com/"),
+            dirs::user_dirs(std::path::Path::new("/tmp")),
+        )
+        .with_allow_tailnet(true);
+        let json = serde_json::to_string(&spawn).unwrap();
+        let restored: SpawnParams = serde_json::from_str(&json).unwrap();
+
+        let params = WorkerParams::new(restored, WanResolver::default(), BLOKLI_IP, "rotsee".to_string())
+            .expect("valid network");
+
+        assert!(params.allow_tailnet());
     }
 
     #[test]

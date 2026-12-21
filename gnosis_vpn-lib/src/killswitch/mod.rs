@@ -47,12 +47,37 @@ pub(super) const LAN_MULTICAST_NETS: [IpNetwork; 8] = [
     IpNetwork::V6(Ipv6Network::new_checked(Ipv6Addr::new(0xff05, 0, 0, 0, 0, 0, 0, 0), 16).unwrap()),
 ];
 
+/// The tailnet passes only next to an up tunnel: while Blocked, tailscaled would forward MagicDNS to the WAN.
+pub(super) fn tailnet_passes(tunnel: &TunnelAccess) -> bool {
+    let _ = tunnel;
+    false
+}
+
 cfg_if::cfg_if! {
     if #[cfg(target_os = "linux")] {
         mod linux;
-        pub use linux::{Error, Firewall};
+        pub use linux::{Error, Firewall, Tailnet};
     } else if #[cfg(target_os = "macos")] {
         mod macos;
-        pub use macos::{Error, Firewall};
+        pub use macos::{Error, Firewall, Tailnet};
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tailnet_rules_need_a_tunnel() {
+        let gateway_only = TunnelAccess::GatewayOnly {
+            interface: "wg0_gnosisvpn".into(),
+            gateway: IpAddr::V4(Ipv4Addr::new(10, 128, 0, 1)),
+        };
+        let open = TunnelAccess::Open {
+            interface: "wg0_gnosisvpn".into(),
+        };
+        assert!(!tailnet_passes(&TunnelAccess::Closed));
+        assert!(tailnet_passes(&gateway_only));
+        assert!(tailnet_passes(&open));
     }
 }

@@ -489,15 +489,17 @@ impl Actor {
     #[cfg(target_os = "linux")]
     fn send_rules(&mut self, tunnel: &TunnelAccess, first_arm: bool) -> Result<(), killswitch::Error> {
         if first_arm {
-            return self.firewall.apply_policy(tunnel, self.lan_lockdown);
+            return self.firewall.apply_policy(tunnel, self.lan_lockdown, None);
         }
-        self.firewall.reapply_policy(tunnel, self.lan_lockdown)
+        self.firewall.reapply_policy(tunnel, self.lan_lockdown, None)
     }
 
     #[cfg(target_os = "macos")]
     fn send_rules(&mut self, tunnel: &TunnelAccess, first_arm: bool) -> Result<(), killswitch::Error> {
         if first_arm {
-            return self.firewall.apply_policy(tunnel, self.worker_gid, self.lan_lockdown);
+            return self
+                .firewall
+                .apply_policy(tunnel, self.worker_gid, self.lan_lockdown, None);
         }
         let worker_remotes: Vec<std::net::IpAddr> = self
             .setup_remotes
@@ -506,7 +508,7 @@ impl Actor {
             .map(|ip| std::net::IpAddr::V4(*ip))
             .collect();
         self.firewall
-            .reapply_policy(tunnel, self.worker_gid, self.lan_lockdown, &worker_remotes)
+            .reapply_policy(tunnel, self.worker_gid, self.lan_lockdown, None, &worker_remotes)
     }
 
     async fn teardown(&mut self, firewall: ExitFirewall) {
@@ -640,6 +642,12 @@ async fn run(mut actor: Actor, mut receiver: mpsc::Receiver<Msg>, cancel: Cancel
     actor.teardown(exit_firewall).await;
 }
 
+/// The worker reports these from Tailscale's own state; root lets nothing but a public server through.
+#[cfg(target_os = "macos")]
+fn public_unicast(servers: Vec<std::net::IpAddr>) -> Vec<std::net::IpAddr> {
+    servers
+}
+
 fn log_network_event(event: &NetworkEvent) {
     match event {
         NetworkEvent::LinkChanged { index, name } => tracing::info!(index, name, "network link changed"),
@@ -705,6 +713,32 @@ mod tests {
         assert!(!can_reuse(Some(&live), &request("10.128.0.9/32"), false));
         assert!(!can_reuse(Some(&live), &request("10.128.0.5/32"), true));
         assert!(!can_reuse(None, &request("10.128.0.5/32"), false));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn tailnet_servers_keep_only_public_unicast() {
+        let ip = |text: &str| -> std::net::IpAddr { text.parse().expect("ip") };
+        let reported = [
+            "1.1.1.1",
+            "2606:4700:4700::1111",
+            "10.0.0.1",
+            "192.168.1.1",
+            "100.64.0.1",
+            "127.0.0.1",
+            "169.254.1.1",
+            "224.0.0.1",
+            "255.255.255.255",
+            "0.0.0.0",
+            "192.0.2.1",
+            "fd7a:115c:a1e0::1",
+            "fe80::1",
+            "::1",
+            "ff02::1",
+            "2001:db8::1",
+        ];
+        let kept = public_unicast(reported.iter().map(|text| ip(text)).collect());
+        assert_eq!(kept, [ip("1.1.1.1"), ip("2606:4700:4700::1111")]);
     }
 
     #[test]

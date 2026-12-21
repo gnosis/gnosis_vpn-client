@@ -179,7 +179,7 @@ pub(crate) enum Results {
     /// The SURB ramp ticker fired; Core nudges the active session's setpoint toward its target.
     SurbRampTick,
     OtherVpns {
-        res: Result<Vec<String>, foreign_vpn::Error>,
+        res: Result<Vec<foreign_vpn::ForeignTunnel>, foreign_vpn::Error>,
     },
     RetryReactor,
     /// The backoff delay after a failed connect elapsed; Core reconnects in place.
@@ -1190,7 +1190,10 @@ impl Display for Results {
             ),
             Results::SurbRampTick => write!(f, "SurbRampTick"),
             Results::OtherVpns { res } => match res {
-                Ok(interfaces) => write!(f, "OtherVpns: {}", interfaces.join(", ")),
+                Ok(tunnels) => {
+                    let names: Vec<&str> = tunnels.iter().map(|tunnel| tunnel.name.as_str()).collect();
+                    write!(f, "OtherVpns: {}", names.join(", "))
+                }
                 Err(error) => write!(f, "OtherVpns: check failed: {error}"),
             },
             Results::CachedSafeChecked { chain_safe } => match chain_safe {

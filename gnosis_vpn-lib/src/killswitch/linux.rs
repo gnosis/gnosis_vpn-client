@@ -14,7 +14,8 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use ipnetwork::{IpNetwork, Ipv6Network};
 
-use super::{DNS_PORTS, LAN_MULTICAST_NETS, LAN_NETS, TunnelAccess};
+use super::{DNS_PORTS, LAN_MULTICAST_NETS, LAN_NETS, TunnelAccess, tailnet_passes};
+use crate::tailnet::{TAILNET_V4, TAILNET_V6};
 use crate::worker_identity::WORKER_MARK;
 use nftnl::{
     Batch, Chain, FinalizedBatch, Hook, MsgType, Policy, ProtoFamily, Rule, Table,
@@ -66,6 +67,13 @@ enum Protocol {
     Udp,
 }
 
+/// What `allow_tailnet` lets through next to an up tunnel.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Tailnet {
+    /// The tailnet's tun link, e.g. `tailscale0`.
+    pub interface: String,
+}
+
 /// Killswitch firewall using nftables.
 ///
 /// Applies a default-drop policy: all traffic blocked unless it matches
@@ -88,8 +96,13 @@ impl Firewall {
 
     /// Apply killswitch policy: block everything except the worker and infrastructure.
     /// When `lan_lockdown` is false, private LAN ranges are also let through.
-    pub fn apply_policy(&mut self, tunnel: &TunnelAccess, lan_lockdown: bool) -> Result<(), Error> {
-        let Err(error) = send_policy(tunnel, lan_lockdown) else {
+    pub fn apply_policy(
+        &mut self,
+        tunnel: &TunnelAccess,
+        lan_lockdown: bool,
+        tailnet: Option<&Tailnet>,
+    ) -> Result<(), Error> {
+        let Err(error) = send_policy(tunnel, lan_lockdown, tailnet) else {
             return Ok(());
         };
         // A lost ACK can hide a committed table; don't leave a lockdown root thinks failed.
@@ -101,8 +114,13 @@ impl Firewall {
 
     /// Re-assert an already applied policy (e.g. after a network change).
     /// Applying is an atomic table replace; on failure the armed lockdown is kept.
-    pub fn reapply_policy(&mut self, tunnel: &TunnelAccess, lan_lockdown: bool) -> Result<(), Error> {
-        send_policy(tunnel, lan_lockdown)
+    pub fn reapply_policy(
+        &mut self,
+        tunnel: &TunnelAccess,
+        lan_lockdown: bool,
+        tailnet: Option<&Tailnet>,
+    ) -> Result<(), Error> {
+        send_policy(tunnel, lan_lockdown, tailnet)
     }
 
     /// Remove the killswitch table, restoring normal networking.
@@ -122,9 +140,9 @@ impl Firewall {
     }
 }
 
-fn send_policy(tunnel: &TunnelAccess, lan_lockdown: bool) -> Result<(), Error> {
+fn send_policy(tunnel: &TunnelAccess, lan_lockdown: bool, tailnet: Option<&Tailnet>) -> Result<(), Error> {
     let table = Table::new(TABLE_NAME, ProtoFamily::Inet);
-    let batch = PolicyBatch::new(&table).finalize(tunnel, lan_lockdown);
+    let batch = PolicyBatch::new(&table).finalize(tunnel, lan_lockdown, tailnet);
     send_batch(&batch)
 }
 
@@ -167,7 +185,8 @@ impl<'a> PolicyBatch<'a> {
         }
     }
 
-    fn finalize(mut self, tunnel: &TunnelAccess, lan_lockdown: bool) -> FinalizedBatch {
+    fn finalize(mut self, tunnel: &TunnelAccess, lan_lockdown: bool, tailnet: Option<&Tailnet>) -> FinalizedBatch {
+        let _ = (tailnet, tailnet_passes(tunnel), TAILNET_V4, TAILNET_V6);
         self.add_loopback_rules();
         self.add_worker_rules();
         // The DHCP and NDP exceptions match any interface, so the tunnel verdict must come first.
@@ -553,9 +572,9 @@ mod tests {
         };
         let count = |batch: &FinalizedBatch| batch.sequence_numbers().len();
         for lan_lockdown in [true, false] {
-            let closed = PolicyBatch::new(&table).finalize(&TunnelAccess::Closed, lan_lockdown);
-            let gateway = PolicyBatch::new(&table).finalize(&gateway_only, lan_lockdown);
-            let open = PolicyBatch::new(&table).finalize(&open_tunnel(), lan_lockdown);
+            let closed = PolicyBatch::new(&table).finalize(&TunnelAccess::Closed, lan_lockdown, None);
+            let gateway = PolicyBatch::new(&table).finalize(&gateway_only, lan_lockdown, None);
+            let open = PolicyBatch::new(&table).finalize(&open_tunnel(), lan_lockdown, None);
 
             assert_eq!(count(&gateway) - count(&closed), 6);
             assert_eq!(count(&open) - count(&closed), 4);
@@ -563,9 +582,28 @@ mod tests {
     }
 
     #[test]
+    fn tailnet_adds_two_accept_pairs_only_with_a_tunnel() {
+        let table = Table::new(TABLE_NAME, ProtoFamily::Inet);
+        let count = |batch: &FinalizedBatch| batch.sequence_numbers().len();
+        let tailnet = test_tailnet();
+        let gateway_only = TunnelAccess::GatewayOnly {
+            interface: "wg0_gnosisvpn".into(),
+            gateway: IpAddr::V4(Ipv4Addr::new(10, 128, 0, 1)),
+        };
+        for tunnel in [open_tunnel(), gateway_only] {
+            let without = PolicyBatch::new(&table).finalize(&tunnel, false, None);
+            let with = PolicyBatch::new(&table).finalize(&tunnel, false, Some(&tailnet));
+            assert_eq!(count(&with) - count(&without), 4, "{tunnel:?}");
+        }
+        let without = PolicyBatch::new(&table).finalize(&TunnelAccess::Closed, false, None);
+        let with = PolicyBatch::new(&table).finalize(&TunnelAccess::Closed, false, Some(&tailnet));
+        assert_eq!(count(&with), count(&without));
+    }
+
+    #[test]
     fn policy_batch_carries_no_ip_set() {
         let table = Table::new(TABLE_NAME, ProtoFamily::Inet);
-        let batch = PolicyBatch::new(&table).finalize(&open_tunnel(), false);
+        let batch = PolicyBatch::new(&table).finalize(&open_tunnel(), false, None);
         let bytes: Vec<u8> = batch.iter().flatten().copied().collect();
 
         for set_name in [c"allowed_v4", c"allowed_v6"] {
@@ -580,6 +618,60 @@ mod tests {
     const LAN_IFACE: &str = "gvpnlan0";
     const LAN_HOST: Ipv4Addr = Ipv4Addr::new(192, 168, 77, 1);
     const TUNNEL_HOST: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 1);
+    const TAILNET_IFACE: &str = "gvpnts0";
+    const TAILNET_PEER: Ipv4Addr = Ipv4Addr::new(100, 101, 102, 103);
+    const MAGIC_DNS: Ipv4Addr = Ipv4Addr::new(100, 100, 100, 100);
+
+    fn test_tailnet() -> Tailnet {
+        Tailnet {
+            interface: TAILNET_IFACE.into(),
+        }
+    }
+
+    /// Sends to a tailnet peer and to MagicDNS under `tunnel`, then resets.
+    fn send_on_tailnet(tunnel: &TunnelAccess, tailnet: Option<&Tailnet>) -> [std::io::Result<usize>; 2] {
+        route_into_dummy(TAILNET_IFACE, "100.64.0.0/10");
+        let mut firewall = Firewall::new().expect("firewall");
+        firewall.apply_policy(tunnel, false, tailnet).expect("apply policy");
+        let peer = send_udp(TAILNET_PEER, None);
+        let magic_dns = send_udp_to_port(MAGIC_DNS, 53, None);
+        firewall.reset_policy().expect("reset policy");
+        [peer, magic_dns]
+    }
+
+    // Needs CAP_NET_ADMIN: unshare -rn <test binary> --ignored --test-threads=1 netns_
+    #[test]
+    #[ignore]
+    fn netns_tailnet_passes_with_a_tunnel() {
+        let [peer, _] = send_on_tailnet(&open_tunnel(), Some(&test_tailnet()));
+        peer.expect("tailnet traffic was dropped next to the open tunnel");
+    }
+
+    // Needs CAP_NET_ADMIN: unshare -rn <test binary> --ignored --test-threads=1 netns_
+    #[test]
+    #[ignore]
+    fn netns_magicdns_passes_on_the_tailnet() {
+        let [_, magic_dns] = send_on_tailnet(&open_tunnel(), Some(&test_tailnet()));
+        magic_dns.expect("MagicDNS was dropped next to the open tunnel");
+    }
+
+    // Needs CAP_NET_ADMIN: unshare -rn <test binary> --ignored --test-threads=1 netns_
+    #[test]
+    #[ignore]
+    fn netns_tailnet_is_dropped_while_closed() {
+        let [peer, magic_dns] = send_on_tailnet(&TunnelAccess::Closed, Some(&test_tailnet()));
+        assert_dropped(peer, "tailnet traffic passed while Closed");
+        assert_dropped(magic_dns, "MagicDNS passed while Closed");
+    }
+
+    // Needs CAP_NET_ADMIN: unshare -rn <test binary> --ignored --test-threads=1 netns_
+    #[test]
+    #[ignore]
+    fn netns_tailnet_is_dropped_when_not_allowed() {
+        let [peer, magic_dns] = send_on_tailnet(&open_tunnel(), None);
+        assert_dropped(peer, "tailnet traffic passed without allow_tailnet");
+        assert_dropped(magic_dns, "MagicDNS passed without allow_tailnet");
+    }
 
     /// Routes `net` into a dummy link, so a send reaches the output hook.
     fn route_into_dummy(iface: &str, net: &str) {
@@ -634,7 +726,7 @@ mod tests {
         route_lan_net();
         let mut firewall = Firewall::new().expect("firewall");
         for tunnel in [TunnelAccess::Closed, open_tunnel()] {
-            firewall.apply_policy(&tunnel, true).expect("apply policy");
+            firewall.apply_policy(&tunnel, true, None).expect("apply policy");
             let sent = send_udp(LAN_HOST, None);
             firewall.reset_policy().expect("reset policy");
             assert_dropped(sent, "unmarked LAN send passed under LAN lockdown");
@@ -648,7 +740,7 @@ mod tests {
         route_lan_net();
         let mut firewall = Firewall::new().expect("firewall");
         firewall
-            .apply_policy(&TunnelAccess::Closed, true)
+            .apply_policy(&TunnelAccess::Closed, true, None)
             .expect("apply policy");
         let sent = send_udp(LAN_HOST, Some(WORKER_MARK));
         firewall.reset_policy().expect("reset policy");
@@ -662,7 +754,7 @@ mod tests {
         route_lan_net();
         let mut firewall = Firewall::new().expect("firewall");
         firewall
-            .apply_policy(&TunnelAccess::Closed, false)
+            .apply_policy(&TunnelAccess::Closed, false, None)
             .expect("apply policy");
         let sent = send_udp(LAN_HOST, None);
         firewall.reset_policy().expect("reset policy");
@@ -676,7 +768,7 @@ mod tests {
         route_lan_net();
         let mut firewall = Firewall::new().expect("firewall");
         firewall
-            .apply_policy(&TunnelAccess::Closed, false)
+            .apply_policy(&TunnelAccess::Closed, false, None)
             .expect("apply policy");
         let plain = send_udp_to_port(LAN_HOST, 53, None);
         let encrypted = send_udp_to_port(LAN_HOST, 853, None);
@@ -693,7 +785,7 @@ mod tests {
     fn netns_dns_through_the_open_tunnel_passes() {
         route_tunnel_net();
         let mut firewall = Firewall::new().expect("firewall");
-        firewall.apply_policy(&open_tunnel(), true).expect("apply policy");
+        firewall.apply_policy(&open_tunnel(), true, None).expect("apply policy");
         let sent = send_udp_to_port(TUNNEL_HOST, 53, None);
         firewall.reset_policy().expect("reset policy");
         sent.expect("DNS through the open tunnel was dropped");
@@ -706,7 +798,7 @@ mod tests {
         route_test_net();
         let mut firewall = Firewall::new().expect("firewall");
         firewall
-            .apply_policy(&TunnelAccess::Closed, true)
+            .apply_policy(&TunnelAccess::Closed, true, None)
             .expect("apply policy");
 
         let sent = send_udp(PUBLIC_HOST, None);
@@ -723,7 +815,7 @@ mod tests {
         route_test_net();
         let mut firewall = Firewall::new().expect("firewall");
         firewall
-            .apply_policy(&TunnelAccess::Closed, true)
+            .apply_policy(&TunnelAccess::Closed, true, None)
             .expect("apply policy");
 
         let sent = send_udp(PUBLIC_HOST, Some(WORKER_MARK));
@@ -741,8 +833,10 @@ mod tests {
             interface: "wg0_gnosisvpn".into(),
             gateway: IpAddr::V4(Ipv4Addr::new(10, 128, 0, 1)),
         };
-        firewall.apply_policy(&gateway_only, true).expect("apply policy");
-        firewall.reapply_policy(&open_tunnel(), true).expect("reapply policy");
+        firewall.apply_policy(&gateway_only, true, None).expect("apply policy");
+        firewall
+            .reapply_policy(&open_tunnel(), true, None)
+            .expect("reapply policy");
         firewall.reset_policy().expect("reset policy");
     }
 }

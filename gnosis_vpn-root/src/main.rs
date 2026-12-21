@@ -927,7 +927,7 @@ async fn early_boot_block() -> Result<(), exitcode::ExitCode> {
         Err(error) => tracing::warn!(%error, "failed to capture firewall recovery state"),
     }
     firewall
-        .apply_policy(&TunnelAccess::Closed, lan_lockdown)
+        .apply_policy(&TunnelAccess::Closed, lan_lockdown, None)
         .map_err(|error| {
             tracing::error!(%error, "failed to apply the early-boot block");
             exitcode::OSERR
@@ -1329,9 +1329,18 @@ impl DaemonState {
             },
 
             RootCommand::SetMode(mode) => Ok(Response::SetMode(self.set_mode(mode).await)),
-            RootCommand::SetKillswitch { lockdown, lan_lockdown } => Ok(Response::SetKillswitch(
-                self.set_killswitch(lockdown, lan_lockdown).await,
-            )),
+            RootCommand::SetKillswitch {
+                lockdown,
+                lan_lockdown,
+                allow_tailnet,
+            } => {
+                let change = killswitch_policy::SettingsChange {
+                    lockdown,
+                    lan_lockdown,
+                    allow_tailnet,
+                };
+                Ok(Response::SetKillswitch(self.set_killswitch(change).await))
+            }
 
             RootCommand::TrafficInterfaces => Ok(Response::TrafficInterfaces(self.traffic.interfaces())),
             RootCommand::TrafficStart(request) => {
@@ -1489,8 +1498,8 @@ impl DaemonState {
     }
 
     /// Persisted before it takes effect: a setting the next start would not see is not in force.
-    async fn set_killswitch(&mut self, lockdown: Option<bool>, lan_lockdown: Option<bool>) -> ipc::KillswitchSettings {
-        let settings = self.persisted.settings.changed(lockdown, lan_lockdown);
+    async fn set_killswitch(&mut self, change: killswitch_policy::SettingsChange) -> ipc::KillswitchSettings {
+        let settings = self.persisted.settings.changed(change);
         if settings == self.persisted.settings {
             return settings.reported();
         }
@@ -2358,6 +2367,7 @@ mod tests {
             Request::SetKillswitch {
                 lockdown: Some(false),
                 lan_lockdown: None,
+                allow_tailnet: None,
             },
             start_client(),
         ] {

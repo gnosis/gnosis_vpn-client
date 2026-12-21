@@ -468,6 +468,7 @@ mod tests {
         status.killswitch.settings = ipc::KillswitchSettings {
             lockdown: true,
             lan_lockdown: true,
+            allow_tailnet: false,
         };
         let out = overview(&status);
         assert!(out.contains("Lockdown: on\n"), "{out}");
@@ -476,6 +477,18 @@ mod tests {
         status.killswitch.settings.lockdown = false;
         let out = overview(&status);
         assert!(!out.contains("\nLockdown"), "{out}");
+    }
+
+    #[test]
+    fn allow_tailnet_shows_in_status() {
+        let mut status = status();
+        status.killswitch.settings.allow_tailnet = true;
+        let out = overview(&status);
+        assert!(out.contains("Allow tailnet: on\n"), "{out}");
+
+        status.killswitch.settings.allow_tailnet = false;
+        let out = overview(&status);
+        assert!(!out.contains("Allow tailnet"), "{out}");
     }
 
     #[test]

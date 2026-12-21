@@ -169,6 +169,9 @@ pub enum Command {
         /// Block the local network outside the tunnel while the killswitch is up
         #[arg(long, value_name = "ON|OFF")]
         lan_lockdown: Option<Switch>,
+        /// Let tailnet traffic pass next to the tunnel
+        #[arg(long, value_name = "ON|OFF")]
+        allow_tailnet: Option<Switch>,
     },
 
     /// Print shell completion script for the given shell to stdout
@@ -202,9 +205,14 @@ impl From<Command> for Request {
             },
             Command::StopClient {} => Request::StopClient,
             Command::Mode { mode } => Request::SetMode { mode: mode.into() },
-            Command::Killswitch { lockdown, lan_lockdown } => Request::SetKillswitch {
+            Command::Killswitch {
+                lockdown,
+                lan_lockdown,
+                allow_tailnet: _,
+            } => Request::SetKillswitch {
                 lockdown: lockdown.map(bool::from),
                 lan_lockdown: lan_lockdown.map(bool::from),
+                allow_tailnet: None,
             },
             Command::Destinations {} => Request::Destinations,
             Command::Completions { .. } => unreachable!("Completions is handled before socket dispatch"),
@@ -318,6 +326,7 @@ mod tests {
             Request::SetKillswitch {
                 lockdown: Some(true),
                 lan_lockdown: None,
+                allow_tailnet: None,
             },
             Request::from(cli.command)
         );
@@ -328,6 +337,18 @@ mod tests {
             Request::SetKillswitch {
                 lockdown: None,
                 lan_lockdown: Some(false),
+                allow_tailnet: None,
+            },
+            Request::from(cli.command)
+        );
+
+        let cli =
+            Cli::try_parse_from(["gnosis_vpn-ctl", "killswitch", "--allow-tailnet", "on"]).expect("valid command line");
+        assert_eq!(
+            Request::SetKillswitch {
+                lockdown: None,
+                lan_lockdown: None,
+                allow_tailnet: Some(true),
             },
             Request::from(cli.command)
         );

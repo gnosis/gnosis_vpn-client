@@ -42,6 +42,9 @@ pub struct TeardownState {
     /// to empty when reading a state file written before this field existed.
     #[serde(default)]
     pub bypass_routes: Vec<(String, String)>,
+    /// The WAN device of the `-ifscope` default added for the tailnet (macOS); `route delete default` without it would drop the main default.
+    #[serde(default)]
+    pub scoped_wan_default: Option<String>,
     /// Whether the worker's fwmark rule and table may be installed (Linux).
     #[serde(default)]
     pub worker_routing: bool,
@@ -378,6 +381,7 @@ mod tests {
             dns_mechanism_applied: Some(dns::Mechanism::Scutil),
             blackholes_added: true,
             bypass_routes: vec![("35.213.7.172".to_string(), "en0".to_string())],
+            scoped_wan_default: Some("en0".to_string()),
             worker_routing: true,
             killswitch_active: true,
             pf_was_enabled: Some(false),
@@ -404,6 +408,7 @@ mod tests {
             dns_mechanism_applied: None,
             blackholes_added: false,
             bypass_routes: Vec::new(),
+            scoped_wan_default: None,
             worker_routing: false,
             killswitch_active: false,
             pf_was_enabled: None,
@@ -539,6 +544,26 @@ mod tests {
         assert!(state.killswitch_active);
         assert_eq!(state.dns_mechanism_applied, Some(dns::Mechanism::Scutil));
         assert_eq!(state.bypass_routes.len(), 1);
+    }
+
+    #[test]
+    fn scoped_default_alone_needs_a_sweep() {
+        let state = TeardownState {
+            scoped_wan_default: Some("en0".to_string()),
+            ..TeardownState::default()
+        };
+        assert!(!state.is_empty());
+    }
+
+    #[test]
+    fn scoped_default_is_recorded_with_the_routing() {
+        let dir = test_dir("scoped-default");
+        let paths = [dir.join("teardown-state.json")];
+        record_routing_at(&paths, &sample_state());
+
+        let recorded = load_leftover_at(&paths).expect("recorded state");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(recorded.scoped_wan_default.as_deref(), Some("en0"));
     }
 
     #[test]

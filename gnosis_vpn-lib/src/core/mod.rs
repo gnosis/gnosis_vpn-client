@@ -126,6 +126,8 @@ pub struct Core {
     /// Running only before the first connect; see `sync_other_vpn_watch`.
     other_vpn_watch: Option<CancellationToken>,
     other_vpns: Vec<String>,
+    /// Root's `allow_tailnet`: the tailnet then no longer counts as another VPN.
+    allow_tailnet: bool,
     announced_peers_loop_running: bool,
     /// What root was last told about its idle hold; see `sync_root_idle_hold`.
     root_idle_hold: bool,
@@ -365,6 +367,7 @@ impl Core {
 
             // static data
             killswitch_armed: worker_params.spawned_armed(),
+            allow_tailnet: worker_params.allow_tailnet(),
             worker_params,
             node_address,
             outgoing_sender,
@@ -3527,7 +3530,8 @@ impl Core {
         self.target.is_none() && !self.killswitch_armed && self.ongoing_disconnections.is_empty()
     }
 
-    fn note_other_vpns(&mut self, res: Result<Vec<String>, foreign_vpn::Error>) {
+    fn note_other_vpns(&mut self, res: Result<Vec<foreign_vpn::ForeignTunnel>, foreign_vpn::Error>) {
+        let res = res.map(|tunnels| tunnels.into_iter().map(|tunnel| tunnel.name).collect::<Vec<_>>());
         match res {
             Ok(interfaces) if interfaces != self.other_vpns => {
                 tracing::info!(?interfaces, "other VPN tunnels changed");
@@ -7808,6 +7812,40 @@ mod tests {
         );
     }
 
+    fn tunnel(name: &str, is_tailnet: bool) -> foreign_vpn::ForeignTunnel {
+        foreign_vpn::ForeignTunnel {
+            name: name.to_string(),
+            is_tailnet,
+        }
+    }
+
+    async fn other_vpns_seen(allow_tailnet: bool, tunnels: Vec<foreign_vpn::ForeignTunnel>) -> Vec<String> {
+        let TestCore { mut core, results, .. } = fresh_core().await;
+        core.allow_tailnet = allow_tailnet;
+        core.sync_other_vpn_watch(&results);
+        core.on_results(Results::OtherVpns { res: Ok(tunnels) }, &results).await;
+        core.cancel_on_shutdown.cancel();
+        core.other_vpns.clone()
+    }
+
+    #[tokio::test]
+    async fn an_allowed_tailnet_does_not_refuse_the_first_connect() {
+        let seen = other_vpns_seen(true, vec![tunnel("tailscale0", true)]).await;
+        assert!(seen.is_empty(), "{seen:?}");
+    }
+
+    #[tokio::test]
+    async fn a_tailnet_refuses_the_first_connect_when_not_allowed() {
+        let seen = other_vpns_seen(false, vec![tunnel("tailscale0", true)]).await;
+        assert_eq!(seen, ["tailscale0"]);
+    }
+
+    #[tokio::test]
+    async fn another_vpn_refuses_with_the_tailnet_allowed() {
+        let seen = other_vpns_seen(true, vec![tunnel("tailscale0", true), tunnel("wg0", false)]).await;
+        assert_eq!(seen, ["wg0"]);
+    }
+
     #[tokio::test]
     async fn the_other_vpn_watch_runs_only_before_the_first_connect() {
         let TestCore { mut core, results, .. } = fresh_core().await;
@@ -7816,7 +7854,7 @@ mod tests {
         let watching_before = core.other_vpn_watch.is_some();
         core.on_results(
             Results::OtherVpns {
-                res: Ok(vec!["tailscale0".to_string()]),
+                res: Ok(vec![tunnel("tailscale0", true)]),
             },
             &results,
         )
@@ -7826,7 +7864,7 @@ mod tests {
         core.sync_other_vpn_watch(&results);
         core.on_results(
             Results::OtherVpns {
-                res: Ok(vec!["tailscale0".to_string()]),
+                res: Ok(vec![tunnel("tailscale0", true)]),
             },
             &results,
         )

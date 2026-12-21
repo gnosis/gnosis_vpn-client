@@ -48,7 +48,7 @@ pub struct Secured {
     pub mode: ipc::Mode,
 }
 
-/// Changed only over IPC; `allow_tailnet` is reserved for C4.
+/// Changed only over IPC.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KillswitchSettings {
     pub lockdown: bool,
@@ -56,11 +56,19 @@ pub struct KillswitchSettings {
     pub allow_tailnet: bool,
 }
 
+/// A `SetKillswitch` request: `None` keeps the current value.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SettingsChange {
+    pub lockdown: Option<bool>,
+    pub lan_lockdown: Option<bool>,
+    pub allow_tailnet: Option<bool>,
+}
+
 impl KillswitchSettings {
-    pub fn changed(self, lockdown: Option<bool>, lan_lockdown: Option<bool>) -> Self {
+    pub fn changed(self, change: SettingsChange) -> Self {
         KillswitchSettings {
-            lockdown: lockdown.unwrap_or(self.lockdown),
-            lan_lockdown: lan_lockdown.unwrap_or(self.lan_lockdown),
+            lockdown: change.lockdown.unwrap_or(self.lockdown),
+            lan_lockdown: change.lan_lockdown.unwrap_or(self.lan_lockdown),
             ..self
         }
     }
@@ -69,6 +77,7 @@ impl KillswitchSettings {
         ipc::KillswitchSettings {
             lockdown: self.lockdown,
             lan_lockdown: self.lan_lockdown,
+            allow_tailnet: false,
         }
     }
 }
@@ -806,7 +815,10 @@ mod tests {
             lan_lockdown: true,
             allow_tailnet: true,
         };
-        let changed = current.changed(Some(true), None);
+        let changed = current.changed(SettingsChange {
+            lockdown: Some(true),
+            ..SettingsChange::default()
+        });
         assert_eq!(
             changed,
             KillswitchSettings {
@@ -815,7 +827,37 @@ mod tests {
                 allow_tailnet: true,
             }
         );
-        assert_eq!(current.changed(None, None), current);
+        assert_eq!(current.changed(SettingsChange::default()), current);
+    }
+
+    #[test]
+    fn allow_tailnet_changes_only_itself() {
+        let current = KillswitchSettings {
+            lockdown: true,
+            lan_lockdown: false,
+            allow_tailnet: false,
+        };
+        let changed = current.changed(SettingsChange {
+            allow_tailnet: Some(true),
+            ..SettingsChange::default()
+        });
+        assert_eq!(
+            changed,
+            KillswitchSettings {
+                allow_tailnet: true,
+                ..current
+            }
+        );
+        assert!(!KillswitchSettings::default().allow_tailnet, "off by default");
+    }
+
+    #[test]
+    fn allow_tailnet_is_reported() {
+        let settings = KillswitchSettings {
+            allow_tailnet: true,
+            ..KillswitchSettings::default()
+        };
+        assert!(settings.reported().allow_tailnet);
     }
 
     #[test]
