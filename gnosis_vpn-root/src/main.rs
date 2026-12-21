@@ -1181,10 +1181,10 @@ impl DaemonState {
         match config::read(self.config_path.as_path()).await {
             Ok(new_config) => {
                 self.config = new_config;
-                // Leaving bootstrap mode this way drops its exit, like a mode switch does.
+                // Leaving bootstrap mode this way disconnects, like a mode switch does.
                 if self.config.bootstrap.is_none() && self.mode == ipc::Mode::Bootstrap {
+                    self.disconnect_now().await;
                     self.mode = ipc::Mode::Normal;
-                    self.target_dest_id = None;
                 }
                 if matches!(self.shutdown_ongoing, Shutdown::None)
                     && let Some(ref mut child) = self.worker_child
@@ -2621,6 +2621,38 @@ mod tests {
         );
         assert_eq!(last_applied(&mut applied), Some(TunnelAccess::Closed));
         assert_eq!(state.persisted.secured, None);
+        Ok(())
+    }
+
+    // A persisted bootstrap target would resume after a restart into a mode the config no longer has.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_config_without_bootstrap_lifts_a_bootstrap_connection_like_disconnect() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (mut state, _applied) = daemon_state(dir.path());
+        state.config_path = dir.path().join("config.toml");
+        let geoip_db = dir.path().join("geoip.mmdb");
+        std::fs::write(&geoip_db, "")?;
+        let config = format!(
+            "version = 7\ngeoip_db = {geoip_db:?}\ncurvy_zk_dir = {:?}\n",
+            dir.path()
+        );
+        std::fs::write(&state.config_path, config)?;
+        state.mode = ipc::Mode::Bootstrap;
+        state.set_secured(Some(Secured {
+            owner_uid: ALICE,
+            target: ipc::DestinationId::from("exit-a".to_string()),
+            mode: ipc::Mode::Bootstrap,
+        }));
+        state.policy = ipc::Policy::Connected;
+        state.target_dest_id = Some("exit-a".to_string());
+
+        let _ = state.incoming_config_change().await;
+
+        assert_eq!(state.mode, ipc::Mode::Normal);
+        assert_eq!(state.policy, ipc::Policy::Off);
+        assert_eq!(state.target_dest_id, None);
+        let persisted = killswitch_policy::load_at(dir.path())?.expect("state file written");
+        assert_eq!(persisted.secured, None);
         Ok(())
     }
 

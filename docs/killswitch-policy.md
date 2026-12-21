@@ -91,7 +91,7 @@ separate and lives in the runtime dir: those effects die at reboot, and so does 
 | Event            | Lockdown off | Lockdown on    | Linux: how root tells              | macOS: how root tells                |
 | ---------------- | ------------ | -------------- | ---------------------------------- | ------------------------------------ |
 | Disconnect       | lift → Off   | lift → Blocked | IPC                                | IPC                                  |
-| Mode switch      | lift → Off   | lift → Blocked | IPC                                | IPC                                  |
+| Mode switch      | lift → Off   | lift → Blocked | IPC, or a config without bootstrap | IPC, or a config without bootstrap   |
 | User stop        | lift → Off   | lift → Blocked | SIGTERM, system running, no marker | SIGTERM, `willshutdown=0`, no marker |
 | Uninstall        | lift → Off   | lift → Off     | SIGTERM + uninstall marker         | SIGTERM + uninstall marker           |
 | Root crash       | keep         | keep           | no handler runs                    | no handler runs                      |
