@@ -2288,6 +2288,105 @@ mod tests {
         );
     }
 
+    /// Root as `daemon` builds it, with a routing actor that applies nothing and reports each policy it was sent.
+    fn daemon_state(state_dir: &Path) -> (DaemonState, mpsc::UnboundedReceiver<TunnelAccess>) {
+        use clap::Parser;
+        let cli =
+            cli::Cli::try_parse_from(["gnosis_vpn-root", "--hopr-blokli-url", "http://127.0.0.1:1"]).expect("cli");
+        let (routing_actor_sender, mut routing_actor) = mpsc::channel(32);
+        let (applied_tx, applied_rx) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Some(msg) = routing_actor.recv().await {
+                match msg {
+                    routing_actor::Msg::SetAllowedIps { tunnel, reply, .. } => {
+                        let _ = applied_tx.send(tunnel);
+                        let _ = reply.send(Ok(()));
+                    }
+                    routing_actor::Msg::TeardownRouting { reply } => {
+                        let _ = reply.send(());
+                    }
+                    _ => {}
+                }
+            }
+        });
+        let state = DaemonState {
+            cli,
+            worker_binary: PathBuf::from("/nonexistent/gnosis_vpn-worker"),
+            worker_owner: None,
+            killswitch_holder: None,
+            blokli_ip: None,
+            peer_hosts: BTreeMap::new(),
+            killswitch_armed: false,
+            config: config::parse("version = 7").expect("minimal config"),
+            mode: ipc::Mode::Normal,
+            config_path: PathBuf::from("/nonexistent/config.toml"),
+            incoming_worker_channel: mpsc::channel(32),
+            pending_response_counter: 0,
+            pending_responses: HashMap::new(),
+            ping_tasks: JoinSet::new(),
+            reload_handle: None,
+            shutdown_ongoing: Shutdown::None,
+            target_dest_id: None,
+            worker_mode: None,
+            probe_held: false,
+            countdown_suspended: false,
+            worker_child: None,
+            worker_exit_channel: mpsc::channel(1),
+            keep_alive_instruction_sender: mpsc::channel(32).0,
+            routing_actor_sender,
+            traffic: traffic::TrafficService::new(),
+            persisted: PersistedKillswitch::default(),
+            state_dir: state_dir.to_path_buf(),
+            policy: ipc::Policy::Off,
+            stop_outcome: None,
+            respawn_backoff: killswitch_policy::respawn_backoff(),
+            respawn_pending: false,
+            respawn_channel: mpsc::channel(1),
+        };
+        (state, applied_rx)
+    }
+
+    /// A Connect was accepted while the killswitch was Off; the worker dies before it arms anything.
+    fn accepted_connect_without_rules(state: &mut DaemonState) {
+        state.persisted.secured = Some(Secured {
+            owner_uid: ALICE,
+            target: ipc::DestinationId::from("exit-a".to_string()),
+            mode: ipc::Mode::Normal,
+        });
+        state.policy = ipc::Policy::Connecting;
+    }
+
+    fn last_applied(applied: &mut mpsc::UnboundedReceiver<TunnelAccess>) -> Option<TunnelAccess> {
+        let mut last = None;
+        while let Ok(tunnel) = applied.try_recv() {
+            last = Some(tunnel);
+        }
+        last
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn every_blocked_status_after_a_worker_exit_has_closed_rules_behind_it() -> anyhow::Result<()> {
+        use std::os::unix::process::ExitStatusExt;
+        let killed = process::ExitStatus::from_raw(libc::SIGKILL);
+        let permanent = process::ExitStatus::from_raw(exitcode::CONFIG << 8);
+
+        for status in [killed, permanent] {
+            let dir = tempfile::tempdir()?;
+            let (mut state, mut applied) = daemon_state(dir.path());
+            accepted_connect_without_rules(&mut state);
+
+            let _ = state.incoming_worker_exit(status).await;
+
+            assert!(
+                matches!(state.policy, ipc::Policy::Blocked { .. }),
+                "{status}: {:?}",
+                state.policy
+            );
+            assert_eq!(last_applied(&mut applied), Some(TunnelAccess::Closed), "{status}");
+        }
+        Ok(())
+    }
+
     #[test]
     fn daemon_lock_excludes_another_instance_until_released() -> anyhow::Result<()> {
         let path = std::env::temp_dir().join(format!("gvpn-daemon-lock-{}", std::process::id()));
