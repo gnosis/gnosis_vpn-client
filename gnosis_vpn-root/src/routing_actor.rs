@@ -63,6 +63,7 @@ pub enum Msg {
     },
 }
 
+/// A killswitch that outlives a root: kept for the next one, or reset by name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExitFirewall {
     Keep,

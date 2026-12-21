@@ -32,8 +32,7 @@ use gnosis_vpn_lib::worker::{self, WorkerOwner};
 use gnosis_vpn_lib::{dirs, hopr, logging, ping, socket};
 
 use killswitch_policy::{
-    Markers, PersistedKillswitch, Secured, StartupFirewall, StartupPlan, StopOutcome, StopSignal, SystemState,
-    WorkerExitAction,
+    Markers, PersistedKillswitch, Secured, StartupPlan, StopOutcome, StopSignal, SystemState, WorkerExitAction,
 };
 use routing_actor::ExitFirewall;
 
@@ -551,16 +550,18 @@ async fn daemon(args: cli::Cli) -> Result<(), exitcode::ExitCode> {
     }
     let startup_plan = killswitch_policy::startup_plan(&loaded);
     let persisted = loaded.ok().flatten().unwrap_or_default();
-    let startup_firewall = killswitch_policy::startup_firewall(&startup_plan);
-    let leftover_killswitch = match startup_firewall {
-        StartupFirewall::Reset => routing::sweep::LeftoverKillswitch::Reset,
-        StartupFirewall::BlockFirst => routing::sweep::LeftoverKillswitch::Keep,
+    // After a reboot on macOS no firewall is left, so traffic flows until root blocks.
+    let keeps_block = startup_plan.keeps_block();
+    let leftover_killswitch = if keeps_block {
+        ExitFirewall::Keep
+    } else {
+        ExitFirewall::Reset
     };
 
     // Sweep persistent tunnel side effects left behind if a previous root exited
     // without tearing down its tunnel.
     let mut recovery_state = routing::sweep::startup_sweep(leftover_killswitch).await;
-    if startup_firewall == StartupFirewall::BlockFirst {
+    if keeps_block {
         // The config is not read yet; the startup plan applies its LAN setting once it is.
         recovery_state = block_now(recovery_state, true).unwrap_or_else(|error| {
             tracing::error!(%error, "failed to apply the startup block ahead of the config");
@@ -884,7 +885,7 @@ async fn early_boot_block(config_path: &Path) -> Result<(), exitcode::ExitCode> 
     if let Err(error) = &loaded {
         tracing::error!(%error, "persisted killswitch state is unreadable - blocking");
     }
-    if killswitch_policy::early_boot(&loaded) == killswitch_policy::EarlyBoot::LeaveAlone {
+    if !killswitch_policy::startup_plan(&loaded).keeps_block() {
         tracing::info!("killswitch not secured - leaving the firewall alone");
         return Ok(());
     }

@@ -21,6 +21,8 @@ use std::path::PathBuf;
 
 use gnosis_vpn_lib::{dirs, killswitch};
 
+use crate::routing_actor::ExitFirewall;
+
 use super::{dns, ipv6_blackhole};
 
 /// Side effects recorded at tunnel setup so a SIGKILLed root can be swept at the
@@ -81,13 +83,6 @@ pub fn clear_killswitch() {
     clear_killswitch_at(&candidate_paths());
 }
 
-/// Whether the startup sweep resets the killswitch a previous root left behind.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LeftoverKillswitch {
-    Reset,
-    Keep,
-}
-
 /// Sweep tunnel side effects recorded by a previous root that exited without
 /// tearing down (e.g. SIGKILL). Route entries bound to the TUN interface are gone
 /// once its last fd closes (root's and the worker's dup, the worker exiting on
@@ -95,13 +90,13 @@ pub enum LeftoverKillswitch {
 /// blackhole routes, the DNS diversion, the WAN-scoped bypass routes, and the
 /// killswitch - survive and are removed here, best-effort. Returns the recorded
 /// firewall recovery state when the killswitch is kept.
-pub async fn startup_sweep(leftover_killswitch: LeftoverKillswitch) -> Option<bool> {
+pub async fn startup_sweep(leftover_killswitch: ExitFirewall) -> Option<bool> {
     let paths = candidate_paths();
     let mut state = load_leftover_at(&paths).unwrap_or_default();
     let kept_recovery_state = match leftover_killswitch {
-        LeftoverKillswitch::Keep => state.pf_was_enabled,
+        ExitFirewall::Keep => state.pf_was_enabled,
         // Reset by name: it can outlive a lost state file.
-        LeftoverKillswitch::Reset => {
+        ExitFirewall::Reset => {
             if reset_leftover_killswitch(state.pf_was_enabled) {
                 state.killswitch_active = false;
                 state.pf_was_enabled = None;

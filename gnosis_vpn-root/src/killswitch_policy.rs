@@ -281,6 +281,13 @@ pub enum StartupPlan {
     },
 }
 
+impl StartupPlan {
+    /// The early-boot unit and root's own start block exactly then, so users who never connected see no boot-time block.
+    pub fn keeps_block(&self) -> bool {
+        matches!(self, StartupPlan::Block { .. })
+    }
+}
+
 pub fn startup_plan(persisted: &Result<Option<PersistedKillswitch>, StateError>) -> StartupPlan {
     let persisted = match persisted {
         Ok(Some(persisted)) => persisted,
@@ -305,35 +312,6 @@ pub fn startup_plan(persisted: &Result<Option<PersistedKillswitch>, StateError>)
         };
     }
     StartupPlan::Reset
-}
-
-/// What root does with the firewall before it reads the config or opens its socket.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum StartupFirewall {
-    Reset,
-    /// After a reboot on macOS no firewall is left, so traffic flows until root blocks.
-    BlockFirst,
-}
-
-pub fn startup_firewall(plan: &StartupPlan) -> StartupFirewall {
-    match plan {
-        StartupPlan::Reset => StartupFirewall::Reset,
-        StartupPlan::Block { .. } => StartupFirewall::BlockFirst,
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum EarlyBoot {
-    Block,
-    LeaveAlone,
-}
-
-/// Blocks exactly when the service's start would, so users who never connected see no boot-time block.
-pub fn early_boot(persisted: &Result<Option<PersistedKillswitch>, StateError>) -> EarlyBoot {
-    match startup_plan(persisted) {
-        StartupPlan::Block { .. } => EarlyBoot::Block,
-        StartupPlan::Reset => EarlyBoot::LeaveAlone,
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -757,51 +735,6 @@ mod tests {
         assert_eq!(
             startup_plan(&Ok(Some(PersistedKillswitch::default()))),
             StartupPlan::Reset
-        );
-    }
-
-    #[test]
-    fn a_start_that_keeps_the_block_applies_it_before_the_config_is_read() {
-        let unreadable = Err(StateError::Untrusted {
-            path: PathBuf::from(STATE_FILE),
-        });
-        for loaded in [Ok(Some(connected())), Ok(Some(idle_in_lockdown())), unreadable] {
-            let plan = startup_plan(&loaded);
-            assert_eq!(startup_firewall(&plan), StartupFirewall::BlockFirst, "{plan:?}");
-        }
-    }
-
-    #[test]
-    fn an_unsecured_start_resets_the_firewall() {
-        assert_eq!(startup_firewall(&StartupPlan::Reset), StartupFirewall::Reset);
-    }
-
-    // Early boot
-
-    #[test]
-    fn early_boot_blocks_a_secured_state() {
-        assert_eq!(early_boot(&Ok(Some(connected()))), EarlyBoot::Block);
-    }
-
-    #[test]
-    fn early_boot_blocks_under_lockdown() {
-        assert_eq!(early_boot(&Ok(Some(idle_in_lockdown()))), EarlyBoot::Block);
-    }
-
-    #[test]
-    fn early_boot_blocks_an_unreadable_state() {
-        let unreadable = Err(StateError::Untrusted {
-            path: PathBuf::from(STATE_FILE),
-        });
-        assert_eq!(early_boot(&unreadable), EarlyBoot::Block);
-    }
-
-    #[test]
-    fn early_boot_leaves_an_unsecured_host_alone() {
-        assert_eq!(early_boot(&Ok(None)), EarlyBoot::LeaveAlone);
-        assert_eq!(
-            early_boot(&Ok(Some(PersistedKillswitch::default()))),
-            EarlyBoot::LeaveAlone
         );
     }
 
