@@ -523,10 +523,8 @@ async fn serve(
 
     loop {
         tokio::select! {
-            _ = cancel.cancelled() => {
-                tracing::info!("routing actor stopping");
-                break;
-            }
+            // Root sends Stop right before it cancels; a queued Stop must decide the exit firewall.
+            biased;
             msg = receiver.recv() => {
                 match msg {
                     Some(Msg::Stop { firewall }) => {
@@ -565,6 +563,10 @@ async fn serve(
                         break;
                     }
                 }
+            }
+            _ = cancel.cancelled() => {
+                tracing::info!("routing actor stopping");
+                break;
             }
             event = network_rx.recv() => {
                 if let Some(event) = event {
