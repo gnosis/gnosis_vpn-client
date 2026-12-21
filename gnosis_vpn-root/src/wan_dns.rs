@@ -156,6 +156,16 @@ mod tests {
         raw.parse().expect("valid ip")
     }
 
+    // Every network burst re-reads while offline; field disks are capped.
+    #[test]
+    fn a_missing_wan_route_is_reported_only_on_entering_and_leaving() {
+        let route = RouteState::online();
+        assert!(route.record(RouteSeen::Missing));
+        assert!(!route.record(RouteSeen::Missing));
+        assert!(route.record(RouteSeen::Present));
+        assert!(!route.record(RouteSeen::Present));
+    }
+
     #[test]
     fn the_tunnel_is_never_read_as_the_wan() {
         assert!(is_tunnel_interface(wireguard::WG_INTERFACE));
