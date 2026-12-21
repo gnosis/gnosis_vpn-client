@@ -1813,6 +1813,8 @@ impl DaemonState {
 
     /// Every failure is a reason for `SpawnFailed`, never a root exit; the caller decides what to forget.
     async fn setup_worker(&mut self) -> Result<(), String> {
+        // This attempt supersedes a scheduled one; after a permanent failure that deadline would spawn again.
+        self.respawn_at = None;
         let owner = self
             .worker_owner
             .clone()
