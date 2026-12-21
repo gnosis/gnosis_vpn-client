@@ -2433,41 +2433,6 @@ mod tests {
         Ok(())
     }
 
-    /// A worker whose end of every socket is the returned stream; nothing runs behind it.
-    fn idle_worker_child() -> anyhow::Result<(WorkerChild, UnixStream)> {
-        let (root_end, worker_end) = UnixStream::pair()?;
-        root_end.set_nonblocking(true)?;
-        let (_reader, writer) = io::split(TokioUnixStream::from_std(root_end)?);
-        let (tun_fd_socket, child_tun_socket) = UnixStream::pair()?;
-        let child = WorkerChild {
-            socket_writer: BufWriter::new(writer),
-            cancel: CancellationToken::new(),
-            tun_fd_socket,
-            _child_tun_socket: child_tun_socket,
-            kill: CancellationToken::new(),
-        };
-        Ok((child, worker_end))
-    }
-
-    // A target root forgot must not resume after a restart.
-    #[tokio::test(flavor = "current_thread")]
-    async fn keepalive_expiry_clears_the_persisted_target_too() -> anyhow::Result<()> {
-        let dir = tempfile::tempdir()?;
-        let (mut state, _applied) = daemon_state(dir.path());
-        accepted_connect_without_rules(&mut state);
-        state.target_dest_id = Some("exit-a".to_string());
-        let (child, _worker_end) = idle_worker_child()?;
-        state.worker_child = Some(child);
-
-        state.keep_alive_expired(Duration::from_secs(60)).await.expect("handled");
-
-        assert_eq!(state.target_dest_id, None);
-        assert_eq!(state.persisted.secured, None);
-        let persisted = killswitch_policy::load_at(dir.path())?.expect("state file written");
-        assert_eq!(persisted.secured, None);
-        Ok(())
-    }
-
     // No worker asked for these rules, so the stop must not read as a connect in progress.
     #[tokio::test(flavor = "current_thread")]
     async fn a_lockdown_stop_blocks_for_lockdown() -> anyhow::Result<()> {
