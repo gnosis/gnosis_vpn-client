@@ -15,8 +15,28 @@ Root service (`gnosis_vpn-root`), unprivileged worker (`gnosis_vpn-worker`), CLI
 - **Everything stays in the tunnel.** No new WAN or killswitch exemptions for payment infra; exits offer a deposit free tier.
 - **Destination = (address, path).** Config overrides discovery per value.
 
+## Design rules
+
+- Never auto-disconnect. On unrecoverable errors, stop retrying and surface the error in `Status`.
+- The service has no notion of an app; the app only renders the daemon's `Status`.
+- No legacy paths or migrations. Relocations are rows in the installer's `gnosis_vpn-migrate`.
+- Required values fail startup loudly: no fallback constants, one source per derived value.
+- Deployment endpoints live in typed config, validated at parse time. Policy that differs from the upstream preset goes in the installer's per-network configs, never a client constant.
+- Logging never stops a process: an unopenable log falls back to stdout/stderr with one notice.
+- Never raise log levels, field disks are capped. Use state-change lines, bounded summaries or telemetry.
+- Platform cfgs name the OS (`target_os = "linux"` / `"macos"`): no `not(...)`, no fallback stubs.
+- No sudoers files or permission groups. Connect and disconnect never need admin.
+- One recovery path: a broken session goes through the existing teardown/reconnect. Gate on known state, not attempt-and-fallback.
+- Prefer the simplest policy; skip extra caps, cooldowns and smoothing when today's behaviour is the unguarded worst case.
+- Behaviour every edge node needs identically (e.g. the mixer) is pinned in edgli, not a client setting.
+- Dependents (app, testenv, fleet) adapt after a change ships; they don't shape its design.
+
 ## Code
 
+- Avoid `unsafe`: find a safe type first.
+- Libraries return typed `thiserror` errors, classified in the crate that owns the types; `anyhow` only in binaries and tests.
+- Two valid outcomes are a named enum, not `Result`. Backoffs go through `backon`. Prefer `const` tables over lazily parsed data.
+- Config-file comments state only the hidden fact, such as an exception.
 - A close-on-drop guard owns its resource to the end: no `disarm`, no handing the value back, one guard per resource.
 - Fire-and-forget signals use `CancellationToken`, not `oneshot::Sender<()>`.
 - When both ends of a protocol are ours, choose a type that can't hold the bad value over validation (e.g. durations are whole `u64` ms).
