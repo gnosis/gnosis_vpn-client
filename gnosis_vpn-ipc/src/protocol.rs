@@ -201,7 +201,7 @@ pub enum BlockReason {
     Lockdown,
     /// A connect is still in force while no worker serves it yet.
     Reconnecting,
-    /// The worker cannot run for its owner; only Disconnect or a new start client helps.
+    /// The worker cannot run for its owner; only Disconnect or a new Connect helps.
     WorkerFailed {
         error: String,
     },
