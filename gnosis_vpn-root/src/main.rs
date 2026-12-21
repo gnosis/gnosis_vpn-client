@@ -130,9 +130,9 @@ struct DaemonState {
     /// A backoff respawn is due; Disconnect and StopClient cancel it.
     respawn_pending: bool,
     respawn_channel: (mpsc::Sender<()>, mpsc::Receiver<()>),
-    /// Keeps the mark program attached for this root's lifetime.
+    /// `daemon` keeps the mark program attached for this root's lifetime.
     #[cfg(target_os = "linux")]
-    worker_cgroup: worker_cgroup::WorkerCgroup,
+    worker_cgroup_dir: PathBuf,
     /// The only gid pf passes; the installer picks it.
     #[cfg(target_os = "macos")]
     worker_gid: u32,
@@ -678,7 +678,7 @@ async fn daemon(args: cli::Cli) -> Result<(), exitcode::ExitCode> {
         respawn_pending: false,
         respawn_channel: mpsc::channel(1),
         #[cfg(target_os = "linux")]
-        worker_cgroup,
+        worker_cgroup_dir: worker_cgroup.dir().to_path_buf(),
         #[cfg(target_os = "macos")]
         worker_gid,
     };
@@ -1895,7 +1895,7 @@ impl DaemonState {
         let pid = child
             .id()
             .ok_or_else(|| "worker exited before joining its cgroup".to_string())?;
-        self.worker_cgroup.adopt(pid).map_err(|error| error.to_string())
+        worker_cgroup::adopt(&self.worker_cgroup_dir, pid).map_err(|error| error.to_string())
     }
 
     async fn setup_worker(&mut self) -> Result<(), String> {

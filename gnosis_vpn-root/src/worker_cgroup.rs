@@ -64,11 +64,15 @@ impl WorkerCgroup {
         Ok(Self { dir, _ebpf: ebpf })
     }
 
-    /// Before the worker gets its startup params, so it opens no socket outside the cgroup.
-    pub fn adopt(&self, pid: u32) -> Result<(), Error> {
-        let path = self.dir.join("cgroup.procs");
-        std::fs::write(&path, pid.to_string()).map_err(|source| Error::Adopt { pid, path, source })
+    pub fn dir(&self) -> &Path {
+        &self.dir
     }
+}
+
+/// Before the worker gets its startup params, so it opens no socket outside the cgroup.
+pub fn adopt(dir: &Path, pid: u32) -> Result<(), Error> {
+    let path = dir.join("cgroup.procs");
+    std::fs::write(&path, pid.to_string()).map_err(|source| Error::Adopt { pid, path, source })
 }
 
 fn create_dir(dir: &Path) -> Result<(), Error> {
