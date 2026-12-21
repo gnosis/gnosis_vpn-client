@@ -65,13 +65,14 @@ an in-process resolver and the WAN link's servers.
 Root reads the WAN servers before each spawn, each connect and each WAN change, and sends them in
 `SpawnParams` and as `RootToWorker::WanDns`:
 
-| OS    | Source, first match wins                                                       |
-| ----- | ------------------------------------------------------------------------------ |
-| Linux | `resolvectl dns <wan>`, then the global servers, then the host's `resolv.conf` |
-| macOS | the scoped `scutil --dns` resolvers of the WAN interface                       |
+| OS    | Source, first match wins                                                                |
+| ----- | --------------------------------------------------------------------------------------- |
+| Linux | `resolvectl dns <wan>`, then the global servers, then the host's original `resolv.conf` |
+| macOS | the scoped `scutil --dns` resolvers of the WAN interface                                |
 
 Loopback stubs and the tunnel subnet are dropped: a stub forwards outside the worker's identity, and
-the tunnel subnet is the exit's. An empty read keeps the servers the worker has.
+the tunnel subnet is the exit's. An empty read keeps the servers the worker has. The host's original
+`resolv.conf` is the backup root or Tailscale keeps while either owns the file, else the file itself.
 
 The worker learns from `SpawnParams` whether it spawned with the killswitch armed, so payment traffic
 stays gated.

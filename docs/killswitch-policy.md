@@ -224,10 +224,11 @@ effective gid (macOS). It resolves names in-process with the WAN link's servers.
 
 ## Lockdown and LAN lockdown
 
-| Setting        | Off             | Blocked       | Connecting    | Connected     |
-| -------------- | --------------- | ------------- | ------------- | ------------- |
-| `lockdown`     | becomes Blocked | a reason      | –             | –             |
-| `lan_lockdown` | –               | LAN rules off | LAN rules off | LAN rules off |
+| Setting         | Off             | Blocked       | Connecting    | Connected     |
+| --------------- | --------------- | ------------- | ------------- | ------------- |
+| `lockdown`      | becomes Blocked | a reason      | –             | –             |
+| `lan_lockdown`  | –               | LAN rules off | LAN rules off | LAN rules off |
+| `allow_tailnet` | –               | tailnet dark  | with a tunnel | tailnet open  |
 
 - **Lockdown** is Blocked while disconnected, with the same worker identity, so Connect needs no
   extra hole: the worker's `KillswitchLockdown` moves it to Connecting. Disconnect, StopClient and a
@@ -242,18 +243,88 @@ effective gid (macOS). It resolves names in-process with the WAN link's servers.
   outlives it) and, while a tunnel is up, reconnects through the network-change path so the routes
   are rebuilt.
 
+## Tailnet
+
+With `allow_tailnet` on, tailnet traffic (peers, MagicDNS, the node's control and DERP connections)
+works **while a tunnel is up**: `GatewayOnly` or `Open`. Blocked and the `Closed` step keep the
+tailnet dark, since tailscaled would forward MagicDNS to the WAN. Tailscale exit nodes are not
+supported.
+
+**Tailnet interface:** the up tun link, other than ours, whose global addresses all lie in
+`100.64.0.0/10` or `fd7a:115c:a1e0::/48` (Linux default `tailscale0`, macOS a `utunN`). Root looks
+it up on every rule apply, so a tailnet that comes up later is picked up by the link event's
+re-apply.
+
+**Linux:** two accept pairs in our table on the tailnet interface: output to and input from
+`100.64.0.0/10` and `fd7a:115c:a1e0::/48`. tailscaled's control and DERP traffic rides our tunnel,
+so no WAN exemption is needed.
+
+**macOS:** the Tailscale network extension binds its control and DERP sockets to the WAN interface,
+so it needs a route and a pass.
+
+- A scoped WAN default, `route add -ifscope <wan if> default <gateway>`, added with the tunnel
+  routes. A scoped default the system already holds is left alone; ours is recorded for the sweep.
+- Passes to and from `100.64.0.0/10` and `fd7a:115c:a1e0::/48` on the tailnet utun, never the whole
+  utun: system DNS would follow it out of our tunnel.
+- `pass out quick on <wan if> proto tcp to <server> port 443 user root`, and the same for UDP 3478,
+  per control or DERP server. `user root` keeps desktop processes off these addresses.
+- **Control/DERP set:** while it connects or is connected with `allow_tailnet` on, the worker reads
+  the control URL (`tailscale debug prefs`) and the DERP map (`tailscale debug derp-map`) every 60 s,
+  each call bounded by 5 s, from the standalone app's CLI or `tailscale` on PATH. It resolves the
+  hosts with its WAN resolver (pinned DERP addresses need no lookup) and sends the set to root on
+  change. Root keeps only public unicast addresses. Only read-only `debug` subcommands are run.
+- When the set shrinks, root kills the pf states to the dropped addresses along with their pass
+  rules, so an established DERP flow cannot outlive its rule. A worker remote among them keeps its
+  states. Turning the tailnet off flushes states.
+
+**Setting changes** re-apply the rules at once; a live tunnel reconnects, so the macOS scoped route
+and the Linux resolv.conf rules follow. Root hands the setting to the worker in `SpawnParams` and as
+`RootToWorker::AllowTailnet`.
+
+**Connect refusal:** another VPN's up tunnel refuses the first connect with `OtherVpnActive`. With
+`allow_tailnet` on, the tailnet link does not count.
+
+**Tailscale installed:** `Status.killswitch.tailscale_installed` says whether Tailscale is on the
+host, so an `allow_tailnet` toggle that would do nothing can be greyed out. Root computes it on every
+Status from file presence alone, with no process or CLI call:
+
+- Linux: `tailscaled` in `/usr/sbin`, `/usr/bin`, `/usr/local/sbin`, `/usr/local/bin` or
+  `/run/current-system/sw/bin`, or a `tailscaled.service` unit in `/etc/systemd/system`,
+  `/usr/lib/systemd/system` or `/lib/systemd/system`.
+- macOS: `/Applications/Tailscale.app`, or `tailscale` in `/opt/homebrew/bin` or `/usr/local/bin`.
+
+It says nothing about whether tailscaled runs or is logged in. A UI should grey the toggle out only
+while it is false and `allow_tailnet` is off, so a user can always switch it off.
+
 ## DNS
 
 - **Port 53/853 drop:** TCP and UDP to ports 53 and 853 are dropped outside the tunnel, after the
-  tunnel verdict and before DHCP, NDP and LAN, in both LAN modes. Loopback (stub resolvers), the
-  open tunnel and the worker still pass, so no resolver but the tunnel's or the worker's is asked.
+  tunnel and tailnet accepts and before DHCP, NDP and LAN, in both LAN modes. Loopback (stub
+  resolvers), the open tunnel, MagicDNS on the tailnet and the worker still pass, so no resolver but the tunnel's or the worker's is asked.
 - **resolv.conf** on hosts where no resolver manager owns it: root rewrites the file and keeps a
   backup. Another tool that also backs up and restores the file would cross backups with it, so:
-  1. Restore writes the backup back only while the file still carries our marker line. Otherwise a
+  1. Restore writes the backup back only while the file carries our marker line or is Tailscale's. Otherwise a
      later writer owns the file: the backup is dropped and the file left alone.
   2. When another writer replaces the file while connected, its version, minus our lines, becomes
      the new backup, and root writes the tunnel servers again. A restore hands back the newest
-     original.
+     original. Tailscale's file never becomes the backup.
+- **Tailscale's file** is one containing `generated by tailscale`, tailscaled's own ownership test.
+  While it owns `/etc/resolv.conf`, tailscaled keeps the file it replaced in
+  `/etc/resolv.pre-tailscale-backup.conf`, forwards MagicDNS misses to that file's servers, restores
+  it on stop and, from version 1.94, re-takes the file whenever another writer replaces it. Around
+  it:
+  1. Connect over Tailscale's file takes tailscaled's backup as the original (empty when it has
+     none) and writes our file from it, never with Tailscale's header. tailscaled re-takes the file,
+     so our file becomes its backup and the tunnel servers its upstream.
+  2. With `allow_tailnet` on, a re-apply leaves Tailscale's file in place: tailnet names resolve at
+     `100.100.100.100`, public names go to the tunnel servers through the tunnel. With it off, the
+     tailnet is dropped, so the re-apply writes our file from the backup.
+  3. Disconnect writes the host original over Tailscale's file too. tailscaled re-takes it with the
+     host file as its backup, so its later stop restores the host file, not our servers.
+- Before 1.94, tailscaled does not re-take a replaced file: MagicDNS is replaced by the tunnel
+  servers, or missing after a disconnect, until tailscaled next sets DNS. With `allow_tailnet` off,
+  tailscaled 1.94+ re-takes our file up to 10 times in a row, then leaves ours. Either way the host
+  file is what remains once both have stopped.
 - systemd-resolved needs neither: the tunnel link's `~.` routing domain coexists with other links'
   domains, and restore is exact.
 
@@ -265,10 +336,11 @@ Output chain; pf mirrors it with `quick`.
 2. worker identity accept
 3. tunnel verdict: `Open` accepts the tunnel; `GatewayOnly` accepts the gateway and drops the rest
    of the tunnel
-4. DNS 53/853 drop
-5. DHCP, NDP
-6. LAN (unless `lan_lockdown`)
-7. policy drop
+4. tailnet accept (a tunnel up and `allow_tailnet`)
+5. DNS 53/853 drop
+6. DHCP, NDP
+7. LAN (unless `lan_lockdown`)
+8. policy drop
 
 DHCP, NDP and LAN match any interface, so the tunnel verdict must come first.
 
@@ -278,14 +350,14 @@ DHCP, NDP and LAN match any interface, so the tunnel verdict must come first.
 
 ```rust
 // Request, owner-gated like StopClient; changes only the settings given, none just reads them
-SetKillswitch { lockdown: Option<bool>, lan_lockdown: Option<bool> },
+SetKillswitch { lockdown: Option<bool>, lan_lockdown: Option<bool>, allow_tailnet: Option<bool> },
 // Response: the settings in force
 SetKillswitch(KillswitchSettings),
 
 // Status
 pub killswitch: KillswitchStatus,
-pub struct KillswitchStatus { pub policy: Policy, pub settings: KillswitchSettings }
-pub struct KillswitchSettings { pub lockdown: bool, pub lan_lockdown: bool }
+pub struct KillswitchStatus { pub policy: Policy, pub settings: KillswitchSettings, pub tailscale_installed: bool }
+pub struct KillswitchSettings { pub lockdown: bool, pub lan_lockdown: bool, pub allow_tailnet: bool }
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Policy { Off, Blocked { reason: BlockReason }, Connecting, Connected }
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -305,4 +377,4 @@ pub enum WorkerFailure {
 - `Reconnecting`: a connect is in force and no worker serves it yet.
 - `SetKillswitch` takes optional fields, so two callers never overwrite each other's change and ctl
   needs no Status read first.
-- ctl: `gnosis_vpn-ctl killswitch [--lockdown on|off] [--lan-lockdown on|off]`.
+- ctl: `gnosis_vpn-ctl killswitch [--lockdown on|off] [--lan-lockdown on|off] [--allow-tailnet on|off]`.
