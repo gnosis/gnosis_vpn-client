@@ -205,10 +205,38 @@ pub enum BlockReason {
     Reconnecting,
     /// The worker cannot run for its owner; only Disconnect or a new Connect helps.
     WorkerFailed {
-        error: String,
+        cause: WorkerFailure,
     },
     /// Root's persisted killswitch state cannot be trusted; Disconnect lifts and rewrites it.
     StateUnreadable,
+}
+
+/// Why the worker cannot run; a respawn would fail the same way.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum WorkerFailure {
+    /// The user's data cannot be read or written, e.g. a locked encrypted home.
+    DataUnavailable,
+    /// The identity or its file permissions failed the worker's check.
+    IdentityRejected,
+    /// The worker refused its configuration or arguments.
+    InvalidConfig { exit_code: i32 },
+    /// Root could not start the worker process.
+    StartFailed,
+    /// Any other exit root treats as permanent.
+    Other { exit_code: i32 },
+}
+
+impl WorkerFailure {
+    /// The worker's sysexits codes; root decides which exits are permanent.
+    pub fn from_exit_code(exit_code: i32) -> Self {
+        match exit_code {
+            exitcode::CANTCREAT => WorkerFailure::DataUnavailable,
+            exitcode::NOPERM => WorkerFailure::IdentityRejected,
+            exitcode::USAGE | exitcode::CONFIG => WorkerFailure::InvalidConfig { exit_code },
+            _ => WorkerFailure::Other { exit_code },
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

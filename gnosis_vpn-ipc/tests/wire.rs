@@ -746,13 +746,13 @@ fn the_killswitch_policy_is_a_tagged_state() {
         &KillswitchStatus {
             policy: Policy::Blocked {
                 reason: BlockReason::WorkerFailed {
-                    error: "exit code 73".to_string(),
+                    cause: WorkerFailure::DataUnavailable,
                 },
             },
             settings: KillswitchSettings::default(),
             tailscale_installed: false,
         },
-        json!({"policy": {"type": "blocked", "reason": {"type": "worker_failed", "error": "exit code 73"}}, "settings": {"lockdown": false, "lan_lockdown": false, "allow_tailnet": false}, "tailscale_installed": false}),
+        json!({"policy": {"type": "blocked", "reason": {"type": "worker_failed", "cause": {"type": "data_unavailable"}}}, "settings": {"lockdown": false, "lan_lockdown": false, "allow_tailnet": false}, "tailscale_installed": false}),
     );
 }
 
@@ -784,5 +784,52 @@ fn killswitch_settings_travel_in_status_and_requests() {
     round_trips(
         &Response::SetKillswitch(settings),
         json!({"type": "set_killswitch", "data": {"lockdown": true, "lan_lockdown": false, "allow_tailnet": true}}),
+    );
+}
+
+#[test]
+fn a_worker_failure_is_a_tagged_cause() {
+    round_trips(&WorkerFailure::DataUnavailable, json!({"type": "data_unavailable"}));
+    round_trips(
+        &WorkerFailure::InvalidConfig { exit_code: 78 },
+        json!({"type": "invalid_config", "exit_code": 78}),
+    );
+    round_trips(
+        &WorkerFailure::Other { exit_code: 99 },
+        json!({"type": "other", "exit_code": 99}),
+    );
+}
+
+#[test]
+fn a_permanent_worker_exit_code_maps_to_its_cause() {
+    assert_eq!(WorkerFailure::from_exit_code(73), WorkerFailure::DataUnavailable);
+    assert_eq!(WorkerFailure::from_exit_code(77), WorkerFailure::IdentityRejected);
+    assert_eq!(
+        WorkerFailure::from_exit_code(64),
+        WorkerFailure::InvalidConfig { exit_code: 64 }
+    );
+    assert_eq!(
+        WorkerFailure::from_exit_code(78),
+        WorkerFailure::InvalidConfig { exit_code: 78 }
+    );
+    assert_eq!(
+        WorkerFailure::from_exit_code(99),
+        WorkerFailure::Other { exit_code: 99 }
+    );
+}
+
+#[test]
+fn a_worker_failure_reads_as_a_plain_sentence() {
+    assert_eq!(
+        WorkerFailure::DataUnavailable.to_string(),
+        "Gnosis VPN cannot access your data, e.g. while your home directory is locked"
+    );
+    assert_eq!(
+        WorkerFailure::InvalidConfig { exit_code: 78 }.to_string(),
+        "Gnosis VPN rejected its configuration (exit code 78)"
+    );
+    assert_eq!(
+        WorkerFailure::Other { exit_code: 99 }.to_string(),
+        "Gnosis VPN stopped with exit code 99"
     );
 }
