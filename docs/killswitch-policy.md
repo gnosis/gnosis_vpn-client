@@ -189,8 +189,9 @@ Root decides by the worker's exit status, never by a message from it.
 
 - Every Blocked here applies the closed rules, also when the worker died before it armed the killswitch.
 - The backoff starts at 1 s, doubles up to 30 s and has no limit. Reaching Connected resets it.
-- Under `WorkerFailed`, owner and target stay. Root keeps no retry of its own: each `StartClient` or
-  Connect respawns the worker, so it recovers once the cause is fixed outside Gnosis VPN. Status
+- Under `WorkerFailed`, owner and target stay. Root keeps no retry of its own: each `StartClient`
+  respawns the worker, so it recovers once the cause is fixed outside Gnosis VPN. Connect needs a
+  running worker and never respawns one. Status
   keeps `WorkerFailed` through failed attempts, each updating the `cause`, until the respawned worker
   arms the killswitch for the persisted target. Disconnect lifts it.
 - Root logs the failure when it starts or its cause changes; identical repeats log at debug.
@@ -208,7 +209,7 @@ so user interfaces show a plain message without parsing text; the detail goes to
 | –         | root could not start the worker           | `start_failed`                 |
 
 A locked encrypted home at boot therefore stays Blocked with `data_unavailable`. After login, the
-next `StartClient` or Connect respawns the worker for the persisted owner.
+next `StartClient` respawns the worker for the persisted owner.
 
 ## Early-boot block
 

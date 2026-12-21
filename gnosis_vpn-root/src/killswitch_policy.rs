@@ -372,7 +372,7 @@ pub fn worker_exit_action(shutdown: Shutdown, exit: WorkerExit, persisted: &Pers
     }
 }
 
-/// A Connect respawns the worker only here; elsewhere it needs a running worker.
+/// StartClient retries the worker here; Connect never respawns it.
 pub fn is_worker_failed(policy: &ipc::Policy) -> bool {
     matches!(
         policy,

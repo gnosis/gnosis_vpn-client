@@ -1057,7 +1057,6 @@ impl DaemonState {
         match CommandRoute::from(request) {
             CommandRoute::Worker(w_cmd) => {
                 self.handle_disconnect_cmd(&w_cmd).await;
-                self.retry_failed_worker_on_connect(&w_cmd).await;
                 if matches!(self.shutdown_ongoing, Shutdown::None)
                     && let Some(ref mut child) = self.worker_child
                 {
@@ -1637,22 +1636,7 @@ impl DaemonState {
         }
     }
 
-    /// A new Connect is the user's retry after a permanent worker failure; it is forwarded once the worker is up.
-    async fn retry_failed_worker_on_connect(&mut self, cmd: &WorkerCommand) {
-        let is_connect = matches!(cmd, WorkerCommand::Connect { .. });
-        let worker_down = self.worker_child.is_none() && matches!(self.shutdown_ongoing, Shutdown::None);
-        if !is_connect || !worker_down {
-            return;
-        }
-        if !killswitch_policy::is_worker_failed(&self.policy) {
-            return;
-        }
-        tracing::info!("new connect after a permanent worker failure - respawning the worker");
-        self.block(ipc::BlockReason::Reconnecting).await;
-        self.respawn_or_forget().await;
-    }
-
-    /// Secured: stay blocked with owner and target until a StartClient or Connect respawns it. Otherwise the owner goes.
+    /// Secured: stay blocked with owner and target until a StartClient respawns it. Otherwise the owner goes.
     async fn worker_failed(&mut self, cause: ipc::WorkerFailure) {
         if self.persisted.secured.is_none() {
             self.forget_owner();
