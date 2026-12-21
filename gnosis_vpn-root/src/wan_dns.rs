@@ -1,6 +1,7 @@
 //! Reads the WAN link's DNS servers for the worker, never the tunnel's, which would carry its own lookups.
 
 use std::net::{IpAddr, Ipv4Addr};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use gnosis_vpn_lib::shell_command_ext::{Logs, ShellCommandExt};
 use gnosis_vpn_lib::wireguard;
@@ -11,12 +12,45 @@ use crate::routing::VPN_TUNNEL_SUBNET;
 #[cfg(target_os = "linux")]
 use crate::routing::resolv_conf;
 
+/// Root and the routing actor both read; the route is the host's, so one state serves both.
+static WAN_ROUTE: RouteState = RouteState::online();
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RouteSeen {
+    Present,
+    Missing,
+}
+
+/// Every network burst re-reads, so the offline notice is logged only when it changes.
+struct RouteState {
+    missing: AtomicBool,
+}
+
+impl RouteState {
+    const fn online() -> Self {
+        Self {
+            missing: AtomicBool::new(false),
+        }
+    }
+
+    /// Whether this read changed the state.
+    fn record(&self, seen: RouteSeen) -> bool {
+        let missing = seen == RouteSeen::Missing;
+        self.missing.swap(missing, Ordering::Relaxed) != missing
+    }
+}
+
 /// Empty when nothing usable was found; the worker then keeps the servers it has.
 pub async fn read() -> Vec<IpAddr> {
     let Some(route) = network_info::gather_ipv4_route().await else {
-        tracing::warn!("no WAN default route - no WAN DNS servers");
+        if WAN_ROUTE.record(RouteSeen::Missing) {
+            tracing::warn!("no WAN default route - no WAN DNS servers");
+        }
         return Vec::new();
     };
+    if WAN_ROUTE.record(RouteSeen::Present) {
+        tracing::info!(interface = %route.interface, "WAN default route back");
+    }
     // macOS answers the default lookup through the tunnel's split routes while connected.
     if is_tunnel_interface(&route.interface) {
         return Vec::new();
@@ -156,6 +190,16 @@ mod tests {
 
     fn ip(raw: &str) -> IpAddr {
         raw.parse().expect("valid ip")
+    }
+
+    // Every network burst re-reads while offline; field disks are capped.
+    #[test]
+    fn a_missing_wan_route_is_reported_only_on_entering_and_leaving() {
+        let route = RouteState::online();
+        assert!(route.record(RouteSeen::Missing));
+        assert!(!route.record(RouteSeen::Missing));
+        assert!(route.record(RouteSeen::Present));
+        assert!(!route.record(RouteSeen::Present));
     }
 
     #[test]

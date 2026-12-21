@@ -787,12 +787,11 @@ fn public_unicast(servers: Vec<std::net::IpAddr>) -> Vec<std::net::IpAddr> {
 
 fn log_network_event(event: &NetworkEvent) {
     match event {
-        NetworkEvent::LinkChanged { index, name } => tracing::info!(index, name, "network link changed"),
-        NetworkEvent::LinkRemoved { index, name } => tracing::info!(index, name, "network link removed"),
-        NetworkEvent::AddressAdded { index, name } => tracing::info!(index, name, "network address added"),
-        NetworkEvent::AddressRemoved { index, name } => tracing::info!(index, name, "network address removed"),
-        // Route events are logged with pid + destination detail at the platform
-        // monitor where the raw message is available; only debug-trace them here.
+        NetworkEvent::LinkChanged { index, name } => tracing::debug!(index, name, "network link changed"),
+        NetworkEvent::LinkRemoved { index, name } => tracing::debug!(index, name, "network link removed"),
+        NetworkEvent::AddressAdded { index, name } => tracing::debug!(index, name, "network address added"),
+        NetworkEvent::AddressRemoved { index, name } => tracing::debug!(index, name, "network address removed"),
+        // The macOS monitor logs route events with pid and destination.
         NetworkEvent::RouteAdded => tracing::debug!("route added"),
         NetworkEvent::RouteRemoved => tracing::debug!("route removed"),
         #[cfg(target_os = "macos")]

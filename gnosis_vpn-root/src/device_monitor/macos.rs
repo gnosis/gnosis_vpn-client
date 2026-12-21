@@ -163,17 +163,17 @@ fn to_network_event(buf: &[u8]) -> Option<NetworkEvent> {
         }
         libc::RTM_ADD => {
             let details = route_details(buf);
-            tracing::info!(pid = details.pid, destination = ?details.destination, "route added");
+            tracing::debug!(pid = details.pid, destination = ?details.destination, "route added");
             Some(NetworkEvent::RouteAdded)
         }
         libc::RTM_DELETE => {
             let details = route_details(buf);
-            tracing::info!(pid = details.pid, destination = ?details.destination, "route removed");
+            tracing::debug!(pid = details.pid, destination = ?details.destination, "route removed");
             Some(NetworkEvent::RouteRemoved)
         }
         libc::RTM_CHANGE => {
             let details = route_details(buf);
-            tracing::info!(pid = details.pid, destination = ?details.destination, "route changed");
+            tracing::debug!(pid = details.pid, destination = ?details.destination, "route changed");
             Some(NetworkEvent::RouteChanged)
         }
         _ => {
