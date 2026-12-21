@@ -746,11 +746,11 @@ fn the_killswitch_policy_is_a_tagged_state() {
         &KillswitchStatus {
             policy: Policy::Blocked {
                 reason: BlockReason::WorkerFailed {
-                    error: "exit code 73".to_string(),
+                    cause: WorkerFailure::DataUnavailable,
                 },
             },
         },
-        json!({"policy": {"type": "blocked", "reason": {"type": "worker_failed", "error": "exit code 73"}}}),
+        json!({"policy": {"type": "blocked", "reason": {"type": "worker_failed", "cause": {"type": "data_unavailable"}}}}),
     );
 }
 
@@ -779,7 +779,10 @@ fn a_permanent_worker_exit_code_maps_to_its_cause() {
         WorkerFailure::from_exit_code(78),
         WorkerFailure::InvalidConfig { exit_code: 78 }
     );
-    assert_eq!(WorkerFailure::from_exit_code(99), WorkerFailure::Other { exit_code: 99 });
+    assert_eq!(
+        WorkerFailure::from_exit_code(99),
+        WorkerFailure::Other { exit_code: 99 }
+    );
 }
 
 #[test]

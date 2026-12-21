@@ -183,7 +183,7 @@ pub enum BlockReason {
     Reconnecting,
     /// The worker cannot run for its owner; only Disconnect or a new Connect helps.
     WorkerFailed {
-        error: String,
+        cause: WorkerFailure,
     },
     /// Root's persisted killswitch state cannot be trusted; Disconnect lifts and rewrites it.
     StateUnreadable,
@@ -206,8 +206,14 @@ pub enum WorkerFailure {
 }
 
 impl WorkerFailure {
+    /// The worker's sysexits codes; root decides which exits are permanent.
     pub fn from_exit_code(exit_code: i32) -> Self {
-        WorkerFailure::Other { exit_code }
+        match exit_code {
+            exitcode::CANTCREAT => WorkerFailure::DataUnavailable,
+            exitcode::NOPERM => WorkerFailure::IdentityRejected,
+            exitcode::USAGE | exitcode::CONFIG => WorkerFailure::InvalidConfig { exit_code },
+            _ => WorkerFailure::Other { exit_code },
+        }
     }
 }
 
