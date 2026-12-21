@@ -38,7 +38,8 @@ impl Default for Options {
     }
 }
 
-#[tracing::instrument(name = "ping", ret)]
+// The health check pings every few seconds; the worker acts on the outcome, so a result is not news.
+#[tracing::instrument(name = "ping", level = "debug", ret)]
 pub async fn ping(opts: &Options) -> Result<Duration, Error> {
     // prefer system ping as it seems way more robust that ping crate
     let available = Command::new("which").arg("ping").spawn_no_capture().await;
