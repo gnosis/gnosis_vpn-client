@@ -19,7 +19,8 @@ use serde::{Deserialize, Serialize};
 
 use std::path::PathBuf;
 
-use gnosis_vpn_lib::{dirs, killswitch};
+use gnosis_vpn_lib::dirs;
+use gnosis_vpn_lib::killswitch::{self, PfWasEnabled};
 
 use crate::routing_actor::ExitFirewall;
 
@@ -49,7 +50,7 @@ pub struct TeardownState {
     pub killswitch_active: bool,
     /// Whether PF was enabled before the macOS killswitch first changed it.
     #[serde(default)]
-    pub pf_was_enabled: Option<bool>,
+    pub pf_was_enabled: Option<PfWasEnabled>,
 }
 
 impl TeardownState {
@@ -74,7 +75,7 @@ pub fn record(state: &TeardownState) {
 
 /// Persist killswitch recovery without overwriting routing recovery owned by the
 /// static router.
-pub fn record_killswitch(pf_was_enabled: Option<bool>) {
+pub fn record_killswitch(pf_was_enabled: Option<PfWasEnabled>) {
     record_killswitch_at(&candidate_paths(), pf_was_enabled);
 }
 
@@ -90,7 +91,7 @@ pub fn clear_killswitch() {
 /// blackhole routes, the DNS diversion, the WAN-scoped bypass routes, and the
 /// killswitch - survive and are removed here, best-effort. Returns the recorded
 /// firewall recovery state when the killswitch is kept.
-pub async fn startup_sweep(leftover_killswitch: ExitFirewall) -> Option<bool> {
+pub async fn startup_sweep(leftover_killswitch: ExitFirewall) -> Option<PfWasEnabled> {
     let paths = candidate_paths();
     let mut state = load_leftover_at(&paths).unwrap_or_default();
     let kept_recovery_state = match leftover_killswitch {
@@ -144,7 +145,7 @@ pub async fn startup_sweep(leftover_killswitch: ExitFirewall) -> Option<bool> {
 
 /// Reset the killswitch firewall by its fixed anchor/table name. Idempotent and safe
 /// to call when nothing is installed.
-fn reset_leftover_killswitch(pf_was_enabled: Option<bool>) -> bool {
+fn reset_leftover_killswitch(pf_was_enabled: Option<PfWasEnabled>) -> bool {
     match killswitch::Firewall::new() {
         Ok(mut firewall) => {
             if let Err(e) = firewall.reset_policy_with_state(pf_was_enabled) {
@@ -260,7 +261,7 @@ fn clear_routing_at(paths: &[PathBuf]) {
     });
 }
 
-fn record_killswitch_at(paths: &[PathBuf], pf_was_enabled: Option<bool>) {
+fn record_killswitch_at(paths: &[PathBuf], pf_was_enabled: Option<PfWasEnabled>) {
     mutate_at(paths, |state| {
         state.killswitch_active = true;
         state.pf_was_enabled = pf_was_enabled;
@@ -346,7 +347,7 @@ mod tests {
             blackholes_added: true,
             bypass_routes: vec![("35.213.7.172".to_string(), "en0".to_string())],
             killswitch_active: true,
-            pf_was_enabled: Some(false),
+            pf_was_enabled: Some(PfWasEnabled(false)),
         }
     }
 
@@ -513,14 +514,14 @@ mod tests {
         let state = sample_state();
         record_at(&paths, &state);
 
-        record_killswitch_at(&paths, Some(true));
+        record_killswitch_at(&paths, Some(PfWasEnabled(true)));
 
         let merged = load_leftover_at(&paths).expect("merged recovery state");
         assert_eq!(merged.interface_name, state.interface_name);
         assert_eq!(merged.dns_mechanism_applied, state.dns_mechanism_applied);
         assert_eq!(merged.bypass_routes, state.bypass_routes);
         assert!(merged.killswitch_active);
-        assert_eq!(merged.pf_was_enabled, Some(true));
+        assert_eq!(merged.pf_was_enabled, Some(PfWasEnabled(true)));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -538,7 +539,7 @@ mod tests {
         assert!(!remaining.blackholes_added);
         assert!(remaining.bypass_routes.is_empty());
         assert!(remaining.killswitch_active);
-        assert_eq!(remaining.pf_was_enabled, Some(false));
+        assert_eq!(remaining.pf_was_enabled, Some(PfWasEnabled(false)));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

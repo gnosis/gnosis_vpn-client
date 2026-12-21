@@ -18,7 +18,7 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::os::fd::OwnedFd;
 use std::time::{Duration, Instant};
 
-use gnosis_vpn_lib::killswitch::{Firewall, TunnelAccess};
+use gnosis_vpn_lib::killswitch::{Firewall, PfWasEnabled, TunnelAccess};
 use gnosis_vpn_lib::shell_command_ext::Logs;
 use gnosis_vpn_lib::wireguard;
 use tokio::sync::{mpsc, oneshot};
@@ -131,7 +131,7 @@ fn can_reuse(last_setup: Option<&SetupRequest>, request: &SetupRequest, wan_chan
 }
 
 impl Actor {
-    fn new(kept_recovery_state: Option<bool>) -> Result<Self, String> {
+    fn new(kept_recovery_state: Option<PfWasEnabled>) -> Result<Self, String> {
         let mut firewall = Firewall::new().map_err(|e| e.to_string())?;
         firewall.adopt_recovery_state(kept_recovery_state);
         Ok(Actor {
@@ -484,7 +484,7 @@ impl Actor {
 pub fn start(
     cancel: CancellationToken,
     reconnect_tx: mpsc::Sender<()>,
-    kept_recovery_state: Option<bool>,
+    kept_recovery_state: Option<PfWasEnabled>,
 ) -> Result<(mpsc::Sender<Msg>, tokio::task::JoinHandle<()>), String> {
     let actor = Actor::new(kept_recovery_state)?;
     let (sender, receiver) = mpsc::channel(32);

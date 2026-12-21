@@ -27,7 +27,7 @@ use gnosis_vpn_ipc::{self as ipc, Reply, Request, Response, ServiceError};
 use gnosis_vpn_lib::command::{CommandRoute, RootCommand, WorkerCommand};
 use gnosis_vpn_lib::config::{self, Config};
 use gnosis_vpn_lib::event::{RequestToRoot, ResponseFromRoot, RootToWorker, WorkerToRoot};
-use gnosis_vpn_lib::killswitch::TunnelAccess;
+use gnosis_vpn_lib::killswitch::{PfWasEnabled, TunnelAccess};
 use gnosis_vpn_lib::worker::{self, WorkerOwner};
 use gnosis_vpn_lib::{dirs, hopr, logging, ping, socket};
 
@@ -907,9 +907,9 @@ async fn early_boot_block(config_path: &Path) -> Result<(), exitcode::ExitCode> 
 
 /// Blocked with no exemptions; returns the recovery state to hand on, adopting a kept one first so PF's original bit survives.
 fn block_now(
-    kept_recovery_state: Option<bool>,
+    kept_recovery_state: Option<PfWasEnabled>,
     lan_lockdown: bool,
-) -> Result<Option<bool>, gnosis_vpn_lib::killswitch::Error> {
+) -> Result<Option<PfWasEnabled>, gnosis_vpn_lib::killswitch::Error> {
     let mut firewall = gnosis_vpn_lib::killswitch::Firewall::new()?;
     firewall.adopt_recovery_state(kept_recovery_state);
     let recovery_state = match firewall.capture_recovery_state() {

@@ -15,7 +15,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use ipnetwork::{IpNetwork, Ipv6Network};
 
-use super::{LAN_MULTICAST_NETS, LAN_NETS, TunnelAccess};
+use super::{LAN_MULTICAST_NETS, LAN_NETS, PfWasEnabled, TunnelAccess};
 use nftnl::{
     Batch, Chain, FinalizedBatch, Hook, MsgType, Policy, ProtoFamily, Rule, Table,
     expr::{self, Payload, Verdict},
@@ -84,12 +84,12 @@ impl Firewall {
 
     /// Capture platform firewall state that must survive a daemon crash.
     /// nftables has no global enablement bit to restore.
-    pub fn capture_recovery_state(&mut self) -> Result<Option<bool>, Error> {
+    pub fn capture_recovery_state(&mut self) -> Result<Option<PfWasEnabled>, Error> {
         Ok(None)
     }
 
     /// Take over recovery state a previous process recorded for a policy that is kept.
-    pub fn adopt_recovery_state(&mut self, _was_enabled: Option<bool>) {}
+    pub fn adopt_recovery_state(&mut self, _was_enabled: Option<PfWasEnabled>) {}
 
     /// Apply killswitch policy: block everything except `allowed_ips` and infrastructure.
     /// When `lan_lockdown` is false, private LAN ranges are also let through.
@@ -132,7 +132,7 @@ impl Firewall {
 
     /// Reset policy using state persisted by a previous process. Linux has no
     /// global firewall enablement bit, so the persisted value is ignored.
-    pub fn reset_policy_with_state(&mut self, _was_enabled: Option<bool>) -> Result<(), Error> {
+    pub fn reset_policy_with_state(&mut self, _was_enabled: Option<PfWasEnabled>) -> Result<(), Error> {
         self.reset_policy()
     }
 }
