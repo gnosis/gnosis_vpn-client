@@ -5,7 +5,7 @@ exemption by identity instead of by IP (C2), lockdown and LAN lockdown (C3), and
 the tunnel (C4). Root owns the policy and persists it. The worker only asks for tunnel steps. The
 app renders `Status.killswitch`.
 
-Status: C1 implemented on GNO-1444, C2 on GNO-972, C3 on GNO-672; C4 is target design. Code links are pinned to
+Status: C1 implemented on GNO-1444, C2 on GNO-972, C3 on GNO-672, C4 on GNO-1669. Code links are pinned to
 [`9c5464d1`](https://github.com/gnosis/gnosis_vpn-client/tree/9c5464d1fc73c6c08ece8ed67cc8ecff93e810b8).
 
 ## Policy states
@@ -316,7 +316,7 @@ identity (unprivileged `IP_BOUND_IF` is open to any process).
 | --------------- | --------------- | --------------- | --------------- | --------------- |
 | `lockdown`      | becomes Blocked | is a cause      | –               | –               |
 | `lan_lockdown`  | –               | LAN rules off   | LAN rules off   | LAN rules off   |
-| `allow_tailnet` | –               | tailnet blocked | tailnet blocked | tailnet allowed |
+| `allow_tailnet` | –               | tailnet blocked | with a tunnel   | tailnet allowed |
 
 - **Lockdown** is Blocked while disconnected, with the same worker identity, so a reconnect needs no
   extra hole. Disconnect and a user stop leave Blocked and clear `secured`. Only switching lockdown
@@ -340,9 +340,9 @@ identity (unprivileged `IP_BOUND_IF` is open to any process).
 ## Tailnet
 
 Scope: tailnet-internal traffic (peers, MagicDNS, the node's control and DERP connections) keeps
-working **while Connected** with `allow_tailnet` on. Blocked and lockdown keep the tailnet dark:
-exempting tailscaled while Blocked leaks MagicDNS forwarding to the WAN. Tailscale exit nodes are
-out of scope.
+working **while a tunnel is up** (Connected, or Connecting past `GatewayOnly`) with `allow_tailnet`
+on. Blocked and lockdown keep the tailnet dark: exempting tailscaled while Blocked leaks MagicDNS
+forwarding to the WAN. Tailscale exit nodes are out of scope.
 
 **Tailnet interface:** the up tun link whose global addresses all lie in `100.64.0.0/10` or
 `fd7a:115c:a1e0::/48` (Linux default `tailscale0`, macOS a `utunN`). Root re-resolves it on every
@@ -363,12 +363,17 @@ tailscaled's control and DERP ride our tunnel while Connected; no underlay exemp
 needs a route and a pass.
 
 - The scoped WAN default, `route add -ifscope <wan if> default <gateway>`, shared with the
-  CORE-1581 worker path.
-- `pass` to `100.64.0.0/10` and `fd7a:115c:a1e0::/48`, never the whole Tailscale utun: system DNS
-  would follow it out of our tunnel.
+  CORE-1581 worker path. Added with the tunnel routes, so a setting change reconnects; a scoped
+  default the system already holds is left alone.
+- `pass` to `100.64.0.0/10` and `fd7a:115c:a1e0::/48` on the tailnet utun, never the whole utun:
+  system DNS would follow it out of our tunnel.
 - `pass out quick on <wan if> proto tcp to <control/DERP set> port 443 user root` and the same for
-  UDP 3478. The set comes from the DERP map. `user root` keeps desktop processes off these
-  addresses.
+  UDP 3478. `user root` keeps desktop processes off these addresses.
+- **Control/DERP set:** the worker reads the control URL (`tailscale debug prefs`) and the DERP map
+  (`tailscale debug derp-map`) with a hard timeout, from the standalone app's CLI or `tailscale` on
+  PATH, while a tunnel is up and `allow_tailnet` is on. It resolves the hosts with its WAN resolver
+  (a node's `IPv4` / `IPv6` fields need no lookup) and sends the set to root on change. Root keeps
+  only public unicast addresses. Never run a `debug` command that changes tailscaled state.
 - Measured with Tailscale 1.106.7 (standalone): online within 10 s, DERP and direct peers,
   tailnet TCP and MagicDNS work; no other public egress on the WAN interface.
 
@@ -402,7 +407,7 @@ Output chain; pf mirrors it with `quick`.
 1. loopback accept
 2. worker identity accept
 3. tunnel verdict: `Open` accept; `GatewayOnly` gateway accept, rest of tunnel drop
-4. tailnet accept (Connected and `allow_tailnet`)
+4. tailnet accept (a tunnel up and `allow_tailnet`)
 5. DNS 53/853 drop
 6. DHCP, NDP
 7. LAN (unless `lan_lockdown`)
@@ -416,10 +421,10 @@ bumps to 12; later slices reuse 12 until a release ships it.
 
 ```rust
 // Request, owner-gated like StopClient; changes only the settings given, none just reads them
-SetKillswitch { lockdown: Option<bool>, lan_lockdown: Option<bool> },
+SetKillswitch { lockdown: Option<bool>, lan_lockdown: Option<bool>, allow_tailnet: Option<bool> },
 // Response: the settings now in force
 SetKillswitch(KillswitchSettings),
-pub struct KillswitchSettings { pub lockdown: bool, pub lan_lockdown: bool } // C4 adds allow_tailnet
+pub struct KillswitchSettings { pub lockdown: bool, pub lan_lockdown: bool, pub allow_tailnet: bool }
 
 // Status
 pub killswitch: KillswitchStatus,
@@ -580,6 +585,68 @@ NDP reaches a LAN address outside the tunnel, the gateway included, while armed 
 
 **Not in this PR:** the `gnosis_vpn-migrate` row that carries `connection.lan_lockdown` over
 (toolkit), installer wording, the app's lockdown settings and banner.
+
+## C4 spec
+
+Acceptance list for GNO-1669. `netns_*` tests are ignored and run under `unshare -rn`; items marked VM
+or officemac need root.
+
+**Setting** (see [IPC and Status](#ipc-and-status))
+
+- [ ] `allow_tailnet` lives only in `killswitch.json`, default off, and changes only over
+      `SetKillswitch`; a change touches only that field. `allow_tailnet_changes_only_itself`
+- [ ] Status and `SetKillswitch` report it, protocol 12. `killswitch_settings_travel_in_status_and_requests` (ipc),
+      `allow_tailnet_is_reported`
+- [ ] ctl `--allow-tailnet on|off`; Status shows it when on. `killswitch_sends_only_the_given_settings`,
+      `allow_tailnet_shows_in_status` (ctl)
+- [ ] The worker learns it in `SpawnParams` and on change. `allow_tailnet_reaches_the_worker_params`
+
+**Tailnet interface** (see [Tailnet](#tailnet))
+
+- [ ] An up tun whose global addresses all lie in `100.64.0.0/10` or `fd7a:115c:a1e0::/48` is the
+      tailnet; one with any other global address, or none, is not. `tailnet_addresses_*`,
+      `a_tun_with_only_tailnet_addresses_is_the_tailnet` (Linux)
+
+**Connect refusal**
+
+- [ ] With `allow_tailnet` on the tailnet no longer refuses the first connect; another VPN still does,
+      and the tailnet does with the setting off. `an_allowed_tailnet_does_not_refuse_the_first_connect`,
+      `a_tailnet_refuses_the_first_connect_when_not_allowed`, `another_vpn_refuses_with_the_tailnet_allowed`
+
+**Rules**
+
+- [ ] The tailnet rules need the setting, a tunnel (`GatewayOnly` or `Open`) and a tailnet interface.
+      `tailnet_rules_need_the_setting_and_a_tunnel`
+- [ ] nft: two accept pairs on the tailnet interface, nothing while Closed.
+      `tailnet_adds_two_accept_pairs_only_with_a_tunnel`
+- [ ] nft: tailnet traffic and MagicDNS pass with a tunnel; dropped while Closed or with the setting
+      off. `netns_tailnet_passes_with_a_tunnel`, `netns_magicdns_passes_on_the_tailnet`,
+      `netns_tailnet_is_dropped_while_closed`, `netns_tailnet_is_dropped_when_not_allowed`
+- [ ] pf: tailnet ranges pass on the tailnet utun, after the tunnel verdict and before the DNS drop;
+      never the whole utun. `tailnet_passes_its_ranges_after_the_tunnel_and_before_dns`,
+      `the_tailnet_utun_never_passes_whole` (macOS)
+- [ ] pf: control/DERP pass only `user root`, on the WAN interface, TCP 443 and UDP 3478.
+      `tailnet_control_passes_only_root_on_the_wan` (macOS)
+- [ ] pf: turning the tailnet off flushes states. `closing_the_tailnet_flushes_pf_states` (macOS)
+- [ ] Root keeps only public unicast control/DERP addresses. `tailnet_servers_keep_only_public_unicast` (macOS)
+- [ ] macOS: the scoped WAN default is added with `-ifscope` and deleted the same way; an existing one
+      is left alone; the sweep removes a recorded one. `scoped_default_*` (macOS); live: officemac
+- [ ] An `allow_tailnet` change re-applies the rules; on macOS a live tunnel reconnects to add or
+      remove the scoped route. `an_allow_tailnet_change_rebuilds_the_device` (macOS)
+
+**Control/DERP read** (macOS)
+
+- [ ] The control URL comes from `debug prefs`, the DERP hosts from `debug derp-map`, both bounded by
+      a timeout. `control_url_is_read_from_prefs`, `derp_nodes_*`
+- [ ] Live: Tailscale online, tailnet TCP and MagicDNS work while Connected, no other public egress
+      on the WAN interface. officemac
+
+**DNS**
+
+- [ ] systemd-resolved: no change. resolv.conf hosts: the C3 marker rule covers tailscaled's writer
+      when tailscale starts first or stays up; MagicDNS is replaced by the tunnel's servers there. VM
+
+**Not in this PR:** the app toggle; Tailscale exit nodes.
 
 ## Delivery
 
