@@ -644,9 +644,14 @@ pub fn start(
     Ok((sender, handle))
 }
 
-async fn run(mut actor: Actor, mut receiver: mpsc::Receiver<Msg>, cancel: CancellationToken) {
+async fn run(mut actor: Actor, receiver: mpsc::Receiver<Msg>, cancel: CancellationToken) {
     tracing::info!("routing actor started");
+    let exit_firewall = serve(&mut actor, receiver, cancel).await;
+    actor.teardown(exit_firewall).await;
+}
 
+/// Runs until root stops it; the outcome is the firewall root asked for.
+async fn serve(actor: &mut Actor, mut receiver: mpsc::Receiver<Msg>, cancel: CancellationToken) -> ExitFirewall {
     let (network_tx, mut network_rx) = mpsc::unbounded_channel::<NetworkEvent>();
     let mut monitor_cancel: Option<CancellationToken> = None;
 
@@ -661,10 +666,8 @@ async fn run(mut actor: Actor, mut receiver: mpsc::Receiver<Msg>, cancel: Cancel
 
     loop {
         tokio::select! {
-            _ = cancel.cancelled() => {
-                tracing::info!("routing actor stopping");
-                break;
-            }
+            // Root sends Stop right before it cancels; a queued Stop must decide the exit firewall.
+            biased;
             msg = receiver.recv() => {
                 match msg {
                     Some(Msg::Stop { firewall }) => {
@@ -704,6 +707,10 @@ async fn run(mut actor: Actor, mut receiver: mpsc::Receiver<Msg>, cancel: Cancel
                     }
                 }
             }
+            _ = cancel.cancelled() => {
+                tracing::info!("routing actor stopping");
+                break;
+            }
             event = network_rx.recv() => {
                 if let Some(event) = event {
                     log_network_event(&event);
@@ -739,7 +746,7 @@ async fn run(mut actor: Actor, mut receiver: mpsc::Receiver<Msg>, cancel: Cancel
     if let Some(c) = monitor_cancel.take() {
         c.cancel();
     }
-    actor.teardown(exit_firewall).await;
+    exit_firewall
 }
 
 /// The worker reports these from Tailscale's own state; root lets nothing but a public server through.
@@ -866,6 +873,27 @@ mod tests {
         ];
         let kept = public_unicast(reported.iter().map(|text| ip(text)).collect());
         assert_eq!(kept, [ip("1.1.1.1"), ip("2606:4700:4700::1111")]);
+    }
+
+    // Root sends Stop and cancels right after; the Stop must win every time.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_queued_stop_decides_the_exit_firewall_even_when_cancelled() {
+        for _ in 0..64 {
+            let (reconnect_tx, _reconnect_rx) = mpsc::channel(1);
+            let mut actor = Actor::new(None, true, false, reconnect_tx).expect("actor");
+            let (sender, receiver) = mpsc::channel(1);
+            let cancel = CancellationToken::new();
+            sender
+                .send(Msg::Stop {
+                    firewall: ExitFirewall::Reset,
+                })
+                .await
+                .expect("send");
+            cancel.cancel();
+
+            assert_eq!(serve(&mut actor, receiver, cancel).await, ExitFirewall::Reset);
+        }
     }
 
     #[test]

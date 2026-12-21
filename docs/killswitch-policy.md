@@ -191,6 +191,7 @@ Root decides by the worker's exit status, never by a message from it.
 | spawn failed               | Blocked, `WorkerFailed { start_failed }` | forget owner    |
 | requested stop             | forget owner                             | forget owner    |
 
+- Every Blocked here applies the closed rules, also when the worker died before it armed the killswitch.
 - The backoff starts at 1 s, doubles up to 30 s and has no limit. Reaching Connected resets it.
 - Under `WorkerFailed`, owner and target stay. Root keeps no retry of its own: each `StartClient` or
   Connect respawns the worker, so it recovers once the cause is fixed outside Gnosis VPN. Status

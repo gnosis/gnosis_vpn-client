@@ -10,7 +10,7 @@
 //! - The worker's sockets, by the mark its cgroup's BPF program sets; replies by conntrack mark
 
 use std::ffi::CString;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv6Addr};
 
 use ipnetwork::{IpNetwork, Ipv6Network};
 
@@ -249,11 +249,10 @@ impl<'a> PolicyBatch<'a> {
     }
 
     fn add_dhcp_client_rules(&mut self) {
-        // Outgoing DHCPv4 request: src port 68, dst 255.255.255.255 port 67
+        // Outgoing DHCPv4 request: src port 68, any dst port 67; a renew goes unicast to the server, and port 68 needs root.
         for chain in &[&self.out_chain, &self.forward_chain] {
             let mut rule = Rule::new(chain);
             check_port(&mut rule, Protocol::Udp, End::Src, DHCPV4_CLIENT_PORT);
-            check_ip(&mut rule, End::Dst, IpAddr::V4(Ipv4Addr::BROADCAST));
             check_port(&mut rule, Protocol::Udp, End::Dst, DHCPV4_SERVER_PORT);
             rule.add_expr(&Verdict::Accept);
             self.batch.add(&rule, MsgType::Add);
@@ -576,6 +575,8 @@ fn send_batch(batch: &FinalizedBatch) -> Result<(), Error> {
 mod tests {
     use super::*;
 
+    use std::net::Ipv4Addr;
+
     fn open_tunnel() -> TunnelAccess {
         TunnelAccess::Open {
             interface: "wg0_gnosisvpn".into(),
@@ -857,5 +858,29 @@ mod tests {
             .reapply_policy(&open_tunnel(), true, None)
             .expect("reapply policy");
         firewall.reset_policy().expect("reset policy");
+    }
+
+    fn send_to_dhcp_server(src_port: u16) -> std::io::Result<usize> {
+        let socket = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, src_port))?;
+        socket.send_to(b"dhcp", (PUBLIC_HOST, DHCPV4_SERVER_PORT))
+    }
+
+    // A unicast renew goes straight to the server; dropping it delays the lease to the broadcast rebind.
+    // Needs CAP_NET_ADMIN: unshare -rn <test binary> --ignored --test-threads=1 netns_
+    #[test]
+    #[ignore]
+    fn netns_unicast_dhcp_renew_reaches_the_server() {
+        route_test_net();
+        let mut firewall = Firewall::new().expect("firewall");
+        firewall
+            .apply_policy(&TunnelAccess::Closed, true, None)
+            .expect("apply policy");
+
+        let other_port = send_to_dhcp_server(5067);
+        let renew = send_to_dhcp_server(DHCPV4_CLIENT_PORT);
+        firewall.reset_policy().expect("reset policy");
+
+        assert_eq!(other_port.map_err(|error| error.raw_os_error()), Err(Some(libc::EPERM)));
+        assert!(renew.is_ok(), "{renew:?}");
     }
 }

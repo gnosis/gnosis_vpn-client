@@ -1,4 +1,4 @@
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv6Addr};
 
 use ipnetwork::{IpNetwork, Ipv6Network};
 
@@ -328,6 +328,8 @@ mod worker_egress_tests {
 mod lan_and_dns_tests {
     use super::*;
 
+    use std::net::Ipv4Addr;
+
     const WORKER_GID: u32 = 26486;
 
     fn every_tunnel_state() -> [TunnelAccess; 3] {
@@ -411,6 +413,27 @@ mod lan_and_dns_tests {
         }
     }
 
+    // A renew goes unicast to the server; a broadcast-only pass delays the lease to the rebind.
+    #[test]
+    fn a_unicast_dhcp_renew_passes_in_every_tunnel_state() {
+        let renew = pfctl::FilterRuleBuilder::default()
+            .action(FilterRuleAction::Pass)
+            .quick(true)
+            .af(pfctl::AddrFamily::Ipv4)
+            .proto(pfctl::Proto::Udp)
+            .direction(pfctl::Direction::Out)
+            .from(pfctl::Port::from(DHCPV4_CLIENT_PORT))
+            .to(pfctl::Port::from(DHCPV4_SERVER_PORT))
+            .build()
+            .expect("renew rule");
+        for tunnel in every_tunnel_state() {
+            for lan_lockdown in [true, false] {
+                let rules = filter_rules(&tunnel, WORKER_GID, lan_lockdown, None).expect("filter rules");
+                assert!(rules.contains(&renew), "{tunnel:?} lan_lockdown={lan_lockdown}");
+            }
+        }
+    }
+
     #[test]
     fn dns_is_dropped_after_the_tunnel_and_before_dhcp() {
         let first_dhcp = dhcp_rules().expect("dhcp rules").remove(0);
@@ -442,7 +465,7 @@ mod lan_and_dns_tests {
 
 #[cfg(test)]
 mod tailnet_tests {
-    use std::net::SocketAddr;
+    use std::net::{Ipv4Addr, SocketAddr};
 
     use super::*;
 
@@ -703,7 +726,7 @@ fn dns_rules() -> Result<Vec<pfctl::FilterRule>, Error> {
 fn dhcp_rules() -> Result<Vec<pfctl::FilterRule>, Error> {
     let mut rules = vec![];
 
-    // DHCPv4 out: src port 68 → 255.255.255.255:67
+    // DHCPv4 out: src port 68 → any :67; a renew goes unicast to the server, and port 68 needs root.
     rules.push(
         pfctl::FilterRuleBuilder::default()
             .action(FilterRuleAction::Pass)
@@ -712,10 +735,7 @@ fn dhcp_rules() -> Result<Vec<pfctl::FilterRule>, Error> {
             .proto(pfctl::Proto::Udp)
             .direction(pfctl::Direction::Out)
             .from(pfctl::Port::from(DHCPV4_CLIENT_PORT))
-            .to(pfctl::Endpoint::new(
-                Ipv4Addr::BROADCAST,
-                pfctl::Port::from(DHCPV4_SERVER_PORT),
-            ))
+            .to(pfctl::Port::from(DHCPV4_SERVER_PORT))
             .build()?,
     );
     // DHCPv4 in: src port 67 → dst port 68

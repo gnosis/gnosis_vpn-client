@@ -289,6 +289,7 @@ fn record_routing_at(paths: &[PathBuf], routing: &TeardownState) {
         state.blackholes_added = routing.blackholes_added;
         state.bypass_routes.clone_from(&routing.bypass_routes);
         state.scoped_wan_default.clone_from(&routing.scoped_wan_default);
+        state.worker_routing = routing.worker_routing;
     });
 }
 
@@ -303,6 +304,7 @@ fn clear_routing_at(paths: &[PathBuf]) {
         state.blackholes_added = false;
         state.bypass_routes.clear();
         state.scoped_wan_default = None;
+        state.worker_routing = false;
     });
 }
 
@@ -488,6 +490,23 @@ mod tests {
         assert_eq!(load_leftover_at(&paths), Some(state.clone()));
         assert_eq!(load_leftover_at(&paths), Some(state));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // The post-crash sweep removes the worker's fwmark rule and table only if the record says so.
+    #[test]
+    fn recorded_routing_round_trips_every_routing_effect() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let paths = [dir.path().join("teardown-state.json")];
+        let routing = TeardownState {
+            killswitch_active: false,
+            pf_was_enabled: None,
+            ..sample_state()
+        };
+
+        record_routing_at(&paths, &routing);
+
+        assert_eq!(load_leftover_at(&paths), Some(routing));
+        Ok(())
     }
 
     #[test]
