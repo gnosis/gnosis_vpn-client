@@ -328,7 +328,7 @@ pub enum WorkerExit {
     Clean,
     /// A sysexits code a respawn cannot fix.
     Permanent {
-        code: i32,
+        cause: ipc::WorkerFailure,
     },
     /// Any other exit code or a signal.
     Crashed,
@@ -339,7 +339,9 @@ pub fn classify_worker_exit(status: ExitStatus) -> WorkerExit {
         return WorkerExit::Clean;
     }
     match status.code() {
-        Some(code) if PERMANENT_WORKER_EXITS.contains(&code) => WorkerExit::Permanent { code },
+        Some(code) if PERMANENT_WORKER_EXITS.contains(&code) => WorkerExit::Permanent {
+            cause: ipc::WorkerFailure::from_exit_code(code),
+        },
         Some(_) => WorkerExit::Crashed,
         None => {
             tracing::debug!(signal = status.signal(), "worker was killed by a signal");
@@ -353,7 +355,9 @@ pub enum WorkerExitAction {
     Respawn,
     RespawnAfterBackoff,
     /// Owner and target stay; `Status` shows the worker failed.
-    StayBlocked,
+    StayBlocked {
+        cause: ipc::WorkerFailure,
+    },
     Forget,
     ExitService,
 }
@@ -363,7 +367,7 @@ pub fn worker_exit_action(shutdown: Shutdown, exit: WorkerExit, persisted: &Pers
     match (shutdown, exit) {
         (Shutdown::None, WorkerExit::Clean) => WorkerExitAction::Respawn,
         (Shutdown::None, WorkerExit::Crashed) if secured => WorkerExitAction::RespawnAfterBackoff,
-        (Shutdown::None, WorkerExit::Permanent { .. }) if secured => WorkerExitAction::StayBlocked,
+        (Shutdown::None, WorkerExit::Permanent { cause }) if secured => WorkerExitAction::StayBlocked { cause },
         // A failed per-user init (CANTCREAT) or the owner killing its own worker; neither may take root down for everyone.
         (Shutdown::None, _) => WorkerExitAction::Forget,
         (Shutdown::Worker, _) => WorkerExitAction::Forget,
@@ -382,9 +386,9 @@ pub enum SpawnRequest {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SpawnDecision {
     Spawn,
-    /// Answer with the stored error; the worker stays down.
+    /// Answer with the stored cause; the worker stays down.
     Refuse {
-        error: String,
+        cause: ipc::WorkerFailure,
     },
     /// Answer as today without a worker.
     StayOffline,
@@ -392,14 +396,14 @@ pub enum SpawnDecision {
 
 /// A permanent failure only clears on Disconnect or a new Connect, never on the app's repeated StartClient.
 pub fn spawn_decision(policy: &ipc::Policy, request: SpawnRequest) -> SpawnDecision {
-    let failed_error = match policy {
+    let failed_cause = match policy {
         ipc::Policy::Blocked {
-            reason: ipc::BlockReason::WorkerFailed { error },
-        } => Some(error.clone()),
+            reason: ipc::BlockReason::WorkerFailed { cause },
+        } => Some(*cause),
         _ => None,
     };
-    match (request, failed_error) {
-        (SpawnRequest::StartClient, Some(error)) => SpawnDecision::Refuse { error },
+    match (request, failed_cause) {
+        (SpawnRequest::StartClient, Some(cause)) => SpawnDecision::Refuse { cause },
         (SpawnRequest::StartClient, None) => SpawnDecision::Spawn,
         (SpawnRequest::Connect, Some(_)) => SpawnDecision::Spawn,
         (SpawnRequest::Connect, None) => SpawnDecision::StayOffline,
@@ -782,12 +786,14 @@ mod tests {
         assert_eq!(
             classify_worker_exit(exited_with(exitcode::CANTCREAT)),
             WorkerExit::Permanent {
-                code: exitcode::CANTCREAT
+                cause: ipc::WorkerFailure::DataUnavailable
             }
         );
         assert_eq!(
             classify_worker_exit(exited_with(exitcode::NOPERM)),
-            WorkerExit::Permanent { code: exitcode::NOPERM }
+            WorkerExit::Permanent {
+                cause: ipc::WorkerFailure::IdentityRejected
+            }
         );
         assert_eq!(classify_worker_exit(exited_with(exitcode::OSERR)), WorkerExit::Crashed);
     }
@@ -805,11 +811,10 @@ mod tests {
 
     #[test]
     fn secured_worker_with_a_permanent_exit_stays_blocked() {
-        let exit = WorkerExit::Permanent {
-            code: exitcode::CANTCREAT,
-        };
+        let cause = ipc::WorkerFailure::DataUnavailable;
+        let exit = WorkerExit::Permanent { cause };
         let action = worker_exit_action(Shutdown::None, exit, &connected());
-        assert_eq!(action, WorkerExitAction::StayBlocked);
+        assert_eq!(action, WorkerExitAction::StayBlocked { cause });
     }
 
     #[test]
@@ -827,7 +832,7 @@ mod tests {
     fn worker_failed() -> ipc::Policy {
         ipc::Policy::Blocked {
             reason: ipc::BlockReason::WorkerFailed {
-                error: "worker exit status: 73".to_string(),
+                cause: ipc::WorkerFailure::DataUnavailable,
             },
         }
     }
@@ -839,7 +844,7 @@ mod tests {
         assert_eq!(
             decision,
             SpawnDecision::Refuse {
-                error: "worker exit status: 73".to_string()
+                cause: ipc::WorkerFailure::DataUnavailable
             }
         );
     }

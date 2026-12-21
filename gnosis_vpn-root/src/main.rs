@@ -1261,12 +1261,12 @@ impl DaemonState {
                     Ok(Response::StartClient(ipc::StartClientResponse::AlreadyRunning))
                 }
                 (Shutdown::None, None) => {
-                    if let SpawnDecision::Refuse { error } =
+                    if let SpawnDecision::Refuse { cause } =
                         killswitch_policy::spawn_decision(&self.policy, SpawnRequest::StartClient)
                     {
-                        tracing::debug!(%error, "refusing start client after a permanent worker failure");
+                        tracing::debug!(?cause, "refusing start client after a permanent worker failure");
                         return Ok(Response::StartClient(ipc::StartClientResponse::SpawnFailed {
-                            reason: error,
+                            reason: cause.to_string(),
                         }));
                     }
                     let owner = match WorkerOwner::from_uid(peer_uid) {
@@ -1281,7 +1281,7 @@ impl DaemonState {
                     tracing::info!(uid = owner.uid, user = %owner.name, "starting worker for user");
                     self.worker_owner = Some(owner);
                     if let Err(reason) = self.setup_worker().await {
-                        self.worker_failed(reason.clone());
+                        self.worker_failed(ipc::WorkerFailure::StartFailed);
                         return Ok(Response::StartClient(ipc::StartClientResponse::SpawnFailed { reason }));
                     }
                     self.ignite_idle_countdown(keepalive).await;
@@ -1634,7 +1634,7 @@ impl DaemonState {
                 };
                 self.schedule_respawn();
             }
-            WorkerExitAction::StayBlocked => self.worker_failed(format!("worker {status}")),
+            WorkerExitAction::StayBlocked { cause } => self.worker_failed(cause),
             // Handled above: root exits with its worker.
             WorkerExitAction::ExitService => {}
         }
@@ -1647,7 +1647,7 @@ impl DaemonState {
             Ok(()) => self.restart_idle_countdown().await,
             Err(reason) => {
                 tracing::error!(%reason, "respawning the worker failed");
-                self.worker_failed(reason);
+                self.worker_failed(ipc::WorkerFailure::StartFailed);
             }
         }
     }
@@ -1670,14 +1670,14 @@ impl DaemonState {
     }
 
     /// Secured: stay blocked with owner and target, no retry. Otherwise the owner goes.
-    fn worker_failed(&mut self, error: String) {
+    fn worker_failed(&mut self, cause: ipc::WorkerFailure) {
         if self.persisted.secured.is_none() {
             self.forget_owner();
             return;
         }
-        tracing::error!(%error, "worker cannot run - staying blocked with its target");
+        tracing::error!(?cause, "worker cannot run - staying blocked with its target");
         self.policy = ipc::Policy::Blocked {
-            reason: ipc::BlockReason::WorkerFailed { error },
+            reason: ipc::BlockReason::WorkerFailed { cause },
         };
         answer_pending(&mut self.pending_responses, ServiceError::WorkerOffline);
     }
@@ -1746,7 +1746,10 @@ impl DaemonState {
                 self.worker_owner = Some(owner);
                 self.respawn_or_forget().await;
             }
-            Err(error) => self.worker_failed(error.to_string()),
+            Err(error) => {
+                tracing::error!(%error, uid = secured.owner_uid, "cannot resume the worker for its owner");
+                self.worker_failed(ipc::WorkerFailure::StartFailed);
+            }
         }
     }
 

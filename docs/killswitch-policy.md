@@ -182,13 +182,18 @@ control-socket EOF), so step 5 runs after every root crash.
 - **Worker exit while secured:** decided by the worker's exit code, never by a message from it.
   - A sysexits code a respawn cannot fix (64 usage, 73 locked home or identity dir, 77 identity check,
     78 config): stay Blocked with owner and target, show `WorkerFailed` in `Status`, no retry. A
-    failed spawn counts the same. Root answers `StartClient` with the stored error (`SpawnFailed`)
-    instead of respawning; only Disconnect or a new Connect clears it.
+    failed spawn counts the same. Root answers `StartClient` with the stored cause as a sentence
+    (`SpawnFailed`) instead of respawning; only Disconnect or a new Connect clears it.
+  - `WorkerFailed` carries a typed `cause`, so user interfaces show a plain message without parsing
+    text: 73 is `data_unavailable`, 77 `identity_rejected`, 64 and 78 `invalid_config` (with the
+    exit code), a failed spawn `start_failed`, any other permanent code `other` (with the exit code).
+    The detailed error goes to root's log.
   - Any other code or a signal: Blocked, then respawn after a backon backoff (1 s doubling to 30 s,
     no limit). Reaching `Connected` resets it.
   - A clean exit without a stop request respawns at once, as before.
 - **Owner home not available** (locked encrypted home at boot): the worker exits with 73, so root
-  stays Blocked with `WorkerFailed`. The app's `StartClient` at login gets that error; a new Connect
+  stays Blocked with `WorkerFailed { cause: data_unavailable }`. The app's `StartClient` at login
+  gets that cause; a new Connect
   respawns with the persisted owner. Measured with an fscrypt home on Linux: the identity is untouched.
 
 ### Early-boot blocking
@@ -420,7 +425,15 @@ pub struct KillswitchStatus { pub policy: Policy, pub settings: KillswitchSettin
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Policy { Off, Blocked { reason: BlockReason }, Connecting, Connected }
 #[serde(tag = "type", rename_all = "snake_case")]
-pub enum BlockReason { Lockdown, Reconnecting, WorkerFailed { error: String }, StateUnreadable }
+pub enum BlockReason { Lockdown, Reconnecting, WorkerFailed { cause: WorkerFailure }, StateUnreadable }
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum WorkerFailure {
+    DataUnavailable,
+    IdentityRejected,
+    InvalidConfig { exit_code: i32 },
+    StartFailed,
+    Other { exit_code: i32 },
+}
 ```
 
 - Root is the only writer of `Status.killswitch`: on every Status it forwards
