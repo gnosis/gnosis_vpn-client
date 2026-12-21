@@ -16,6 +16,7 @@ use gnosis_vpn_ipc as ipc;
 use gnosis_vpn_lib::core::{self, Core, startup_issue};
 use gnosis_vpn_lib::event::{CoreToWorker, ResponseFromRoot, RootToWorker, WorkerToCore, WorkerToRoot};
 use gnosis_vpn_lib::hopr::hopr_lib;
+use gnosis_vpn_lib::logging::StartupLog;
 use gnosis_vpn_lib::{command, config, logging, socket, worker_params};
 
 mod cli;
@@ -25,6 +26,16 @@ mod cli;
 #[global_allocator]
 static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
+/// Logs at `$level`, or at debug while a quiet retry has not got past its startup failure points.
+macro_rules! startup_event {
+    ($startup_log:expr, $level:ident, $($arg:tt)+) => {
+        match $startup_log {
+            StartupLog::Full => tracing::$level!($($arg)+),
+            StartupLog::QuietRetry => tracing::debug!($($arg)+),
+        }
+    };
+}
+
 struct State {
     core_task: JoinSet<()>,
     core_cancel: CancellationToken,
@@ -32,6 +43,8 @@ struct State {
     pending_startup: Option<PendingStartup>,
     lookup_sender: mpsc::Sender<NetworkLookup>,
     lookup_receiver: mpsc::Receiver<NetworkLookup>,
+    /// Back to `Full` once the core starts: past that point a failure is new to root.
+    startup_log: StartupLog,
 }
 
 /// Core init waits until Blokli names the network that keys the identity; status answers from here meanwhile.
@@ -62,7 +75,7 @@ enum IncomingResolution {
     SustainLoop,
 }
 
-async fn signal_swallower() -> Result<CancellationToken, exitcode::ExitCode> {
+async fn signal_swallower(startup_log: StartupLog) -> Result<CancellationToken, exitcode::ExitCode> {
     let mut sigint = signal(SignalKind::interrupt()).map_err(|e| {
         tracing::error!(error = ?e, "error setting up SIGINT handler");
         exitcode::IOERR
@@ -109,12 +122,13 @@ async fn signal_swallower() -> Result<CancellationToken, exitcode::ExitCode> {
             }
         }
     });
-    tracing::info!("signal handlers set up");
+    startup_event!(startup_log, info, "signal handlers set up");
     Ok(owned_cancel)
 }
 
 async fn incoming_socket(
     child_socket: UnixStream,
+    startup_log: StartupLog,
 ) -> Result<
     (
         CancellationToken,
@@ -178,7 +192,7 @@ async fn incoming_socket(
             }
         }
     });
-    tracing::info!("socket reader set up");
+    startup_event!(startup_log, info, "socket reader set up");
     Ok((owned_cancel, receiver, writer_half))
 }
 
@@ -198,7 +212,7 @@ const TUN_FD_SOCKET_TIMEOUT: Duration = Duration::from_secs(10);
 /// received socket stays in blocking mode on purpose: the runner receives TUN
 /// device fds from a `spawn_blocking` task, and the underlying `recvmsg` is a
 /// blocking call.
-fn setup_tun_fd_socket(control_socket: &UnixStream) -> Result<(), exitcode::ExitCode> {
+fn setup_tun_fd_socket(control_socket: &UnixStream, startup_log: StartupLog) -> Result<(), exitcode::ExitCode> {
     control_socket
         .set_read_timeout(Some(TUN_FD_SOCKET_TIMEOUT))
         .map_err(|err| {
@@ -215,21 +229,23 @@ fn setup_tun_fd_socket(control_socket: &UnixStream) -> Result<(), exitcode::Exit
     })?;
     let tun_fd_socket = tun_fd_socket?;
     socket::worker::set_tun_fd_socket(UnixStream::from(tun_fd_socket));
-    tracing::info!("TUN fd passing socket set up");
+    startup_event!(startup_log, info, "TUN fd passing socket set up");
     Ok(())
 }
 
 async fn daemon(args: cli::Cli) -> Result<(), exitcode::ExitCode> {
-    // Set up logging
-    setup_logging(args.log_file.as_deref());
-    tracing::info!(
+    let startup_log = args.startup_log;
+    setup_logging(args.log_file.as_deref(), startup_log);
+    startup_event!(
+        startup_log,
+        info,
         version = env!("CARGO_PKG_VERSION"),
         "starting {}",
         env!("CARGO_PKG_NAME")
     );
 
     // set up signal swallower
-    let cancel_signal_swallower = signal_swallower().await?;
+    let cancel_signal_swallower = signal_swallower(startup_log).await?;
 
     // claim the control socket root passed as stdin
     let control_socket = socket::worker::claim_stdin_socket().map_err(|err| {
@@ -239,14 +255,14 @@ async fn daemon(args: cli::Cli) -> Result<(), exitcode::ExitCode> {
 
     // receive the dedicated TUN-fd passing socket sent by root ahead of any
     // JSON traffic; must happen before the control socket is handed to tokio
-    setup_tun_fd_socket(&control_socket)?;
+    setup_tun_fd_socket(&control_socket, startup_log)?;
 
     // setup socket communication with root process
-    let (cancel_socket_reader, socket_receiver, writer_half) = incoming_socket(control_socket).await?;
+    let (cancel_socket_reader, socket_receiver, writer_half) = incoming_socket(control_socket, startup_log).await?;
     let writer = BufWriter::new(writer_half);
 
     // enter main loop
-    let mut state = State::new(writer);
+    let mut state = State::new(writer, startup_log);
     let res = state.daemon_loop(socket_receiver).await;
 
     // cancel running tasks and run teardown logic
@@ -254,6 +270,10 @@ async fn daemon(args: cli::Cli) -> Result<(), exitcode::ExitCode> {
     cancel_signal_swallower.cancel();
     cancel_socket_reader.cancel();
 
+    match res {
+        Ok(()) | Err(exitcode::OK) => {}
+        Err(code) => startup_event!(state.startup_log, warn, exit_code = code, "abnormal exit"),
+    }
     res
 }
 
@@ -300,20 +320,27 @@ async fn main_inner() {
     match daemon(args).await {
         Ok(_) => (),
         Err(exitcode::OK) => (),
-        Err(code) => {
-            tracing::warn!(exit_code = code, "abnormal exit");
-            process::exit(code);
-        }
+        Err(code) => process::exit(code),
     }
 }
 
-/// Root passes `<logs>/worker.log`; an unwritable log dir degrades to stdout, which root relays.
-fn setup_logging(log_file: Option<&std::path::Path>) {
+/// Root passes `<logs>/worker.log`; an unwritable log dir degrades to the inherited stdout.
+fn setup_logging(log_file: Option<&std::path::Path>, startup_log: StartupLog) {
     let Some(log_path) = log_file else {
         logging::setup_stdout();
         return;
     };
-    logging::setup_file_or_stdout(log_path, logging::make_rolling_fmt_layer(log_path));
+    let layer = logging::make_rolling_fmt_layer(log_path);
+    match (layer, startup_log) {
+        // The first attempt already printed the fallback notice.
+        (Err(error), StartupLog::QuietRetry) => {
+            logging::setup_stdout();
+            tracing::debug!(%error, log_file = %log_path.display(), "log file not writable, logging to stdout only");
+        }
+        (layer, _) => {
+            logging::setup_file_or_stdout(log_path, layer);
+        }
+    }
 }
 
 impl PendingStartup {
@@ -352,7 +379,7 @@ impl PendingStartup {
 }
 
 impl State {
-    pub fn new(root_socket_writer: BufWriter<WriteHalf<TokioUnixStream>>) -> Self {
+    pub fn new(root_socket_writer: BufWriter<WriteHalf<TokioUnixStream>>, startup_log: StartupLog) -> Self {
         let (lookup_sender, lookup_receiver) = mpsc::channel(8);
         Self {
             core_task: JoinSet::new(),
@@ -361,6 +388,7 @@ impl State {
             pending_startup: None,
             lookup_sender,
             lookup_receiver,
+            startup_log,
         }
     }
 
@@ -489,7 +517,12 @@ impl State {
                 let Some(pending) = self.pending_startup.take() else {
                     return IncomingResolution::SustainLoop;
                 };
-                tracing::info!(network = worker_params.network(), "blokli network");
+                startup_event!(
+                    self.startup_log,
+                    info,
+                    network = worker_params.network(),
+                    "blokli network"
+                );
                 self.start_core(
                     pending.config,
                     *worker_params,
@@ -512,7 +545,7 @@ impl State {
     ) -> IncomingResolution {
         // The per-network tree must exist before init writes the pass file into it.
         if let Err(err) = worker_params.ensure_dirs() {
-            tracing::error!(error = %err, network = worker_params.network(), "failed to create per-user state directories");
+            startup_event!(self.startup_log, error, error = %err, network = worker_params.network(), "failed to create per-user state directories");
             return IncomingResolution::Shutdown(exitcode::CANTCREAT);
         }
         let (sender, mut core_to_worker_receiver) = mpsc::channel(32);
@@ -542,6 +575,7 @@ impl State {
                         }
                     }
                 });
+                self.startup_log = StartupLog::Full;
                 tracing::info!("core logic initialized and started");
                 IncomingResolution::SustainLoop
             }
@@ -551,7 +585,7 @@ impl State {
             }
             // Identity trouble is an init failure root recovers from; anything else still takes it down.
             (Err(err @ core::Error::HoprParams(_)), _) => {
-                tracing::error!(error = %err, "failed to load or generate the HOPR identity");
+                startup_event!(self.startup_log, error, error = %err, "failed to load or generate the HOPR identity");
                 IncomingResolution::Shutdown(exitcode::CANTCREAT)
             }
             (Err(err), _) => {
@@ -565,7 +599,7 @@ impl State {
         &mut self,
         mut socket_receiver: mpsc::Receiver<RootToWorker>,
     ) -> Result<(), exitcode::ExitCode> {
-        tracing::info!("entering worker main loop");
+        startup_event!(self.startup_log, info, "entering worker main loop");
         let (worker_to_core_sender, worker_to_core_receiver) = mpsc::channel::<WorkerToCore>(32);
         let (core_to_worker_sender, mut core_to_worker_receiver) = mpsc::channel::<CoreToWorker>(32);
         let mut worker_to_core_receiver_wrapper = Some(worker_to_core_receiver);
@@ -693,7 +727,7 @@ mod tests {
     async fn disconnect_before_core_init_drops_the_target_and_the_pin() {
         let (root_end, _worker_end) = TokioUnixStream::pair().expect("socket pair");
         let (_, writer) = io::split(root_end);
-        let mut state = State::new(BufWriter::new(writer));
+        let mut state = State::new(BufWriter::new(writer), StartupLog::Full);
         let mut startup = pending(None);
         startup.target_dest_id = Some("exit-1".to_string());
         startup.spawn_params = worker_params::SpawnParams::new(
@@ -743,7 +777,7 @@ mod tests {
         root_socket.write_all(&[0]).unwrap();
         drop(root_socket);
 
-        assert!(setup_tun_fd_socket(&worker_socket).is_err());
+        assert!(setup_tun_fd_socket(&worker_socket, StartupLog::Full).is_err());
         assert_eq!(worker_socket.read_timeout().unwrap(), None);
     }
 }

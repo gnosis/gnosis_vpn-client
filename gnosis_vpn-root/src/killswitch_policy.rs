@@ -410,7 +410,10 @@ pub fn policy_after_spawn(policy: &ipc::Policy, secured: bool) -> ipc::Policy {
 }
 
 /// Clients repeat StartClient every few seconds while a permanent failure lasts; root already logged it once.
-pub fn startup_log(_policy: &ipc::Policy) -> StartupLog {
+pub fn startup_log(policy: &ipc::Policy) -> StartupLog {
+    if is_worker_failed(policy) {
+        return StartupLog::QuietRetry;
+    }
     StartupLog::Full
 }
 
