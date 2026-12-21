@@ -490,13 +490,11 @@ pub fn is_worker_failed(policy: &ipc::Policy) -> bool {
 }
 
 /// The failure stays in Status until the respawned worker arms the killswitch, so repeated StartClient attempts don't flip it.
-pub fn policy_after_spawn(policy: &ipc::Policy, secured: bool) -> ipc::Policy {
+pub fn block_on_spawn(policy: &ipc::Policy, secured: bool) -> Option<ipc::BlockReason> {
     if !secured || is_worker_failed(policy) {
-        return policy.clone();
+        return None;
     }
-    ipc::Policy::Blocked {
-        reason: ipc::BlockReason::Reconnecting,
-    }
+    Some(ipc::BlockReason::Reconnecting)
 }
 
 /// Clients repeat StartClient every few seconds while a permanent failure lasts; root already logged it once.
@@ -1139,7 +1137,7 @@ mod tests {
     // Clients repeat StartClient while the failure lasts; each attempt must not flip Status.
     #[test]
     fn a_respawn_keeps_a_permanent_worker_failure_in_status() {
-        assert_eq!(policy_after_spawn(&worker_failed(), true), worker_failed());
+        assert_eq!(block_on_spawn(&worker_failed(), true), None);
     }
 
     #[test]
@@ -1162,14 +1160,18 @@ mod tests {
         let reconnecting = ipc::Policy::Blocked {
             reason: ipc::BlockReason::Reconnecting,
         };
-        for policy in [ipc::Policy::Off, ipc::Policy::Connected, reconnecting.clone()] {
-            assert_eq!(policy_after_spawn(&policy, true), reconnecting, "{policy:?}");
+        for policy in [ipc::Policy::Off, ipc::Policy::Connected, reconnecting] {
+            assert_eq!(
+                block_on_spawn(&policy, true),
+                Some(ipc::BlockReason::Reconnecting),
+                "{policy:?}"
+            );
         }
     }
 
     #[test]
     fn a_respawn_of_an_unsecured_worker_keeps_the_policy() {
-        assert_eq!(policy_after_spawn(&ipc::Policy::Off, false), ipc::Policy::Off);
+        assert_eq!(block_on_spawn(&ipc::Policy::Off, false), None);
     }
 
     #[test]

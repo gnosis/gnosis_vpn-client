@@ -130,9 +130,9 @@ struct DaemonState {
     /// A backoff respawn is due; Disconnect and StopClient cancel it.
     respawn_pending: bool,
     respawn_channel: (mpsc::Sender<()>, mpsc::Receiver<()>),
-    /// Keeps the mark program attached for this root's lifetime.
+    /// `daemon` keeps the mark program attached for this root's lifetime.
     #[cfg(target_os = "linux")]
-    worker_cgroup: worker_cgroup::WorkerCgroup,
+    worker_cgroup_dir: PathBuf,
     /// The only gid pf passes; the installer picks it.
     #[cfg(target_os = "macos")]
     worker_gid: u32,
@@ -471,7 +471,13 @@ async fn keep_alive_timer(
                 Some(msg) = keep_alive_instruction_receiver.recv() => {
                     match msg {
                         KeepAliveInstruction::Ignite(duration) => {
-                            tracing::info!(?duration, "ignite keep alive timer");
+                            // Clients repeat StartClient while a worker failure lasts; only a new countdown is news.
+                            let is_repeat = (active || suspended) && duration == dur;
+                            if is_repeat {
+                                tracing::debug!(?duration, "ignite keep alive timer");
+                            } else {
+                                tracing::info!(?duration, "ignite keep alive timer");
+                            }
                             active = true;
                             suspended = false;
                             dur = duration;
@@ -679,7 +685,7 @@ async fn daemon(args: cli::Cli) -> Result<(), exitcode::ExitCode> {
         respawn_pending: false,
         respawn_channel: mpsc::channel(1),
         #[cfg(target_os = "linux")]
-        worker_cgroup,
+        worker_cgroup_dir: worker_cgroup.dir().to_path_buf(),
         #[cfg(target_os = "macos")]
         worker_gid,
     };
@@ -1299,7 +1305,7 @@ impl DaemonState {
                     }
                     self.worker_owner = Some(owner);
                     if let Err(reason) = self.setup_worker().await {
-                        self.worker_failed(ipc::WorkerFailure::StartFailed);
+                        self.worker_failed(ipc::WorkerFailure::StartFailed).await;
                         return Ok(Response::StartClient(ipc::StartClientResponse::SpawnFailed { reason }));
                     }
                     self.ignite_idle_countdown(keepalive).await;
@@ -1498,7 +1504,7 @@ impl DaemonState {
         }
     }
 
-    /// Closed rules that no worker asked for, so no holder: lockdown, or a block kept for a reconnect.
+    /// Closed rules that no worker asked for, so no holder; Status never says Blocked without them.
     async fn block(&mut self, reason: ipc::BlockReason) {
         if let Err(error) = self.send_policy(TunnelAccess::Closed).await {
             tracing::error!(%error, ?reason, "failed to apply the block");
@@ -1736,12 +1742,10 @@ impl DaemonState {
             }
             WorkerExitAction::RespawnAfterBackoff => {
                 answer_pending(&mut self.pending_responses, ServiceError::WorkerRestarting);
-                self.policy = ipc::Policy::Blocked {
-                    reason: ipc::BlockReason::Reconnecting,
-                };
+                self.block(ipc::BlockReason::Reconnecting).await;
                 self.schedule_respawn();
             }
-            WorkerExitAction::StayBlocked { cause } => self.worker_failed(cause),
+            WorkerExitAction::StayBlocked { cause } => self.worker_failed(cause).await,
             // Handled above: root exits with its worker.
             WorkerExitAction::ExitService => {}
         }
@@ -1754,7 +1758,7 @@ impl DaemonState {
             Ok(()) => self.restart_idle_countdown().await,
             Err(reason) => {
                 tracing::error!(%reason, "respawning the worker failed");
-                self.worker_failed(ipc::WorkerFailure::StartFailed);
+                self.worker_failed(ipc::WorkerFailure::StartFailed).await;
             }
         }
     }
@@ -1770,14 +1774,12 @@ impl DaemonState {
             return;
         }
         tracing::info!("new connect after a permanent worker failure - respawning the worker");
-        self.policy = ipc::Policy::Blocked {
-            reason: ipc::BlockReason::Reconnecting,
-        };
+        self.block(ipc::BlockReason::Reconnecting).await;
         self.respawn_or_forget().await;
     }
 
     /// Secured: stay blocked with owner and target until a StartClient or Connect respawns it. Otherwise the owner goes.
-    fn worker_failed(&mut self, cause: ipc::WorkerFailure) {
+    async fn worker_failed(&mut self, cause: ipc::WorkerFailure) {
         if self.persisted.secured.is_none() {
             self.forget_owner();
             return;
@@ -1787,9 +1789,7 @@ impl DaemonState {
         } else {
             tracing::error!(?cause, "worker cannot run - staying blocked with its target");
         }
-        self.policy = ipc::Policy::Blocked {
-            reason: ipc::BlockReason::WorkerFailed { cause },
-        };
+        self.block(ipc::BlockReason::WorkerFailed { cause }).await;
         answer_pending(&mut self.pending_responses, ServiceError::WorkerOffline);
     }
 
@@ -1862,7 +1862,7 @@ impl DaemonState {
             }
             Err(error) => {
                 tracing::error!(%error, uid = secured.owner_uid, "cannot resume the worker for its owner");
-                self.worker_failed(ipc::WorkerFailure::StartFailed);
+                self.worker_failed(ipc::WorkerFailure::StartFailed).await;
             }
         }
     }
@@ -1969,7 +1969,7 @@ impl DaemonState {
         let pid = child
             .id()
             .ok_or_else(|| "worker exited before joining its cgroup".to_string())?;
-        self.worker_cgroup.adopt(pid).map_err(|error| error.to_string())
+        worker_cgroup::adopt(&self.worker_cgroup_dir, pid).map_err(|error| error.to_string())
     }
 
     async fn setup_worker(&mut self) -> Result<(), String> {
@@ -2146,7 +2146,9 @@ impl DaemonState {
             _child_tun_socket: child_tun_socket,
             kill,
         });
-        self.policy = killswitch_policy::policy_after_spawn(&self.policy, self.persisted.secured.is_some());
+        if let Some(reason) = killswitch_policy::block_on_spawn(&self.policy, self.persisted.secured.is_some()) {
+            self.block(reason).await;
+        }
         Ok(())
     }
 
@@ -2455,6 +2457,164 @@ mod tests {
             gate(Some(ALICE), &start_client(), 0),
             Some(ServiceError::RootCannotOwnWorker)
         );
+    }
+
+    /// Root as `daemon` builds it, with a routing actor that applies nothing and reports each policy it was sent.
+    fn daemon_state(state_dir: &Path) -> (DaemonState, mpsc::UnboundedReceiver<TunnelAccess>) {
+        use clap::Parser;
+        let cli =
+            cli::Cli::try_parse_from(["gnosis_vpn-root", "--hopr-blokli-url", "http://127.0.0.1:1"]).expect("cli");
+        let (routing_actor_sender, mut routing_actor) = mpsc::channel(32);
+        let (applied_tx, applied_rx) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Some(msg) = routing_actor.recv().await {
+                match msg {
+                    routing_actor::Msg::ApplyPolicy { tunnel, reply, .. } => {
+                        let _ = applied_tx.send(tunnel);
+                        let _ = reply.send(Ok(()));
+                    }
+                    routing_actor::Msg::TeardownRouting { reply } => {
+                        let _ = reply.send(());
+                    }
+                    _ => {}
+                }
+            }
+        });
+        let state = DaemonState {
+            cli,
+            worker_binary: PathBuf::from("/nonexistent/gnosis_vpn-worker"),
+            worker_owner: None,
+            killswitch_holder: None,
+            killswitch_armed: false,
+            wan_dns: Vec::new(),
+            config: config::parse("version = 7").expect("minimal config"),
+            mode: ipc::Mode::Normal,
+            config_path: PathBuf::from("/nonexistent/config.toml"),
+            incoming_worker_channel: mpsc::channel(32),
+            pending_response_counter: 0,
+            pending_responses: HashMap::new(),
+            ping_tasks: JoinSet::new(),
+            reload_handle: None,
+            shutdown_ongoing: Shutdown::None,
+            target_dest_id: None,
+            worker_mode: None,
+            probe_held: false,
+            countdown_suspended: false,
+            worker_child: None,
+            worker_exit_channel: mpsc::channel(1),
+            keep_alive_instruction_sender: mpsc::channel(32).0,
+            routing_actor_sender,
+            traffic: traffic::TrafficService::new(),
+            persisted: PersistedKillswitch::default(),
+            state_dir: state_dir.to_path_buf(),
+            policy: ipc::Policy::Off,
+            stop_outcome: None,
+            respawn_backoff: killswitch_policy::respawn_backoff(),
+            respawn_pending: false,
+            respawn_channel: mpsc::channel(1),
+            #[cfg(target_os = "linux")]
+            worker_cgroup_dir: state_dir.join("worker"),
+            #[cfg(target_os = "macos")]
+            worker_gid: 0,
+        };
+        (state, applied_rx)
+    }
+
+    /// A Connect was accepted while the killswitch was Off; the worker dies before it arms anything.
+    fn accepted_connect_without_rules(state: &mut DaemonState) {
+        state.persisted.secured = Some(Secured {
+            owner_uid: ALICE,
+            target: ipc::DestinationId::from("exit-a".to_string()),
+            mode: ipc::Mode::Normal,
+        });
+        state.policy = ipc::Policy::Connecting;
+    }
+
+    fn last_applied(applied: &mut mpsc::UnboundedReceiver<TunnelAccess>) -> Option<TunnelAccess> {
+        let mut last = None;
+        while let Ok(tunnel) = applied.try_recv() {
+            last = Some(tunnel);
+        }
+        last
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn every_blocked_status_after_a_worker_exit_has_closed_rules_behind_it() -> anyhow::Result<()> {
+        use std::os::unix::process::ExitStatusExt;
+        let killed = process::ExitStatus::from_raw(libc::SIGKILL);
+        let permanent = process::ExitStatus::from_raw(exitcode::CONFIG << 8);
+
+        for status in [killed, permanent] {
+            let dir = tempfile::tempdir()?;
+            let (mut state, mut applied) = daemon_state(dir.path());
+            accepted_connect_without_rules(&mut state);
+
+            let _ = state.incoming_worker_exit(status).await;
+
+            assert!(
+                matches!(state.policy, ipc::Policy::Blocked { .. }),
+                "{status}: {:?}",
+                state.policy
+            );
+            assert_eq!(last_applied(&mut applied), Some(TunnelAccess::Closed), "{status}");
+        }
+        Ok(())
+    }
+
+    /// INFO lines this thread logs while the guard lives.
+    #[derive(Clone, Default)]
+    struct InfoLines(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for InfoLines {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("lock").extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl InfoLines {
+        fn capture(&self) -> tracing::subscriber::DefaultGuard {
+            let subscriber = tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::INFO)
+                .with_ansi(false)
+                .with_writer({
+                    let lines = self.clone();
+                    move || lines.clone()
+                })
+                .finish();
+            tracing::subscriber::set_default(subscriber)
+        }
+
+        fn count(&self, message: &str) -> usize {
+            let text = String::from_utf8(self.0.lock().expect("lock").clone()).expect("utf8");
+            text.lines().filter(|line| line.contains(message)).count()
+        }
+    }
+
+    // Clients repeat StartClient every few seconds while a permanent failure lasts; the target holds the countdown.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_repeated_ignite_with_the_same_duration_logs_once() {
+        let lines = InfoLines::default();
+        let _guard = lines.capture();
+        let (sender, receiver) = mpsc::channel(32);
+        let (cancel, _expired) = keep_alive_timer(receiver).await.expect("timer");
+        let duration = Duration::from_secs(14400);
+
+        for _ in 0..3 {
+            sender.send(KeepAliveInstruction::Ignite(duration)).await.expect("send");
+            sender.send(KeepAliveInstruction::Suspend).await.expect("send");
+        }
+        while sender.capacity() < sender.max_capacity() {
+            tokio::task::yield_now().await;
+        }
+        tokio::task::yield_now().await;
+        cancel.cancel();
+
+        assert_eq!(lines.count("ignite keep alive timer"), 1);
     }
 
     #[test]
