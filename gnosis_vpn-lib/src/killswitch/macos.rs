@@ -1,4 +1,4 @@
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv6Addr};
 
 use ipnetwork::{IpNetwork, Ipv6Network};
 
@@ -277,7 +277,7 @@ fn loopback_rules() -> Result<Vec<pfctl::FilterRule>, Error> {
 fn dhcp_rules() -> Result<Vec<pfctl::FilterRule>, Error> {
     let mut rules = vec![];
 
-    // DHCPv4 out: src port 68 → 255.255.255.255:67
+    // DHCPv4 out: src port 68 → any :67; a renew goes unicast to the server, and port 68 needs root.
     rules.push(
         pfctl::FilterRuleBuilder::default()
             .action(FilterRuleAction::Pass)
@@ -286,10 +286,7 @@ fn dhcp_rules() -> Result<Vec<pfctl::FilterRule>, Error> {
             .proto(pfctl::Proto::Udp)
             .direction(pfctl::Direction::Out)
             .from(pfctl::Port::from(DHCPV4_CLIENT_PORT))
-            .to(pfctl::Endpoint::new(
-                Ipv4Addr::BROADCAST,
-                pfctl::Port::from(DHCPV4_SERVER_PORT),
-            ))
+            .to(pfctl::Port::from(DHCPV4_SERVER_PORT))
             .build()?,
     );
     // DHCPv4 in: src port 67 → dst port 68
