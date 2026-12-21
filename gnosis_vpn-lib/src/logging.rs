@@ -1,6 +1,7 @@
 use thiserror::Error;
-use tracing::Subscriber;
+use tracing::{Metadata, Subscriber};
 use tracing_appender::rolling::{RollingFileAppender, Rotation};
+use tracing_subscriber::filter::{FilterFn, LevelFilter, filter_fn};
 use tracing_subscriber::fmt::writer::BoxMakeWriter;
 use tracing_subscriber::{EnvFilter, Layer, fmt, prelude::*, reload};
 
@@ -17,6 +18,8 @@ pub type FileFmtLayer =
 pub type LogReloadHandle = reload::Handle<FileFmtLayer, tracing_subscriber::Registry>;
 
 const DEFAULT_LOG_FILTER: &str = "info";
+/// hoprnet logs a SURB round-trip summary here at INFO on every one-second flush while traffic flows.
+const SURB_TELEMETRY_TARGET: &str = "hopr_transport::protocol::surb_telemetry";
 pub const ENV_VAR_LOG_FILE: &str = "GNOSISVPN_LOG_FILE";
 pub const ENV_VAR_STARTUP_LOG: &str = "GNOSISVPN_STARTUP_LOG";
 
@@ -126,11 +129,28 @@ fn rust_log() -> Option<String> {
     std::env::var(EnvFilter::DEFAULT_ENV).ok()
 }
 
-/// `RUST_LOG`, or `info` when it is unset or invalid.
+/// `RUST_LOG`, or `info` when it is unset or invalid, without hoprnet's SURB flush tick unless `RUST_LOG` names its module.
 fn log_filter<S: Subscriber>(rust_log: Option<&str>) -> impl Layer<S> {
-    rust_log
+    let env_filter = rust_log
         .and_then(|directives| EnvFilter::try_new(directives).ok())
-        .unwrap_or_else(|| EnvFilter::new(DEFAULT_LOG_FILTER))
+        .unwrap_or_else(|| EnvFilter::new(DEFAULT_LOG_FILTER));
+    let user_asked_for_surb_telemetry = rust_log.is_some_and(names_surb_telemetry);
+    let tick_filter = (!user_asked_for_surb_telemetry).then(surb_flush_tick_filter);
+    env_filter.and_then(tick_filter)
+}
+
+/// Like `EnvFilter`, a directive's target matches every target it is a prefix of.
+fn names_surb_telemetry(directives: &str) -> bool {
+    directives.split(',').any(|directive| {
+        let target = directive.split(['=', '[']).next().unwrap_or_default().trim();
+        let is_bare_level = target.parse::<LevelFilter>().is_ok();
+        !target.is_empty() && !is_bare_level && SURB_TELEMETRY_TARGET.starts_with(target)
+    })
+}
+
+fn surb_flush_tick_filter() -> FilterFn<fn(&Metadata<'_>) -> bool> {
+    // The tick is the module's only event with `legs`; its relayer verdicts are state changes and stay.
+    filter_fn(|metadata| !(metadata.target() == SURB_TELEMETRY_TARGET && metadata.fields().field("legs").is_some()))
 }
 
 #[cfg(test)]
@@ -179,8 +199,6 @@ mod tests {
         }
     }
 
-    const SURB_TELEMETRY: &str = "hopr_transport::protocol::surb_telemetry";
-
     /// What the filter for `rust_log` lets through of hoprnet's flush tick and a relayer verdict, mirroring their call sites.
     fn surb_telemetry_lines(rust_log: Option<&str>) -> String {
         let captured = Captured::default();
@@ -192,8 +210,8 @@ mod tests {
             .with(fmt::layer().with_writer(writer).with_ansi(false))
             .with(log_filter(rust_log));
         tracing::subscriber::with_default(subscriber, || {
-            tracing::info!(target: SURB_TELEMETRY, legs = 2, expected = 4, observed = 4, "surb round-trip flush tick");
-            tracing::info!(target: SURB_TELEMETRY, relayer = "r1", "relayer judged dead");
+            tracing::info!(target: SURB_TELEMETRY_TARGET, legs = 2, expected = 4, observed = 4, "surb round-trip flush tick");
+            tracing::info!(target: SURB_TELEMETRY_TARGET, relayer = "r1", "relayer judged dead");
         });
         String::from_utf8(captured.0.lock().expect("lock").clone()).expect("utf8")
     }
