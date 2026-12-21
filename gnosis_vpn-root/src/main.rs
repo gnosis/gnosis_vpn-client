@@ -32,7 +32,8 @@ use gnosis_vpn_lib::worker::{self, WorkerOwner};
 use gnosis_vpn_lib::{dirs, hopr, logging, ping, socket};
 
 use killswitch_policy::{
-    Markers, PersistedKillswitch, Secured, StartupPlan, StopOutcome, StopSignal, SystemState, WorkerExitAction,
+    Markers, PersistedKillswitch, Secured, StartupFirewall, StartupPlan, StopOutcome, StopSignal, SystemState,
+    WorkerExitAction,
 };
 use routing_actor::ExitFirewall;
 
@@ -538,9 +539,6 @@ async fn daemon(args: cli::Cli) -> Result<(), exitcode::ExitCode> {
         }
     })?;
 
-    let network_info = network_info::NetworkInfo::gather().await;
-    tracing::info!(%network_info, "host network info");
-
     // Markers describe the previous stop only.
     let state_dir = killswitch_policy::state_dir();
     killswitch_policy::consume_markers_at(&state_dir);
@@ -550,14 +548,25 @@ async fn daemon(args: cli::Cli) -> Result<(), exitcode::ExitCode> {
     }
     let startup_plan = killswitch_policy::startup_plan(&loaded);
     let persisted = loaded.ok().flatten().unwrap_or_default();
-    let leftover_killswitch = match startup_plan {
-        StartupPlan::Reset => routing::sweep::LeftoverKillswitch::Reset,
-        StartupPlan::Block { .. } => routing::sweep::LeftoverKillswitch::Keep,
+    let startup_firewall = killswitch_policy::startup_firewall(&startup_plan);
+    let leftover_killswitch = match startup_firewall {
+        StartupFirewall::Reset => routing::sweep::LeftoverKillswitch::Reset,
+        StartupFirewall::BlockFirst => routing::sweep::LeftoverKillswitch::Keep,
     };
 
     // Sweep persistent tunnel side effects left behind if a previous root exited
     // without tearing down its tunnel.
-    let kept_recovery_state = routing::sweep::startup_sweep(leftover_killswitch).await;
+    let mut recovery_state = routing::sweep::startup_sweep(leftover_killswitch).await;
+    if startup_firewall == StartupFirewall::BlockFirst {
+        // The config is not read yet; the startup plan applies its LAN setting once it is.
+        recovery_state = block_now(recovery_state, true).unwrap_or_else(|error| {
+            tracing::error!(%error, "failed to apply the startup block ahead of the config");
+            recovery_state
+        });
+    }
+
+    let network_info = network_info::NetworkInfo::gather().await;
+    tracing::info!(%network_info, "host network info");
 
     // Before blokli, whose startup query honors the configured request timeout.
     let config_path = match args.config_path.canonicalize() {
@@ -594,7 +603,7 @@ async fn daemon(args: cli::Cli) -> Result<(), exitcode::ExitCode> {
 
     let cancel_routing_actor = CancellationToken::new();
     let (routing_actor_sender, routing_actor_handle) =
-        routing_actor::start(cancel_routing_actor.clone(), reconnect_tx, kept_recovery_state).map_err(|error| {
+        routing_actor::start(cancel_routing_actor.clone(), reconnect_tx, recovery_state).map_err(|error| {
             tracing::error!(?error, "failed to initialize firewall");
             exitcode::UNAVAILABLE
         })?;
@@ -886,22 +895,31 @@ async fn early_boot_block(config_path: &Path) -> Result<(), exitcode::ExitCode> 
             true
         }
     };
-    let mut firewall = gnosis_vpn_lib::killswitch::Firewall::new().map_err(|error| {
-        tracing::error!(%error, "failed to open the firewall for the early-boot block");
+    block_now(None, lan_lockdown).map_err(|error| {
+        tracing::error!(%error, "failed to apply the early-boot block");
         exitcode::OSERR
     })?;
-    match firewall.capture_recovery_state() {
-        Ok(recovery_state) => routing::sweep::record_killswitch(recovery_state),
-        Err(error) => tracing::warn!(%error, "failed to capture firewall recovery state"),
-    }
-    firewall
-        .apply_policy(&TunnelAccess::Closed, &[], lan_lockdown)
-        .map_err(|error| {
-            tracing::error!(%error, "failed to apply the early-boot block");
-            exitcode::OSERR
-        })?;
     tracing::info!(lan_lockdown, "applied the early-boot block");
     Ok(())
+}
+
+/// Blocked with no exemptions; returns the recovery state to hand on, adopting a kept one first so PF's original bit survives.
+fn block_now(
+    kept_recovery_state: Option<bool>,
+    lan_lockdown: bool,
+) -> Result<Option<bool>, gnosis_vpn_lib::killswitch::Error> {
+    let mut firewall = gnosis_vpn_lib::killswitch::Firewall::new()?;
+    firewall.adopt_recovery_state(kept_recovery_state);
+    let recovery_state = match firewall.capture_recovery_state() {
+        Ok(recovery_state) => recovery_state,
+        Err(error) => {
+            tracing::warn!(%error, "failed to capture firewall recovery state");
+            kept_recovery_state
+        }
+    };
+    routing::sweep::record_killswitch(recovery_state);
+    firewall.apply_policy(&TunnelAccess::Closed, &[], lan_lockdown)?;
+    Ok(recovery_state)
 }
 
 impl DaemonState {
@@ -1676,7 +1694,7 @@ impl DaemonState {
         }
     }
 
-    /// Blocked first, then the persisted owner's worker reconnects to its target.
+    /// Blocked again through the routing actor with the configured LAN setting, then the persisted owner's worker reconnects to its target.
     async fn apply_startup_plan(&mut self, plan: StartupPlan) {
         let StartupPlan::Block { reason, resume } = plan else {
             return;

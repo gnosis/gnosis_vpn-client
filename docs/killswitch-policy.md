@@ -159,12 +159,14 @@ the table otherwise.
 2. Secured, lockdown or unreadable: keep the firewall the previous root left. Otherwise reset it.
 3. Sweep routing leftovers (bypass routes, blackholes, DNS). They belong to a dead tunnel; the
    reconnect rebuilds them.
-4. Read the config, open the socket, start the routing actor.
-5. Secured, lockdown or unreadable: apply Blocked.
-6. Secured: restore owner, mode and target, then spawn the owner's worker, which reconnects to the
+4. Secured, lockdown or unreadable: apply Blocked at once, LAN included. Blocked needs only the
+   state file and the firewall, no config and no network interface.
+5. Read the config, open the socket, start the routing actor.
+6. Secured, lockdown or unreadable: apply Blocked again with the configured LAN rules.
+7. Secured: restore owner, mode and target, then spawn the owner's worker, which reconnects to the
    target.
 
-The worker dies with root on both OSes, so step 6 runs after every root crash.
+The worker dies with root on both OSes, so step 7 runs after every root crash.
 
 ## Worker exits
 
@@ -208,7 +210,8 @@ network comes up.
   otherwise it touches nothing, so users who never connected see no boot-time block. The LAN rules
   follow the config's `lan_lockdown`; an unreadable config blocks the LAN too.
 - **macOS:** launchd has no equivalent of `network-pre.target`. The firewall a previous root left
-  stays across a service restart; after a reboot, Blocked comes up with root's startup.
+  stays across a service restart; after a reboot, root applies Blocked as the first step of its
+  startup.
 
 ## IPC and Status
 

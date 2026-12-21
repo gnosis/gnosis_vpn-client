@@ -311,14 +311,14 @@ pub fn startup_plan(persisted: &Result<Option<PersistedKillswitch>, StateError>)
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StartupFirewall {
     Reset,
-    KeepLeftover,
+    /// After a reboot on macOS no firewall is left, so traffic flows until root blocks.
     BlockFirst,
 }
 
 pub fn startup_firewall(plan: &StartupPlan) -> StartupFirewall {
     match plan {
         StartupPlan::Reset => StartupFirewall::Reset,
-        StartupPlan::Block { .. } => StartupFirewall::KeepLeftover,
+        StartupPlan::Block { .. } => StartupFirewall::BlockFirst,
     }
 }
 
@@ -740,7 +740,6 @@ mod tests {
         );
     }
 
-    // After a reboot on macOS no firewall is left, so traffic flows until root blocks.
     #[test]
     fn a_start_that_keeps_the_block_applies_it_before_the_config_is_read() {
         let unreadable = Err(StateError::Untrusted {
