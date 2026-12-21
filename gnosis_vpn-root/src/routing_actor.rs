@@ -14,7 +14,7 @@ use std::time::Duration;
 use std::time::Instant;
 
 use gnosis_vpn_lib::foreign_vpn;
-use gnosis_vpn_lib::killswitch::{self, Firewall, Tailnet, TunnelAccess};
+use gnosis_vpn_lib::killswitch::{self, Firewall, PfWasEnabled, Tailnet, TunnelAccess};
 use gnosis_vpn_lib::shell_command_ext::Logs;
 use gnosis_vpn_lib::wireguard;
 use tokio::sync::{mpsc, oneshot};
@@ -75,6 +75,7 @@ pub enum Msg {
     },
 }
 
+/// A killswitch that outlives a root: kept for the next one, or reset by name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExitFirewall {
     Keep,
@@ -156,7 +157,7 @@ fn can_reuse(last_setup: Option<&SetupRequest>, request: &SetupRequest, wan_chan
 
 impl Actor {
     fn new(
-        kept_recovery_state: Option<bool>,
+        kept_recovery_state: Option<PfWasEnabled>,
         lan_lockdown: bool,
         allow_tailnet: bool,
         network_change_tx: mpsc::UnboundedSender<NetworkChange>,
@@ -644,7 +645,7 @@ impl Actor {
 pub fn start(
     cancel: CancellationToken,
     network_change_tx: mpsc::UnboundedSender<NetworkChange>,
-    kept_recovery_state: Option<bool>,
+    kept_recovery_state: Option<PfWasEnabled>,
     lan_lockdown: bool,
     allow_tailnet: bool,
     #[cfg(target_os = "macos")] worker_gid: u32,

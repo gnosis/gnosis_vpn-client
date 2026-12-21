@@ -398,7 +398,6 @@ impl Display for WorkerFailure {
                 write!(f, "Gnosis VPN rejected its configuration (exit code {exit_code})")
             }
             WorkerFailure::StartFailed => f.write_str("the service could not start Gnosis VPN for you"),
-            WorkerFailure::Other { exit_code } => write!(f, "Gnosis VPN stopped with exit code {exit_code}"),
         }
     }
 }
