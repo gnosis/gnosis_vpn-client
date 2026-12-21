@@ -48,7 +48,7 @@ pub struct Secured {
     pub mode: ipc::Mode,
 }
 
-/// Persisted for C3 and C4; C1 changes none of them.
+/// User settings that shape the block; persisted with the secured target.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KillswitchSettings {
     pub lockdown: bool,
