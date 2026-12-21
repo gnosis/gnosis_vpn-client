@@ -108,6 +108,8 @@ struct DaemonState {
     // root process will keep track of worker requests and map their responses
     // so that the requesting stream on the socket receives it's answer
     pending_response_counter: u64,
+    /// The last command id issued before the latest lift; a Connect accepted up to it was withdrawn.
+    lifted_through_id: u64,
     pending_responses: HashMap<u64, oneshot::Sender<Reply>>,
     // keepalive instructions from service to timer loop
     keep_alive_instruction_sender: mpsc::Sender<KeepAliveInstruction>,
@@ -624,6 +626,7 @@ async fn daemon(args: cli::Cli) -> Result<(), exitcode::ExitCode> {
         config_path,
         incoming_worker_channel: mpsc::channel(32),
         pending_response_counter: 0,
+        lifted_through_id: 0,
         pending_responses: HashMap::new(),
         ping_tasks: JoinSet::new(),
         reload_handle,
@@ -1351,7 +1354,10 @@ impl DaemonState {
             status.killswitch.policy = self.policy.clone();
         }
         // Only an accepted connect sets the target, and as the connect id, not the typed token.
-        if let Response::Connect(
+        let issued_before_lift = id <= self.lifted_through_id;
+        if issued_before_lift && matches!(resp, Response::Connect(_)) {
+            tracing::debug!(id, "ignoring a connect reply the user withdrew");
+        } else if let Response::Connect(
             ipc::ConnectResponse::Connecting { destination }
             | ipc::ConnectResponse::WaitingToConnect { destination, .. }
             | ipc::ConnectResponse::AlreadyConnected { destination },
@@ -1438,6 +1444,7 @@ impl DaemonState {
 
     /// Lifting: what Disconnect and StopClient do, and what a lifting service stop persists.
     async fn disable_killswitch(&mut self) {
+        self.lifted_through_id = self.pending_response_counter;
         self.killswitch_holder = None;
         self.policy = ipc::Policy::Off;
         self.respawn_at = None;
@@ -2315,6 +2322,7 @@ mod tests {
             config_path: PathBuf::from("/nonexistent/config.toml"),
             incoming_worker_channel: mpsc::channel(32),
             pending_response_counter: 0,
+            lifted_through_id: 0,
             pending_responses: HashMap::new(),
             ping_tasks: JoinSet::new(),
             reload_handle: None,
