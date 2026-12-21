@@ -610,11 +610,16 @@ async fn daemon(args: cli::Cli) -> Result<(), exitcode::ExitCode> {
     let (reconnect_tx, reconnect_rx) = mpsc::channel(1);
 
     let cancel_routing_actor = CancellationToken::new();
-    let (routing_actor_sender, routing_actor_handle) =
-        routing_actor::start(cancel_routing_actor.clone(), reconnect_tx, recovery_state).map_err(|error| {
-            tracing::error!(?error, "failed to initialize firewall");
-            exitcode::UNAVAILABLE
-        })?;
+    let (routing_actor_sender, routing_actor_handle) = routing_actor::start(
+        cancel_routing_actor.clone(),
+        reconnect_tx,
+        recovery_state,
+        leftover_killswitch,
+    )
+    .map_err(|error| {
+        tracing::error!(?error, "failed to initialize firewall");
+        exitcode::UNAVAILABLE
+    })?;
 
     let mut state = DaemonState {
         cli: args,
@@ -918,6 +923,8 @@ fn block_now(
 ) -> Result<Option<PfWasEnabled>, gnosis_vpn_lib::killswitch::Error> {
     let mut firewall = gnosis_vpn_lib::killswitch::Firewall::new()?;
     firewall.adopt_recovery_state(kept_recovery_state);
+    // A failed block must leave the kept or early-boot table that blocks the host until now.
+    firewall.adopt_kept_policy();
     let recovery_state = match firewall.capture_recovery_state() {
         Ok(recovery_state) => recovery_state,
         Err(error) => {

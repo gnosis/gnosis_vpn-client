@@ -131,9 +131,12 @@ fn can_reuse(last_setup: Option<&SetupRequest>, request: &SetupRequest, wan_chan
 }
 
 impl Actor {
-    fn new(kept_recovery_state: Option<PfWasEnabled>) -> Result<Self, String> {
+    fn new(kept_recovery_state: Option<PfWasEnabled>, leftover: ExitFirewall) -> Result<Self, String> {
         let mut firewall = Firewall::new().map_err(|e| e.to_string())?;
         firewall.adopt_recovery_state(kept_recovery_state);
+        if leftover == ExitFirewall::Keep {
+            firewall.adopt_kept_policy();
+        }
         Ok(Actor {
             firewall,
             router: None,
@@ -485,8 +488,9 @@ pub fn start(
     cancel: CancellationToken,
     reconnect_tx: mpsc::Sender<()>,
     kept_recovery_state: Option<PfWasEnabled>,
+    leftover: ExitFirewall,
 ) -> Result<(mpsc::Sender<Msg>, tokio::task::JoinHandle<()>), String> {
-    let actor = Actor::new(kept_recovery_state)?;
+    let actor = Actor::new(kept_recovery_state, leftover)?;
     let (sender, receiver) = mpsc::channel(32);
     let handle = tokio::spawn(run(actor, receiver, cancel, reconnect_tx));
     Ok((sender, handle))
@@ -681,7 +685,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn a_queued_stop_decides_the_exit_firewall_even_when_cancelled() {
         for _ in 0..64 {
-            let mut actor = Actor::new(None).expect("actor");
+            let mut actor = Actor::new(None, ExitFirewall::Reset).expect("actor");
             let (sender, receiver) = mpsc::channel(1);
             let (reconnect_tx, _reconnect_rx) = mpsc::channel(1);
             let cancel = CancellationToken::new();
