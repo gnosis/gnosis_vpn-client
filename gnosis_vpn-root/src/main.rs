@@ -1242,7 +1242,7 @@ impl DaemonState {
                     }
                     self.worker_owner = Some(owner);
                     if let Err(reason) = self.setup_worker().await {
-                        self.worker_failed(ipc::WorkerFailure::StartFailed);
+                        self.worker_failed(ipc::WorkerFailure::StartFailed).await;
                         return Ok(Response::StartClient(ipc::StartClientResponse::SpawnFailed { reason }));
                     }
                     self.ignite_idle_countdown(keepalive).await;
@@ -1381,8 +1381,7 @@ impl DaemonState {
         Ok(())
     }
 
-    async fn apply_killswitch(&mut self, tunnel: TunnelAccess, ips: Vec<IpAddr>) -> Result<(), String> {
-        let tunnel_policy = tunnel.clone();
+    async fn send_policy(&self, tunnel: TunnelAccess, ips: Vec<IpAddr>) -> Result<(), String> {
         let (reply_tx, reply_rx) = oneshot::channel();
         let _ = self
             .routing_actor_sender
@@ -1393,10 +1392,16 @@ impl DaemonState {
                 reply: reply_tx,
             })
             .await;
-        let res = match reply_rx.await {
+        match reply_rx.await {
             Ok(res) => res,
             Err(_) => Err("killswitch actor dropped reply channel".to_string()),
-        };
+        }
+    }
+
+    /// What the worker's tunnel steps arm; the owner becomes the holder.
+    async fn apply_killswitch(&mut self, tunnel: TunnelAccess, ips: Vec<IpAddr>) -> Result<(), String> {
+        let tunnel_policy = tunnel.clone();
+        let res = self.send_policy(tunnel, ips).await;
         if res.is_ok() {
             if killswitch_policy::is_worker_failed(&self.policy) {
                 tracing::info!(failed = ?self.policy, "worker recovered from its permanent failure");
@@ -1412,6 +1417,15 @@ impl DaemonState {
             self.respawn_backoff = killswitch_policy::respawn_backoff();
         }
         res
+    }
+
+    /// Closed rules that no worker asked for, so no holder; Status never says Blocked without them.
+    async fn block(&mut self, reason: ipc::BlockReason) {
+        if let Err(error) = self.send_policy(TunnelAccess::Closed, Vec::new()).await {
+            tracing::error!(%error, ?reason, "failed to apply the block");
+        }
+        self.killswitch_armed = true;
+        self.policy = ipc::Policy::Blocked { reason };
     }
 
     /// Lifting: what Disconnect and StopClient do, and what a lifting service stop persists.
@@ -1596,12 +1610,10 @@ impl DaemonState {
             }
             WorkerExitAction::RespawnAfterBackoff => {
                 answer_pending(&mut self.pending_responses, ServiceError::WorkerRestarting);
-                self.policy = ipc::Policy::Blocked {
-                    reason: ipc::BlockReason::Reconnecting,
-                };
+                self.block(ipc::BlockReason::Reconnecting).await;
                 self.schedule_respawn();
             }
-            WorkerExitAction::StayBlocked { cause } => self.worker_failed(cause),
+            WorkerExitAction::StayBlocked { cause } => self.worker_failed(cause).await,
             // Handled above: root exits with its worker.
             WorkerExitAction::ExitService => {}
         }
@@ -1614,7 +1626,7 @@ impl DaemonState {
             Ok(()) => self.restart_idle_countdown().await,
             Err(reason) => {
                 tracing::error!(%reason, "respawning the worker failed");
-                self.worker_failed(ipc::WorkerFailure::StartFailed);
+                self.worker_failed(ipc::WorkerFailure::StartFailed).await;
             }
         }
     }
@@ -1630,14 +1642,12 @@ impl DaemonState {
             return;
         }
         tracing::info!("new connect after a permanent worker failure - respawning the worker");
-        self.policy = ipc::Policy::Blocked {
-            reason: ipc::BlockReason::Reconnecting,
-        };
+        self.block(ipc::BlockReason::Reconnecting).await;
         self.respawn_or_forget().await;
     }
 
     /// Secured: stay blocked with owner and target until a StartClient or Connect respawns it. Otherwise the owner goes.
-    fn worker_failed(&mut self, cause: ipc::WorkerFailure) {
+    async fn worker_failed(&mut self, cause: ipc::WorkerFailure) {
         if self.persisted.secured.is_none() {
             self.forget_owner();
             return;
@@ -1647,9 +1657,7 @@ impl DaemonState {
         } else {
             tracing::error!(?cause, "worker cannot run - staying blocked with its target");
         }
-        self.policy = ipc::Policy::Blocked {
-            reason: ipc::BlockReason::WorkerFailed { cause },
-        };
+        self.block(ipc::BlockReason::WorkerFailed { cause }).await;
         answer_pending(&mut self.pending_responses, ServiceError::WorkerOffline);
     }
 
@@ -1707,11 +1715,7 @@ impl DaemonState {
             resume = resume.is_some(),
             "keeping the killswitch from the previous run"
         );
-        if let Err(error) = self.apply_killswitch(TunnelAccess::Closed, Vec::new()).await {
-            tracing::error!(%error, "failed to apply the startup block");
-        }
-        self.killswitch_armed = true;
-        self.policy = ipc::Policy::Blocked { reason };
+        self.block(reason).await;
         let Some(secured) = resume else {
             return;
         };
@@ -1726,7 +1730,7 @@ impl DaemonState {
             }
             Err(error) => {
                 tracing::error!(%error, uid = secured.owner_uid, "cannot resume the worker for its owner");
-                self.worker_failed(ipc::WorkerFailure::StartFailed);
+                self.worker_failed(ipc::WorkerFailure::StartFailed).await;
             }
         }
     }
@@ -1994,7 +1998,9 @@ impl DaemonState {
             _child_tun_socket: child_tun_socket,
             kill,
         });
-        self.policy = killswitch_policy::policy_after_spawn(&self.policy, self.persisted.secured.is_some());
+        if let Some(reason) = killswitch_policy::block_on_spawn(&self.policy, self.persisted.secured.is_some()) {
+            self.block(reason).await;
+        }
         Ok(())
     }
 
