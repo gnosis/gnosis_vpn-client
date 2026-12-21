@@ -445,7 +445,7 @@ pub enum BlockReason { Lockdown, Reconnecting, WorkerFailed { error: String }, S
 ## C1 spec
 
 Acceptance list for GNO-1444. Unit tests live in `gnosis_vpn-root/src/killswitch_policy.rs`; items
-marked VM or officemac need root and are checked in a test round.
+marked Linux VM or macOS host need root and are checked in a test round.
 
 **Persisted root state** (see [Persisted root state](#persisted-root-state))
 
@@ -496,9 +496,9 @@ marked VM or officemac need root and are checked in a test round.
 
 - [ ] A lift removes our anchors and restores pf enablement as recorded
       ([`reset_policy`](https://github.com/gnosis/gnosis_vpn-client/blob/9c5464d1fc73c6c08ece8ed67cc8ecff93e810b8/gnosis_vpn-lib/src/killswitch/macos.rs#L113-L128)); other anchors in the main
-      ruleset stay. A keep changes nothing. officemac
+      ruleset stay. A keep changes nothing. macOS host
 - [ ] A kept block hands the recorded pf enablement to the next root (`adopt_recovery_state`), so a
-      later lift restores the state from before the first arm. officemac
+      later lift restores the state from before the first arm. macOS host
 
 **Worker exit** (see [Startup](#startup)); today a failed exit forgets owner and target
 ([`main.rs#L1420-L1428`](https://github.com/gnosis/gnosis_vpn-client/blob/9c5464d1fc73c6c08ece8ed67cc8ecff93e810b8/gnosis_vpn-root/src/main.rs#L1420-L1428)), and so does a failed respawn
