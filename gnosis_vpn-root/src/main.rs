@@ -1807,7 +1807,6 @@ impl DaemonState {
             send_to_worker_lossy(RootToWorker::Shutdown, &mut child.socket_writer).await;
             self.cleanup_worker_resources().await;
             self.target_dest_id = None;
-            self.set_secured(None);
         }
         Ok(())
     }
