@@ -50,7 +50,7 @@ pub enum Msg {
     SetLanLockdown {
         lan_lockdown: bool,
     },
-    /// Fire-and-forget: the rules follow at once; on macOS a live tunnel reconnects for the scoped WAN default.
+    /// Fire-and-forget: the rules follow at once, a live tunnel reconnects for the scoped WAN default or resolv.conf.
     SetAllowTailnet {
         allow_tailnet: bool,
     },
@@ -97,7 +97,7 @@ struct Actor {
     applied_policy: Option<TunnelAccess>,
     /// Shapes both the firewall and the routes.
     lan_lockdown: bool,
-    /// The tailnet passes next to an up tunnel; on macOS it also shapes the routes.
+    /// The tailnet passes next to an up tunnel; it also shapes the macOS routes and the Linux resolv.conf.
     allow_tailnet: bool,
     /// Public unicast only; root passes them to root-owned sockets on the WAN.
     #[cfg(target_os = "macos")]
@@ -132,8 +132,7 @@ struct SetupRequest {
     dns: Option<String>,
     /// The LAN bypass routes exist only without LAN lockdown.
     lan_lockdown: bool,
-    /// The scoped WAN default exists only with the tailnet allowed.
-    #[cfg(target_os = "macos")]
+    /// The macOS scoped WAN default and the Linux MagicDNS keep exist only with the tailnet allowed.
     allow_tailnet: bool,
 }
 
@@ -307,7 +306,6 @@ impl Actor {
             mtu,
             dns,
             lan_lockdown: self.lan_lockdown,
-            #[cfg(target_os = "macos")]
             allow_tailnet: self.allow_tailnet,
         };
         if let Some(reused) = self.reuse_live_device(&request).await {
@@ -322,11 +320,10 @@ impl Actor {
             mtu,
             dns,
             lan_lockdown,
-            #[cfg(target_os = "macos")]
             allow_tailnet,
         } = request.clone();
         #[cfg(target_os = "linux")]
-        let built = routing::static_router(interface_address, mtu, dns, blokli_ip, lan_lockdown);
+        let built = routing::static_router(interface_address, mtu, dns, blokli_ip, lan_lockdown, allow_tailnet);
         #[cfg(target_os = "macos")]
         let built = routing::static_router(
             interface_address,
@@ -523,11 +520,10 @@ impl Actor {
         }
         self.allow_tailnet = allow_tailnet;
         self.resend_rules("failed to apply the allow tailnet change").await;
-        #[cfg(target_os = "macos")]
         if self.router.is_some() {
             tracing::info!(
                 allow_tailnet,
-                "allow tailnet changed - reconnecting to rebuild the routes"
+                "allow tailnet changed - reconnecting to rebuild the routes and DNS"
             );
             // Never wait on root here: root may be waiting on this actor.
             let _ = self.reconnect_tx.try_send(());
@@ -813,12 +809,10 @@ mod tests {
             mtu: 1280,
             dns: Some("10.128.0.1".to_string()),
             lan_lockdown: false,
-            #[cfg(target_os = "macos")]
             allow_tailnet: false,
         }
     }
 
-    #[cfg(target_os = "macos")]
     #[test]
     fn an_allow_tailnet_change_rebuilds_the_device() {
         let live = request("10.128.0.5/32");

@@ -1504,7 +1504,7 @@ impl DaemonState {
         ipc::KillswitchStatus {
             policy: self.policy.clone(),
             settings: self.persisted.settings.reported(),
-            tailscale_installed: false,
+            tailscale_installed: gnosis_vpn_lib::tailnet::tailscale_installed(),
         }
     }
 

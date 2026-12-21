@@ -72,6 +72,8 @@ pub struct Firewall {
     // Saved so reset_policy can restore PF to its original state.
     pf_was_enabled: Option<bool>,
     openings: Openings,
+    /// The control/DERP addresses passed now; empty while the tailnet is closed.
+    control_servers: Vec<IpAddr>,
 }
 
 fn must_flush(before: Openings, after: Openings) -> bool {
@@ -81,9 +83,20 @@ fn must_flush(before: Openings, after: Openings) -> bool {
     tunnel_closes || lan_closes || tailnet_closes
 }
 
+fn passed_control_servers(openings: Openings, tailnet: Option<&Tailnet>) -> Vec<IpAddr> {
+    match (openings.tailnet, tailnet) {
+        (true, Some(tailnet)) => tailnet.control_servers.clone(),
+        _ => Vec::new(),
+    }
+}
+
 /// Control/DERP addresses whose pass rule goes away; a worker remote among them keeps its states.
-fn dropped_servers(_before: &[IpAddr], _after: &[IpAddr], _worker_remotes: &[IpAddr]) -> Vec<IpAddr> {
-    Vec::new()
+fn dropped_servers(before: &[IpAddr], after: &[IpAddr], worker_remotes: &[IpAddr]) -> Vec<IpAddr> {
+    before
+        .iter()
+        .filter(|server| !after.contains(server) && !worker_remotes.contains(server))
+        .copied()
+        .collect()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -112,6 +125,7 @@ impl Firewall {
                 lan: true,
                 tailnet: false,
             },
+            control_servers: Vec::new(),
         })
     }
 
@@ -145,6 +159,7 @@ impl Firewall {
         self.set_rules(tunnel, worker_gid, lan_lockdown, tailnet)?;
         self.flush_states(&[]);
         self.openings = Openings::of(tunnel, lan_lockdown, tailnet);
+        self.control_servers = passed_control_servers(self.openings, tailnet);
         Ok(())
     }
 
@@ -161,11 +176,16 @@ impl Firewall {
         self.add_anchor()?;
         self.set_rules(tunnel, worker_gid, lan_lockdown, tailnet)?;
         let openings = Openings::of(tunnel, lan_lockdown, tailnet);
+        let control_servers = passed_control_servers(openings, tailnet);
         // PF states bypass the rules, so flows the old rules admitted would outlive the change.
         if must_flush(self.openings, openings) {
             self.flush_states(worker_remotes);
+        } else {
+            let dropped = dropped_servers(&self.control_servers, &control_servers, worker_remotes);
+            self.kill_states_to(&dropped);
         }
         self.openings = openings;
+        self.control_servers = control_servers;
         Ok(())
     }
 
@@ -228,6 +248,25 @@ impl Firewall {
             Some(PfRestoreAction::Enable) => Ok(self.pf.try_enable()?),
             Some(PfRestoreAction::Disable) => Ok(self.pf.try_disable()?),
             None => Ok(()),
+        }
+    }
+
+    fn kill_states_to(&mut self, remotes: &[IpAddr]) {
+        if remotes.is_empty() {
+            return;
+        }
+        let states = match self.pf.get_states() {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::warn!(?e, "failed to get PF states for killing");
+                return;
+            }
+        };
+        for state in states {
+            let to_dropped = state.remote_address().is_ok_and(|a| remotes.contains(&a.ip()));
+            if to_dropped && let Err(e) = self.pf.kill_state(&state) {
+                tracing::warn!(?e, "failed to kill PF state");
+            }
         }
     }
 

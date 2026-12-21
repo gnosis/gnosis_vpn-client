@@ -25,8 +25,29 @@ pub fn tailscale_installed() -> bool {
     installed_under(Path::new("/"))
 }
 
-fn installed_under(_root: &Path) -> bool {
-    false
+/// tailscaled from a distro package, a manual install or NixOS, or its systemd unit.
+#[cfg(target_os = "linux")]
+const INSTALL_PATHS: [&str; 8] = [
+    "usr/sbin/tailscaled",
+    "usr/bin/tailscaled",
+    "usr/local/sbin/tailscaled",
+    "usr/local/bin/tailscaled",
+    "run/current-system/sw/bin/tailscaled",
+    "etc/systemd/system/tailscaled.service",
+    "usr/lib/systemd/system/tailscaled.service",
+    "lib/systemd/system/tailscaled.service",
+];
+
+/// The standalone or App Store app, or the Homebrew CLI on Apple silicon and Intel.
+#[cfg(target_os = "macos")]
+const INSTALL_PATHS: [&str; 3] = [
+    "Applications/Tailscale.app",
+    "opt/homebrew/bin/tailscale",
+    "usr/local/bin/tailscale",
+];
+
+fn installed_under(root: &Path) -> bool {
+    INSTALL_PATHS.iter().any(|path| root.join(path).exists())
 }
 
 #[cfg(test)]

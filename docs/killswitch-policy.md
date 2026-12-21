@@ -642,8 +642,8 @@ Acceptance list for GNO-1669. `netns_*` tests are ignored and run under `unshare
       `allow_tailnet_shows_in_status` (ctl)
 - [x] The worker learns it in `SpawnParams` and as `RootToWorker::AllowTailnet` on change.
       `allow_tailnet_reaches_the_worker_params`
-- [ ] Status reports `tailscale_installed`, protocol 12. `killswitch_settings_travel_in_status_and_requests` (ipc)
-- [ ] Tailscale counts as installed from a `tailscaled` binary or unit (Linux) or the app or a
+- [x] Status reports `tailscale_installed`, protocol 12. `killswitch_settings_travel_in_status_and_requests` (ipc)
+- [x] Tailscale counts as installed from a `tailscaled` binary or unit (Linux) or the app or a
       Homebrew CLI (macOS) under the standard paths; nothing else does.
       `tailscale_is_installed_by_its_daemon_or_unit` (Linux), `tailscale_is_installed_by_the_app_or_homebrew` (macOS),
       `nothing_else_counts_as_tailscale_installed`
@@ -683,9 +683,9 @@ Acceptance list for GNO-1669. `netns_*` tests are ignored and run under `unshare
       is left alone; the sweep removes a recorded one. `scoped_default_is_added_and_deleted_with_ifscope`,
       `scoped_default_already_held_is_seen` (macOS), `scoped_default_alone_needs_a_sweep`,
       `scoped_default_is_recorded_with_the_routing`
-- [ ] pf: a shrinking control/DERP set kills the states to the dropped addresses, never a worker
+- [x] pf: a shrinking control/DERP set kills the states to the dropped addresses, never a worker
       remote's. `a_shrinking_control_set_kills_states_to_the_dropped_servers` (macOS)
-- [ ] An `allow_tailnet` change re-applies the rules, and a live tunnel reconnects: on macOS for the
+- [x] An `allow_tailnet` change re-applies the rules, and a live tunnel reconnects: on macOS for the
       scoped route, on Linux for the resolv.conf rules. `an_allow_tailnet_change_rebuilds_the_device`
 - [ ] Live: the rules in a real table / anchor while Connected. Linux VM, macOS host
 
@@ -700,12 +700,12 @@ Acceptance list for GNO-1669. `netns_*` tests are ignored and run under `unshare
 
 **DNS**
 
-- [ ] Tailscale starting and stopping while connected leaves the host file after the disconnect.
+- [x] Tailscale starting and stopping while connected leaves the host file after the disconnect.
       `tailscale_starting_and_stopping_while_connected_leaves_the_host_file`
-- [ ] Tailscale stopping after our disconnect restores the host file, with and without its re-take.
+- [x] Tailscale stopping after our disconnect restores the host file, with and without its re-take.
       `tailscale_stopping_after_a_disconnect_restores_the_host_file`,
       `tailscale_stopping_after_a_disconnect_without_its_retake_leaves_the_host_file`
-- [ ] Tailscale started first: with `allow_tailnet` on MagicDNS stays and forwards to the tunnel
+- [x] Tailscale started first: with `allow_tailnet` on MagicDNS stays and forwards to the tunnel
       servers; with it off our servers replace it; the host file is our backup either way.
       `magicdns_stays_in_front_of_the_tunnel_servers_with_the_tailnet_allowed`,
       `a_tailscale_file_is_replaced_with_the_tailnet_blocked`
