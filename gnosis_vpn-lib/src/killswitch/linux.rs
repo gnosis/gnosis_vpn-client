@@ -214,11 +214,10 @@ impl<'a> PolicyBatch<'a> {
     }
 
     fn add_dhcp_client_rules(&mut self) {
-        // Outgoing DHCPv4 request: src port 68, dst 255.255.255.255 port 67
+        // Outgoing DHCPv4 request: src port 68, any dst port 67; a renew goes unicast to the server, and port 68 needs root.
         for chain in &[&self.out_chain, &self.forward_chain] {
             let mut rule = Rule::new(chain);
             check_port(&mut rule, Protocol::Udp, End::Src, DHCPV4_CLIENT_PORT);
-            check_ip(&mut rule, End::Dst, IpAddr::V4(Ipv4Addr::BROADCAST));
             check_port(&mut rule, Protocol::Udp, End::Dst, DHCPV4_SERVER_PORT);
             rule.add_expr(&Verdict::Accept);
             self.batch.add(&rule, MsgType::Add);
