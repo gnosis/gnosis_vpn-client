@@ -589,7 +589,7 @@ NDP reaches a LAN address outside the tunnel, the gateway included, while armed 
 ## C4 spec
 
 Acceptance list for GNO-1669. `netns_*` tests are ignored and run under `unshare -rn`; items marked
-(macOS) run on macOS only; VM or officemac need root.
+(macOS) run on macOS only; Linux VM or macOS host need root.
 
 **Setting** (see [IPC and Status](#ipc-and-status))
 
@@ -639,7 +639,7 @@ Acceptance list for GNO-1669. `netns_*` tests are ignored and run under `unshare
       `scoped_default_is_recorded_with_the_routing`
 - [x] An `allow_tailnet` change re-applies the rules; on macOS a live tunnel reconnects to add or
       remove the scoped route. `an_allow_tailnet_change_rebuilds_the_device` (macOS)
-- [ ] Live: the rules in a real table / anchor while Connected. VM, officemac
+- [ ] Live: the rules in a real table / anchor while Connected. Linux VM, macOS host
 
 **Control/DERP read** (macOS)
 
@@ -648,7 +648,7 @@ Acceptance list for GNO-1669. `netns_*` tests are ignored and run under `unshare
       the setting on; root hears only changes. `control_url_is_read_from_prefs`,
       `derp_nodes_carry_their_host_and_pinned_addresses`, `derp_nodes_of_unreadable_output_are_none`
 - [ ] Live: Tailscale online, tailnet TCP and MagicDNS work while Connected, no other public egress
-      on the WAN interface. officemac
+      on the WAN interface. macOS host
 
 **DNS**
 
