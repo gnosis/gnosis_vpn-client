@@ -2487,6 +2487,28 @@ mod tests {
         Ok(())
     }
 
+    // No worker asked for these rules, so the stop must not read as a connect in progress.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_lockdown_stop_blocks_for_lockdown() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (mut state, mut applied) = daemon_state(dir.path());
+        accepted_connect_without_rules(&mut state);
+        state.persisted.settings.lockdown = true;
+        state.stop_outcome = Some(StopOutcome::LiftToBlocked);
+
+        state.finish_killswitch().await;
+
+        assert_eq!(
+            state.policy,
+            ipc::Policy::Blocked {
+                reason: ipc::BlockReason::Lockdown
+            }
+        );
+        assert_eq!(last_applied(&mut applied), Some(TunnelAccess::Closed));
+        assert_eq!(state.persisted.secured, None);
+        Ok(())
+    }
+
     /// INFO lines this thread logs while the guard lives.
     #[derive(Clone, Default)]
     struct InfoLines(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
