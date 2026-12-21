@@ -27,9 +27,6 @@ const STATE_FILE: &str = "killswitch.json";
 const UPGRADE_MARKER: &str = "upgrade-pending";
 const UNINSTALL_MARKER: &str = "uninstall-pending";
 
-/// sysexits codes the worker uses for causes a respawn cannot fix: usage, locked home, identity check, config.
-const PERMANENT_WORKER_EXITS: [i32; 4] = [exitcode::USAGE, exitcode::CANTCREAT, exitcode::NOPERM, exitcode::CONFIG];
-
 const SYSTEM_STATE_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub const RESPAWN_MAX_DELAY: Duration = Duration::from_secs(30);
@@ -329,15 +326,23 @@ pub fn classify_worker_exit(status: ExitStatus) -> WorkerExit {
     if status.success() {
         return WorkerExit::Clean;
     }
-    match status.code() {
-        Some(code) if PERMANENT_WORKER_EXITS.contains(&code) => WorkerExit::Permanent {
-            cause: ipc::WorkerFailure::from_exit_code(code),
-        },
-        Some(_) => WorkerExit::Crashed,
-        None => {
-            tracing::debug!(signal = status.signal(), "worker was killed by a signal");
-            WorkerExit::Crashed
-        }
+    let Some(code) = status.code() else {
+        tracing::debug!(signal = status.signal(), "worker was killed by a signal");
+        return WorkerExit::Crashed;
+    };
+    match permanent_cause(code) {
+        Some(cause) => WorkerExit::Permanent { cause },
+        None => WorkerExit::Crashed,
+    }
+}
+
+/// The worker's sysexits codes for causes a respawn cannot fix.
+fn permanent_cause(code: i32) -> Option<ipc::WorkerFailure> {
+    match code {
+        exitcode::CANTCREAT => Some(ipc::WorkerFailure::DataUnavailable),
+        exitcode::NOPERM => Some(ipc::WorkerFailure::IdentityRejected),
+        exitcode::USAGE | exitcode::CONFIG => Some(ipc::WorkerFailure::InvalidConfig { exit_code: code }),
+        _ => None,
     }
 }
 
@@ -757,6 +762,12 @@ mod tests {
             classify_worker_exit(exited_with(exitcode::NOPERM)),
             WorkerExit::Permanent {
                 cause: ipc::WorkerFailure::IdentityRejected
+            }
+        );
+        assert_eq!(
+            classify_worker_exit(exited_with(exitcode::CONFIG)),
+            WorkerExit::Permanent {
+                cause: ipc::WorkerFailure::InvalidConfig { exit_code: 78 }
             }
         );
         assert_eq!(classify_worker_exit(exited_with(exitcode::OSERR)), WorkerExit::Crashed);

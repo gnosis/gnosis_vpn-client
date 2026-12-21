@@ -241,7 +241,6 @@ pub enum WorkerFailure {
     IdentityRejected,
     InvalidConfig { exit_code: i32 },
     StartFailed,
-    Other { exit_code: i32 },
 }
 ```
 

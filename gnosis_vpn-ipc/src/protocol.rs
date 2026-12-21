@@ -201,20 +201,6 @@ pub enum WorkerFailure {
     InvalidConfig { exit_code: i32 },
     /// Root could not start the worker process.
     StartFailed,
-    /// Any other exit root treats as permanent.
-    Other { exit_code: i32 },
-}
-
-impl WorkerFailure {
-    /// The worker's sysexits codes; root decides which exits are permanent.
-    pub fn from_exit_code(exit_code: i32) -> Self {
-        match exit_code {
-            exitcode::CANTCREAT => WorkerFailure::DataUnavailable,
-            exitcode::NOPERM => WorkerFailure::IdentityRejected,
-            exitcode::USAGE | exitcode::CONFIG => WorkerFailure::InvalidConfig { exit_code },
-            _ => WorkerFailure::Other { exit_code },
-        }
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
