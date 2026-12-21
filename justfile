@@ -45,7 +45,7 @@ docker-run:
     identity_mount=()
     if [ -n "${IDENTITY_DIR:-}" ]; then
         network="${NETWORK:?NETWORK must name the blokli network the identity belongs to}"
-        identity_mount=(--volume "${IDENTITY_DIR}:/var/lib/gnosisvpn/.local/share/gnosisvpn/networks/${network}")
+        identity_mount=(--volume "${IDENTITY_DIR}:/home/gnosisvpn/.local/share/gnosisvpn/networks/${network}")
     fi
 
     docker run --detach --rm \

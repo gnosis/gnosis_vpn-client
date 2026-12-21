@@ -92,10 +92,12 @@ pub fn store_at(dir: &Path, state: &PersistedKillswitch) -> Result<(), StateErro
         .create(dir)
         .map_err(io_error)?;
     let temporary = dir.join(format!(".{STATE_FILE}.{}.tmp", std::process::id()));
+    // Unlinks a leftover or a planted link itself, never its target; a fresh file is then never followed.
+    let _ = std::fs::remove_file(&temporary);
     let mut file = std::fs::OpenOptions::new()
         .write(true)
-        .create(true)
-        .truncate(true)
+        .create_new(true)
+        .custom_flags(libc::O_NOFOLLOW)
         .mode(0o600)
         .open(&temporary)
         .map_err(io_error)?;
@@ -873,5 +875,21 @@ mod tests {
         assert_eq!(delays[0], Duration::from_secs(1));
         assert_eq!(delays[1], Duration::from_secs(2));
         assert_eq!(delays[7], Duration::from_secs(30));
+    }
+
+    // Whoever can write the state dir could otherwise make root overwrite any file through the temp path.
+    #[test]
+    fn a_symlink_at_the_temp_path_is_not_followed() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let victim = dir.path().join("victim");
+        std::fs::write(&victim, "untouched")?;
+        let temporary = dir.path().join(format!(".{STATE_FILE}.{}.tmp", std::process::id()));
+        std::os::unix::fs::symlink(&victim, &temporary)?;
+
+        store_at(dir.path(), &connected())?;
+
+        assert_eq!(std::fs::read_to_string(&victim)?, "untouched");
+        assert_eq!(load_at(dir.path())?, Some(connected()));
+        Ok(())
     }
 }

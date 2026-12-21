@@ -166,14 +166,14 @@ Diagnostic/ops scripts (connectivity smoke test, capacity/latency drain tour, Wi
 ## Docker
 
 `just docker-build` then `just docker-run`. The worker runs as the image's
-`gnosisvpn` user (home `/var/lib/gnosisvpn`):
+`gnosisvpn` user (home `/home/gnosisvpn`):
 
 ```bash
 docker exec -u gnosisvpn gnosis_vpn-client gnosis_vpn-ctl start-client 10m
 ```
 
 To use an existing identity, mount a writable directory holding `hopr.id` and
-`hopr.pass` at `/var/lib/gnosisvpn/.local/share/gnosisvpn/networks/<network>/`
+`hopr.pass` at `/home/gnosisvpn/.local/share/gnosisvpn/networks/<network>/`
 (`just docker-run` does this for `IDENTITY_DIR` and `NETWORK`). `<network>` is
 what root logs at startup as `blokli network`.
 
@@ -181,7 +181,7 @@ what root logs at startup as `blokli network`.
 
 The image does not migrate; native installs are migrated by the installer
 through the toolkit's `gnosis_vpn-migrate`. With the container stopped, inside
-the volume (formerly `/var/lib/gnosisvpn`):
+the volume (formerly `/var/lib/gnosisvpn`, now `/home/gnosisvpn`):
 
 ```bash
 net=.local/share/gnosisvpn/networks/<network>

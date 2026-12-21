@@ -223,7 +223,9 @@ network comes up.
   `network-pre.target`. With a secured, lockdown or unreadable state it applies Blocked and exits
   (its worker rule matches nothing yet: no mark program is attached before the service starts);
   otherwise it touches nothing, so users who never connected see no boot-time block. The LAN rules
-  follow the config's `lan_lockdown`; an unreadable config blocks the LAN too.
+  follow the config's `lan_lockdown`; an unreadable config blocks the LAN too. The unit orders
+  before `network-pre.target` but cannot make networking wait for its success: if nft fails at boot,
+  root's own startup block fails the same way.
 - **macOS:** there is no early-boot block; launchd has no equivalent of `network-pre.target`. The
   firewall a previous root left stays across a service restart; after a reboot, root applies Blocked
   right after its worker identity check.
