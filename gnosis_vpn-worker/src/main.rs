@@ -444,6 +444,7 @@ impl State {
                 IncomingResolution::ForceReconnectToCore
             }
             RootToWorker::WanDns { servers } => {
+                tracing::info!(?servers, "WAN DNS servers changed");
                 self.wan_resolver.set_servers(servers);
                 IncomingResolution::SustainLoop
             }
@@ -475,7 +476,9 @@ impl State {
             return IncomingResolution::SustainLoop;
         }
         tracing::debug!(?config, ?spawn_params, "received startup params from root");
-        self.wan_resolver.set_servers(spawn_params.wan_dns());
+        let servers = spawn_params.wan_dns();
+        startup_event!(self.startup_log, info, ?servers, "WAN DNS servers");
+        self.wan_resolver.set_servers(servers);
         let lookup = self.spawn_network_lookup(&config, spawn_params.clone());
         self.pending_startup = Some(PendingStartup {
             config,

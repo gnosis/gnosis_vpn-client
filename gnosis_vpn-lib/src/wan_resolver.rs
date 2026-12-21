@@ -33,7 +33,6 @@ impl WanResolver {
     }
 
     pub fn set_servers(&self, servers: Vec<IpAddr>) {
-        tracing::info!(?servers, "WAN DNS servers");
         *self.servers.write().unwrap_or_else(|poisoned| poisoned.into_inner()) = servers;
     }
 
