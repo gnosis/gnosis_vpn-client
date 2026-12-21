@@ -124,9 +124,8 @@ struct DaemonState {
     /// Decided at the first stop signal, before any teardown.
     stop_outcome: Option<StopOutcome>,
     respawn_backoff: ExponentialBackoff,
-    /// A backoff respawn is due; Disconnect and StopClient cancel it.
-    respawn_pending: bool,
-    respawn_channel: (mpsc::Sender<()>, mpsc::Receiver<()>),
+    /// When a backoff respawn is due; Disconnect and StopClient cancel it.
+    respawn_at: Option<time::Instant>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -645,8 +644,7 @@ async fn daemon(args: cli::Cli) -> Result<(), exitcode::ExitCode> {
         policy: ipc::Policy::Off,
         stop_outcome: None,
         respawn_backoff: killswitch_policy::respawn_backoff(),
-        respawn_pending: false,
-        respawn_channel: mpsc::channel(1),
+        respawn_at: None,
     };
     state.apply_startup_plan(startup_plan).await;
     let res = state
@@ -939,6 +937,8 @@ impl DaemonState {
     ) -> Result<(), exitcode::ExitCode> {
         tracing::info!("entering root main loop");
         loop {
+            // Evaluated but never polled while no respawn is due.
+            let respawn_due = time::sleep_until(self.respawn_at.unwrap_or_else(time::Instant::now));
             tokio::select! {
                 Some(signal) = signal_receiver.recv() => self.incoming_signal(signal).await?,
                 Some(cmd) = socket_listener.recv() => self.incoming_socket_command(cmd).await?,
@@ -951,7 +951,7 @@ impl DaemonState {
                 Some(res) = self.worker_exit_channel.1.recv() => self.incoming_worker_exit(res).await?,
                 Some(dur) = keep_alive_expired.recv() => self.keep_alive_expired(dur).await?,
                 Some(()) = reconnect_rx.recv() => self.force_reconnect_on_network_change().await,
-                Some(()) = self.respawn_channel.1.recv() => self.respawn_due().await,
+                _ = respawn_due, if self.respawn_at.is_some() => self.respawn_due().await,
                 else => {
                     tracing::error!("unexpected channel closure");
                     return Err(exitcode::IOERR);
@@ -1439,7 +1439,7 @@ impl DaemonState {
         self.killswitch_armed = false;
         self.killswitch_holder = None;
         self.policy = ipc::Policy::Off;
-        self.respawn_pending = false;
+        self.respawn_at = None;
         self.set_secured(None);
         let _ = self
             .routing_actor_sender
@@ -1683,18 +1683,11 @@ impl DaemonState {
             delay_ms = delay.as_millis() as u64,
             "respawning the crashed worker after a backoff"
         );
-        self.respawn_pending = true;
-        let sender = self.respawn_channel.0.clone();
-        tokio::spawn(async move {
-            time::sleep(delay).await;
-            let _ = sender.send(()).await;
-        });
+        self.respawn_at = Some(time::Instant::now() + delay);
     }
 
     async fn respawn_due(&mut self) {
-        if !std::mem::take(&mut self.respawn_pending) {
-            return;
-        }
+        self.respawn_at = None;
         let worker_runs = self.worker_child.is_some();
         let shutting_down = !matches!(self.shutdown_ongoing, Shutdown::None);
         if worker_runs || shutting_down {
@@ -2355,8 +2348,7 @@ mod tests {
             policy: ipc::Policy::Off,
             stop_outcome: None,
             respawn_backoff: killswitch_policy::respawn_backoff(),
-            respawn_pending: false,
-            respawn_channel: mpsc::channel(1),
+            respawn_at: None,
         };
         (state, applied_rx)
     }
