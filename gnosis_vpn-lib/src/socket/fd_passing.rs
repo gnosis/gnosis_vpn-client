@@ -205,11 +205,14 @@ fn ensure_cloexec(fd: &OwnedFd) -> io::Result<()> {
     Ok(())
 }
 
+/// The kernels' cap on descriptors in one `SCM_RIGHTS` message: 253 on Linux (`SCM_MAX_FD`), 254 on Darwin (measured).
+const MAX_FDS_PER_MESSAGE: usize = 254;
+
 /// Core `recvmsg` for one `SCM_RIGHTS` descriptor; `Ok(None)` means nonblocking `sock` has nothing buffered.
 fn recv_one_fd(sock: &UnixStream) -> io::Result<Option<OwnedFd>> {
     let mut byte = [0u8];
-    // Room for two: a peer sending more than one fd is then distinguishable, since the kernel closes the surplus on truncation.
-    let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(2))];
+    // Darwin leaves descriptors past a truncated buffer open, so make room for every fd the kernel accepts in one message.
+    let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(MAX_FDS_PER_MESSAGE))];
     let mut control = RecvAncillaryBuffer::new(&mut space);
     let recv = rustix::net::recvmsg(sock, &mut [IoSliceMut::new(&mut byte)], &mut control, recv_flags())
         .map_err(io::Error::from);
