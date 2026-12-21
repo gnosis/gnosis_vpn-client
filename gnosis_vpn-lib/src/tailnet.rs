@@ -1,6 +1,7 @@
 //! Tailscale next to the tunnel: which link is the tailnet, and (macOS) where its control and DERP servers are.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::path::Path;
 
 use ipnetwork::{IpNetwork, Ipv4Network, Ipv6Network};
 
@@ -17,6 +18,15 @@ pub const TAILNET_V6: IpNetwork =
 pub fn is_tailnet(global_addresses: &[IpAddr]) -> bool {
     let in_tailnet = |ip: &IpAddr| TAILNET_V4.contains(*ip) || TAILNET_V6.contains(*ip);
     !global_addresses.is_empty() && global_addresses.iter().all(in_tailnet)
+}
+
+/// Whether Tailscale is on the host, from file presence alone: no process or CLI is asked.
+pub fn tailscale_installed() -> bool {
+    installed_under(Path::new("/"))
+}
+
+fn installed_under(_root: &Path) -> bool {
+    false
 }
 
 #[cfg(test)]
@@ -40,5 +50,54 @@ mod tests {
         assert!(!is_tailnet(&[ip("100.101.102.103"), ip("10.8.0.2")]));
         assert!(!is_tailnet(&[ip("100.128.0.1")]));
         assert!(!is_tailnet(&[ip("fd00::1")]));
+    }
+
+    fn root_with(paths: &[&str]) -> tempfile::TempDir {
+        let root = tempfile::tempdir().expect("temp dir");
+        for path in paths {
+            let full = root.path().join(path);
+            std::fs::create_dir_all(full.parent().expect("parent")).expect("dirs");
+            std::fs::write(&full, "").expect("file");
+        }
+        root
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn tailscale_is_installed_by_its_daemon_or_unit() {
+        for path in [
+            "usr/sbin/tailscaled",
+            "usr/bin/tailscaled",
+            "usr/local/sbin/tailscaled",
+            "usr/local/bin/tailscaled",
+            "run/current-system/sw/bin/tailscaled",
+            "etc/systemd/system/tailscaled.service",
+            "usr/lib/systemd/system/tailscaled.service",
+            "lib/systemd/system/tailscaled.service",
+        ] {
+            assert!(installed_under(root_with(&[path]).path()), "{path}");
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn tailscale_is_installed_by_the_app_or_homebrew() {
+        for path in [
+            "Applications/Tailscale.app/Contents/MacOS/Tailscale",
+            "opt/homebrew/bin/tailscale",
+            "usr/local/bin/tailscale",
+        ] {
+            assert!(installed_under(root_with(&[path]).path()), "{path}");
+        }
+    }
+
+    #[test]
+    fn nothing_else_counts_as_tailscale_installed() {
+        let root = root_with(&[
+            "usr/bin/tailscale-other",
+            "opt/tailscaled",
+            "etc/systemd/system/other.service",
+        ]);
+        assert!(!installed_under(root.path()));
     }
 }

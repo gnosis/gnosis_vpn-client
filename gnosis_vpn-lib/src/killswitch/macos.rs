@@ -81,6 +81,11 @@ fn must_flush(before: Openings, after: Openings) -> bool {
     tunnel_closes || lan_closes || tailnet_closes
 }
 
+/// Control/DERP addresses whose pass rule goes away; a worker remote among them keeps its states.
+fn dropped_servers(_before: &[IpAddr], _after: &[IpAddr], _worker_remotes: &[IpAddr]) -> Vec<IpAddr> {
+    Vec::new()
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PfRestoreAction {
     Enable,
@@ -320,6 +325,20 @@ mod lan_and_dns_tests {
         assert!(must_flush(openings(true, true, false), openings(false, true, false)));
         assert!(!must_flush(openings(true, true, false), openings(true, true, false)));
         assert!(!must_flush(openings(true, false, false), openings(true, true, false)));
+    }
+
+    #[test]
+    fn a_shrinking_control_set_kills_states_to_the_dropped_servers() {
+        let ip = |text: &str| -> IpAddr { text.parse().expect("ip") };
+        let (kept, dropped, worker) = (ip("1.1.1.1"), ip("2606:4700:4700::1111"), ip("8.8.8.8"));
+        assert_eq!(
+            dropped_servers(&[kept, dropped, worker], &[kept], &[worker]),
+            vec![dropped]
+        );
+        assert!(
+            dropped_servers(&[kept], &[kept, dropped], &[]).is_empty(),
+            "a growing set kills nothing"
+        );
     }
 
     #[test]

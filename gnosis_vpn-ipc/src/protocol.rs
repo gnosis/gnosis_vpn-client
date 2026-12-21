@@ -167,6 +167,8 @@ pub struct Status {
 pub struct KillswitchStatus {
     pub policy: Policy,
     pub settings: KillswitchSettings,
+    /// Tailscale's daemon, unit or app is on the host; says nothing about it running.
+    pub tailscale_installed: bool,
 }
 
 /// Root keeps these in its own state, never in the config file.

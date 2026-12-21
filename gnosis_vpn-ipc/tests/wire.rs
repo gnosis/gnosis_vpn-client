@@ -283,7 +283,7 @@ fn status_carries_the_pix_price() {
         "connection": {"type": "disconnected"}, "disconnecting": [], "probes": [], "pix_chunk_bytes": null,
         "pix_price_per_byte": "9", "recent": [], "mode": {"type": "normal"},
         "bootstrap_available": false, "other_vpns": ["tailscale0"],
-        "killswitch": {"policy": {"type": "off"}, "settings": {"lockdown": false, "lan_lockdown": false, "allow_tailnet": false}}});
+        "killswitch": {"policy": {"type": "off"}, "settings": {"lockdown": false, "lan_lockdown": false, "allow_tailnet": false}, "tailscale_installed": false}});
     let parsed: Status = serde_json::from_value(json.clone()).expect("parse");
     assert_eq!(parsed.pix_price_per_byte, Balance::from_wei(9));
     assert_eq!(serde_json::to_value(&parsed).expect("serialize"), json);
@@ -750,8 +750,9 @@ fn the_killswitch_policy_is_a_tagged_state() {
                 },
             },
             settings: KillswitchSettings::default(),
+            tailscale_installed: false,
         },
-        json!({"policy": {"type": "blocked", "reason": {"type": "worker_failed", "error": "exit code 73"}}, "settings": {"lockdown": false, "lan_lockdown": false, "allow_tailnet": false}}),
+        json!({"policy": {"type": "blocked", "reason": {"type": "worker_failed", "error": "exit code 73"}}, "settings": {"lockdown": false, "lan_lockdown": false, "allow_tailnet": false}, "tailscale_installed": false}),
     );
 }
 
@@ -768,8 +769,9 @@ fn killswitch_settings_travel_in_status_and_requests() {
                 reason: BlockReason::Lockdown,
             },
             settings,
+            tailscale_installed: true,
         },
-        json!({"policy": {"type": "blocked", "reason": {"type": "lockdown"}}, "settings": {"lockdown": true, "lan_lockdown": false, "allow_tailnet": true}}),
+        json!({"policy": {"type": "blocked", "reason": {"type": "lockdown"}}, "settings": {"lockdown": true, "lan_lockdown": false, "allow_tailnet": true}, "tailscale_installed": true}),
     );
     round_trips(
         &Request::SetKillswitch {

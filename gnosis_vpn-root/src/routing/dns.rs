@@ -248,7 +248,7 @@ async fn set_linux(interface: &str, servers: &[&str]) -> Result<Diversion, Error
         failures.push("not rewriting /etc/resolv.conf owned by a resolver manager");
         return Err(Error::Dns(failures.join("; ")));
     }
-    let Some(managed) = resolv_conf::apply(servers) else {
+    let Some(managed) = resolv_conf::apply(servers, false) else {
         failures.push("rewriting /etc/resolv.conf failed");
         return Err(Error::Dns(failures.join("; ")));
     };

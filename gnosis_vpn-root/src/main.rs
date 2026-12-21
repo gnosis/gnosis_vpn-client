@@ -1504,6 +1504,7 @@ impl DaemonState {
         ipc::KillswitchStatus {
             policy: self.policy.clone(),
             settings: self.persisted.settings.reported(),
+            tailscale_installed: false,
         }
     }
 
