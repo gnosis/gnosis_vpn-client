@@ -92,10 +92,12 @@ pub fn store_at(dir: &Path, state: &PersistedKillswitch) -> Result<(), StateErro
         .create(dir)
         .map_err(io_error)?;
     let temporary = dir.join(format!(".{STATE_FILE}.{}.tmp", std::process::id()));
+    // Unlinks a leftover or a planted link itself, never its target; a fresh file is then never followed.
+    let _ = std::fs::remove_file(&temporary);
     let mut file = std::fs::OpenOptions::new()
         .write(true)
-        .create(true)
-        .truncate(true)
+        .create_new(true)
+        .custom_flags(libc::O_NOFOLLOW)
         .mode(0o600)
         .open(&temporary)
         .map_err(io_error)?;
