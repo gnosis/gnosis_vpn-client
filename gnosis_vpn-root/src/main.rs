@@ -1425,7 +1425,8 @@ impl DaemonState {
     /// Closed rules that no worker asked for, so no holder; Status never says Blocked without them.
     async fn block(&mut self, reason: ipc::BlockReason) {
         if let Err(error) = self.send_policy(TunnelAccess::Closed, Vec::new()).await {
-            tracing::error!(%error, ?reason, "failed to apply the block");
+            tracing::error!(%error, ?reason, kept = ?self.policy, "failed to apply the block");
+            return;
         }
         self.policy = ipc::Policy::Blocked { reason };
     }
