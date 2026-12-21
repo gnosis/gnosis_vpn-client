@@ -2501,6 +2501,32 @@ mod tests {
         assert_eq!(state.respawn_at, None);
     }
 
+    /// A routing actor whose firewall refuses every policy.
+    fn refusing_routing_actor() -> mpsc::Sender<routing_actor::Msg> {
+        let (sender, mut receiver) = mpsc::channel(32);
+        tokio::spawn(async move {
+            while let Some(msg) = receiver.recv().await {
+                if let routing_actor::Msg::SetAllowedIps { reply, .. } = msg {
+                    let _ = reply.send(Err("nft refused".to_string()));
+                }
+            }
+        });
+        sender
+    }
+
+    // Status must never claim a block the firewall does not enforce.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_refused_block_keeps_the_last_confirmed_policy() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (mut state, _applied) = daemon_state(dir.path());
+        state.routing_actor_sender = refusing_routing_actor();
+        state.policy = ipc::Policy::Connected;
+
+        state.block(ipc::BlockReason::Reconnecting).await;
+
+        assert_eq!(state.policy, ipc::Policy::Connected);
+    }
+
     /// INFO lines this thread logs while the guard lives.
     #[derive(Clone, Default)]
     struct InfoLines(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
