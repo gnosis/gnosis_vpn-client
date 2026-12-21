@@ -13,6 +13,7 @@ use std::process::ExitStatus;
 use std::time::Duration;
 
 use gnosis_vpn_ipc as ipc;
+use gnosis_vpn_lib::logging::StartupLog;
 
 use crate::Shutdown;
 
@@ -408,6 +409,14 @@ pub fn policy_after_spawn(policy: &ipc::Policy, secured: bool) -> ipc::Policy {
     ipc::Policy::Blocked {
         reason: ipc::BlockReason::Reconnecting,
     }
+}
+
+/// Clients repeat StartClient every few seconds while a permanent failure lasts; root already logged it once.
+pub fn startup_log(policy: &ipc::Policy) -> StartupLog {
+    if is_worker_failed(policy) {
+        return StartupLog::QuietRetry;
+    }
+    StartupLog::Full
 }
 
 /// No retry limit: only a permanent exit or the user's Disconnect ends the retries.
@@ -886,6 +895,21 @@ mod tests {
     #[test]
     fn a_respawn_keeps_a_permanent_worker_failure_in_status() {
         assert_eq!(policy_after_spawn(&worker_failed(), true), worker_failed());
+    }
+
+    #[test]
+    fn a_retry_after_a_permanent_failure_starts_quietly() {
+        assert_eq!(startup_log(&worker_failed()), StartupLog::QuietRetry);
+    }
+
+    #[test]
+    fn other_spawns_log_their_startup_in_full() {
+        let reconnecting = ipc::Policy::Blocked {
+            reason: ipc::BlockReason::Reconnecting,
+        };
+        for policy in [ipc::Policy::Off, ipc::Policy::Connected, reconnecting] {
+            assert_eq!(startup_log(&policy), StartupLog::Full, "{policy:?}");
+        }
     }
 
     #[test]
