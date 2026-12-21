@@ -196,6 +196,8 @@ Root decides by the worker's exit status, never by a message from it.
   keeps `WorkerFailed` through failed attempts, each updating the `cause`, until the respawned worker
   arms the killswitch for the persisted target. Disconnect lifts it.
 - Root logs the failure when it starts or its cause changes; identical repeats log at debug.
+  A worker respawned under `WorkerFailed` logs its startup and failure at debug until its core starts,
+  and root logs one line when it recovers.
 
 Permanent exit codes are the sysexits a respawn cannot fix until the user acts. `WorkerFailed`
 carries a typed `cause`, so user interfaces show a plain message without parsing text; the detail goes to root's log.

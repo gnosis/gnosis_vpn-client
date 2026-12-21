@@ -1,3 +1,4 @@
+use thiserror::Error;
 use tracing_appender::rolling::{RollingFileAppender, Rotation};
 use tracing_subscriber::fmt::writer::BoxMakeWriter;
 use tracing_subscriber::{EnvFilter, fmt, prelude::*, reload};
@@ -5,6 +6,7 @@ use tracing_subscriber::{EnvFilter, fmt, prelude::*, reload};
 use std::fs::OpenOptions;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
+use std::str::FromStr;
 
 use crate::dirs;
 
@@ -15,6 +17,40 @@ pub type LogReloadHandle = reload::Handle<FileFmtLayer, tracing_subscriber::Regi
 
 const DEFAULT_LOG_FILTER: &str = "info";
 pub const ENV_VAR_LOG_FILE: &str = "GNOSISVPN_LOG_FILE";
+pub const ENV_VAR_STARTUP_LOG: &str = "GNOSISVPN_STARTUP_LOG";
+
+/// How loudly a worker logs until it gets past its startup failure points.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StartupLog {
+    Full,
+    /// Root respawns after a permanent failure it already logged; a repeat of it goes to debug.
+    QuietRetry,
+}
+
+#[derive(Debug, Error)]
+#[error("unknown startup log mode {0:?}")]
+pub struct UnknownStartupLog(String);
+
+impl StartupLog {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            StartupLog::Full => "full",
+            StartupLog::QuietRetry => "quiet-retry",
+        }
+    }
+}
+
+impl FromStr for StartupLog {
+    type Err = UnknownStartupLog;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "full" => Ok(StartupLog::Full),
+            "quiet-retry" => Ok(StartupLog::QuietRetry),
+            other => Err(UnknownStartupLog(other.to_string())),
+        }
+    }
+}
 
 /// Root's log layer: append to one file that logrotate/newsyslog rotate, after which SIGHUP calls this again to reopen it.
 pub fn make_file_fmt_layer(log_path: &Path) -> Result<FileFmtLayer, std::io::Error> {
@@ -88,6 +124,14 @@ pub fn setup_stdout() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_log_survives_the_env_hop() {
+        for mode in [StartupLog::Full, StartupLog::QuietRetry] {
+            assert_eq!(mode.as_str().parse::<StartupLog>().unwrap(), mode);
+        }
+        assert!("loud".parse::<StartupLog>().is_err());
+    }
 
     #[test]
     fn file_layer_creates_the_parent_and_the_rolling_layer_the_private_dir() {

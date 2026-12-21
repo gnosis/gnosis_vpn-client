@@ -1471,6 +1471,9 @@ impl DaemonState {
         let tunnel_policy = tunnel.clone();
         let res = self.send_policy(tunnel).await;
         if res.is_ok() {
+            if killswitch_policy::is_worker_failed(&self.policy) {
+                tracing::info!(failed = ?self.policy, "worker recovered from its permanent failure");
+            }
             self.killswitch_holder = self.worker_owner.as_ref().map(|owner| owner.uid);
             self.policy = match tunnel_policy {
                 TunnelAccess::Open { .. } => ipc::Policy::Connected,
@@ -2043,6 +2046,11 @@ impl DaemonState {
             format!("parent stream: {err}")
         })?;
 
+        // Always set, so a value in root's own env never leaks into the worker.
+        worker_command.env(
+            logging::ENV_VAR_STARTUP_LOG,
+            killswitch_policy::startup_log(&self.policy).as_str(),
+        );
         // Only when root itself logs to a file; otherwise both log to stdout.
         if self.cli.log_file.is_some() {
             worker_command.env(
