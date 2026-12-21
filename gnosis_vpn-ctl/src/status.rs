@@ -85,6 +85,9 @@ fn node_lines(status: &ipc::Status) -> String {
     if status.killswitch.settings.lan_lockdown {
         out.push_str("LAN lockdown: on\n");
     }
+    if status.killswitch.settings.allow_tailnet {
+        out.push_str("Allow tailnet: on\n");
+    }
     out
 }
 

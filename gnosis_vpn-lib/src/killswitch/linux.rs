@@ -186,7 +186,6 @@ impl<'a> PolicyBatch<'a> {
     }
 
     fn finalize(mut self, tunnel: &TunnelAccess, lan_lockdown: bool, tailnet: Option<&Tailnet>) -> FinalizedBatch {
-        let _ = (tailnet, tailnet_passes(tunnel), TAILNET_V4, TAILNET_V6);
         self.add_loopback_rules();
         self.add_worker_rules();
         // The DHCP and NDP exceptions match any interface, so the tunnel verdict must come first.
@@ -194,6 +193,9 @@ impl<'a> PolicyBatch<'a> {
             TunnelAccess::Closed => {}
             TunnelAccess::GatewayOnly { interface, gateway } => self.add_gateway_rules(interface, *gateway),
             TunnelAccess::Open { interface } => self.add_tunnel_rules(interface),
+        }
+        if let Some(tailnet) = tailnet.filter(|_| tailnet_passes(tunnel)) {
+            self.add_tailnet_rules(&tailnet.interface);
         }
         self.add_dns_drop_rules();
         self.add_dhcp_client_rules();
@@ -381,6 +383,23 @@ impl<'a> PolicyBatch<'a> {
         fwd_in_rule.add_expr(&nft_expr!(cmp != 0u32));
         fwd_in_rule.add_expr(&Verdict::Accept);
         self.batch.add(&fwd_in_rule, MsgType::Add);
+    }
+
+    /// Before the DNS drop, so MagicDNS answers; tailscaled's own WAN traffic rides our tunnel.
+    fn add_tailnet_rules(&mut self, interface: &str) {
+        for net in [TAILNET_V4, TAILNET_V6] {
+            let mut out_rule = Rule::new(&self.out_chain);
+            check_iface_by_name(&mut out_rule, Direction::Out, interface);
+            check_net(&mut out_rule, End::Dst, net);
+            out_rule.add_expr(&Verdict::Accept);
+            self.batch.add(&out_rule, MsgType::Add);
+
+            let mut in_rule = Rule::new(&self.in_chain);
+            check_iface_by_name(&mut in_rule, Direction::In, interface);
+            check_net(&mut in_rule, End::Src, net);
+            in_rule.add_expr(&Verdict::Accept);
+            self.batch.add(&in_rule, MsgType::Add);
+        }
     }
 
     fn add_gateway_rules(&mut self, interface: &str, gateway: IpAddr) {

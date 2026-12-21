@@ -33,20 +33,51 @@ fn route_add_args(dest: &str, gateway: Option<&str>, device: &str) -> Vec<String
 
 /// `route` arguments for the WAN default scoped to `device`, which tailscaled's interface-bound sockets need.
 fn scoped_default_add_args(gateway: &str, device: &str) -> Vec<String> {
-    let _ = (gateway, device);
-    vec![]
+    ["-n", "add", "-inet", "default", gateway, "-ifscope", device]
+        .map(String::from)
+        .to_vec()
 }
 
 /// Without `-ifscope` this would delete the main default route.
 fn scoped_default_delete_args(device: &str) -> Vec<String> {
-    let _ = device;
-    vec![]
+    ["-n", "delete", "-inet", "default", "-ifscope", device]
+        .map(String::from)
+        .to_vec()
 }
 
 /// Whether `netstat -rn -f inet` lists a default scoped (`I` flag) to `device`.
 fn has_scoped_default(netstat_output: &str, device: &str) -> bool {
-    let _ = (netstat_output, device);
-    false
+    netstat_output.lines().any(|line| {
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+        let [dest, _, flags, netif, ..] = tokens[..] else {
+            return false;
+        };
+        dest == "default" && netif == device && flags.contains('I')
+    })
+}
+
+/// Adds the scoped WAN default unless the system already holds one; true when it is ours to delete.
+pub async fn add_scoped_default(gateway: &str, device: &str) -> Result<bool, Error> {
+    let routes = Command::new("netstat")
+        .args(["-rn", "-f", "inet"])
+        .run_stdout(Logs::Suppress)
+        .await?;
+    if has_scoped_default(&routes, device) {
+        return Ok(false);
+    }
+    Command::new("route")
+        .args(scoped_default_add_args(gateway, device))
+        .run_stdout(Logs::Print)
+        .await?;
+    Ok(true)
+}
+
+pub async fn delete_scoped_default(device: &str) -> Result<(), Error> {
+    Command::new("route")
+        .args(scoped_default_delete_args(device))
+        .run_stdout(Logs::Suppress)
+        .await?;
+    Ok(())
 }
 
 /// Production [`RouteOps`] for macOS backed by the `route` command.

@@ -208,11 +208,11 @@ impl From<Command> for Request {
             Command::Killswitch {
                 lockdown,
                 lan_lockdown,
-                allow_tailnet: _,
+                allow_tailnet,
             } => Request::SetKillswitch {
                 lockdown: lockdown.map(bool::from),
                 lan_lockdown: lan_lockdown.map(bool::from),
-                allow_tailnet: None,
+                allow_tailnet: allow_tailnet.map(bool::from),
             },
             Command::Destinations {} => Request::Destinations,
             Command::Completions { .. } => unreachable!("Completions is handled before socket dispatch"),

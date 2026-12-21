@@ -15,6 +15,10 @@ pub enum Error {
 
 const ANCHOR_NAME: &str = "gnosis_vpn_ks";
 
+/// Tailscale control and DERP over HTTPS; the DERP map's own ports are not trusted.
+const TAILNET_CONTROL_PORT: u16 = 443;
+const TAILNET_STUN_PORT: u16 = 3478;
+
 const DHCPV4_SERVER_PORT: u16 = 67;
 const DHCPV4_CLIENT_PORT: u16 = 68;
 const DHCPV6_SERVER_PORT: u16 = 547;
@@ -73,7 +77,8 @@ pub struct Firewall {
 fn must_flush(before: Openings, after: Openings) -> bool {
     let tunnel_closes = before.tunnel && !after.tunnel;
     let lan_closes = before.lan && !after.lan;
-    tunnel_closes || lan_closes
+    let tailnet_closes = before.tailnet && !after.tailnet;
+    tunnel_closes || lan_closes || tailnet_closes
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -529,7 +534,6 @@ fn filter_rules(
     lan_lockdown: bool,
     tailnet: Option<&Tailnet>,
 ) -> Result<Vec<pfctl::FilterRule>, Error> {
-    let _ = tailnet;
     let mut rules = vec![];
 
     rules.append(&mut loopback_rules()?);
@@ -539,6 +543,9 @@ fn filter_rules(
         TunnelAccess::Closed => {}
         TunnelAccess::GatewayOnly { interface, gateway } => rules.append(&mut gateway_rules(interface, *gateway)?),
         TunnelAccess::Open { interface } => rules.push(tunnel_rule(interface)?),
+    }
+    if let Some(tailnet) = tailnet.filter(|_| tailnet_passes(tunnel)) {
+        rules.append(&mut tailnet_rules(tailnet)?);
     }
     rules.append(&mut dns_rules()?);
     rules.append(&mut dhcp_rules()?);
@@ -550,9 +557,53 @@ fn filter_rules(
     Ok(rules)
 }
 
+/// Only the tailnet ranges on its utun: passing the whole utun let system DNS out through it.
 fn tailnet_rules(tailnet: &Tailnet) -> Result<Vec<pfctl::FilterRule>, Error> {
-    let _ = (tailnet, TAILNET_V4, TAILNET_V6);
-    Ok(vec![])
+    let mut rules = vec![];
+    for net in [TAILNET_V4, TAILNET_V6] {
+        rules.push(
+            pfctl::FilterRuleBuilder::default()
+                .action(FilterRuleAction::Pass)
+                .quick(true)
+                .direction(pfctl::Direction::Out)
+                .interface(tailnet.interface.as_str())
+                .to(pfctl::Ip::from(net))
+                .keep_state(pfctl::StatePolicy::Keep)
+                .build()?,
+        );
+        rules.push(
+            pfctl::FilterRuleBuilder::default()
+                .action(FilterRuleAction::Pass)
+                .quick(true)
+                .direction(pfctl::Direction::In)
+                .interface(tailnet.interface.as_str())
+                .from(pfctl::Ip::from(net))
+                .keep_state(pfctl::StatePolicy::Keep)
+                .build()?,
+        );
+    }
+    // `user root` keeps desktop processes that bind to the WAN off these servers; the extension runs as root.
+    for &server in &tailnet.control_servers {
+        let control = [
+            (pfctl::Proto::Tcp, TAILNET_CONTROL_PORT),
+            (pfctl::Proto::Udp, TAILNET_STUN_PORT),
+        ];
+        for (proto, port) in control {
+            rules.push(
+                pfctl::FilterRuleBuilder::default()
+                    .action(FilterRuleAction::Pass)
+                    .quick(true)
+                    .direction(pfctl::Direction::Out)
+                    .interface(tailnet.wan_interface.as_str())
+                    .proto(proto)
+                    .to(pfctl::Endpoint::from(std::net::SocketAddr::new(server, port)))
+                    .user(0u32)
+                    .keep_state(pfctl::StatePolicy::Keep)
+                    .build()?,
+            );
+        }
+    }
+    Ok(rules)
 }
 
 fn scrub_rules() -> Result<Vec<pfctl::ScrubRule>, Error> {

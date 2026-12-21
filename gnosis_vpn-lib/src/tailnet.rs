@@ -15,8 +15,8 @@ pub const TAILNET_V6: IpNetwork =
 
 /// A link whose global addresses all lie in the tailnet ranges; a link without any routes nothing.
 pub fn is_tailnet(global_addresses: &[IpAddr]) -> bool {
-    let _ = global_addresses;
-    false
+    let in_tailnet = |ip: &IpAddr| TAILNET_V4.contains(*ip) || TAILNET_V6.contains(*ip);
+    !global_addresses.is_empty() && global_addresses.iter().all(in_tailnet)
 }
 
 #[cfg(test)]

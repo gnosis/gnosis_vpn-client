@@ -24,6 +24,10 @@ pub enum WorkerToCore {
     },
     /// Root saw the network change; nobody waits for an answer.
     ForceReconnect,
+    /// Root's `allow_tailnet` changed.
+    AllowTailnet {
+        allowed: bool,
+    },
     Shutdown,
     /// Result of a request to root
     ResponseFromRoot(ResponseFromRoot),
@@ -53,6 +57,8 @@ pub enum RootToWorker {
     ForceReconnect,
     /// The WAN link's DNS servers changed; the worker's own resolver switches to them
     WanDns { servers: Vec<IpAddr> },
+    /// The user changed `allow_tailnet`
+    AllowTailnet { allowed: bool },
     /// Result of a request to root
     ResponseFromRoot(ResponseFromRoot),
 }
@@ -127,6 +133,11 @@ pub enum RequestToRoot {
     /// Fire-and-forget, sent on change: a user probe holds root's idle countdown.
     IdleHold {
         held: bool,
+    },
+    /// Fire-and-forget, sent on change: where tailscaled's control and DERP servers are, resolved via the WAN.
+    #[cfg(target_os = "macos")]
+    TailnetServers {
+        servers: Vec<IpAddr>,
     },
 }
 

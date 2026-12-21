@@ -181,6 +181,10 @@ pub(crate) enum Results {
     OtherVpns {
         res: Result<Vec<foreign_vpn::ForeignTunnel>, foreign_vpn::Error>,
     },
+    #[cfg(target_os = "macos")]
+    TailnetServers {
+        servers: Vec<std::net::IpAddr>,
+    },
     RetryReactor,
     /// The backoff delay after a failed connect elapsed; Core reconnects in place.
     RetryConnect {
@@ -556,6 +560,17 @@ pub(crate) async fn surb_ramp_loop(ramp: connection::options::SurbRampOptions, s
         if sender.send(Results::SurbRampTick).await.is_err() {
             break;
         }
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) async fn tailnet_servers_loop(resolver: WanResolver, sender: mpsc::Sender<Results>) {
+    loop {
+        let servers = crate::tailnet::control::servers(&resolver).await;
+        if sender.send(Results::TailnetServers { servers }).await.is_err() {
+            break;
+        }
+        time::sleep(crate::tailnet::control::READ_INTERVAL).await;
     }
 }
 
@@ -1196,6 +1211,8 @@ impl Display for Results {
                 }
                 Err(error) => write!(f, "OtherVpns: check failed: {error}"),
             },
+            #[cfg(target_os = "macos")]
+            Results::TailnetServers { servers } => write!(f, "TailnetServers: {}", servers.len()),
             Results::CachedSafeChecked { chain_safe } => match chain_safe {
                 Some(_) => write!(f, "CachedSafeChecked: Safe found"),
                 None => write!(f, "CachedSafeChecked: No safe found"),

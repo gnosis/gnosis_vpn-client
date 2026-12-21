@@ -128,6 +128,12 @@ pub struct Core {
     other_vpns: Vec<String>,
     /// Root's `allow_tailnet`: the tailnet then no longer counts as another VPN.
     allow_tailnet: bool,
+    /// Running only with `allow_tailnet` and a connection; see `sync_tailnet_watch`.
+    #[cfg(target_os = "macos")]
+    tailnet_watch: Option<CancellationToken>,
+    /// What root was last told; `None` until the running watch reports.
+    #[cfg(target_os = "macos")]
+    tailnet_servers: Option<Vec<net::IpAddr>>,
     announced_peers_loop_running: bool,
     /// What root was last told about its idle hold; see `sync_root_idle_hold`.
     root_idle_hold: bool,
@@ -368,6 +374,10 @@ impl Core {
             // static data
             killswitch_armed: worker_params.spawned_armed(),
             allow_tailnet: worker_params.allow_tailnet(),
+            #[cfg(target_os = "macos")]
+            tailnet_watch: None,
+            #[cfg(target_os = "macos")]
+            tailnet_servers: None,
             worker_params,
             node_address,
             outgoing_sender,
@@ -528,6 +538,8 @@ impl Core {
                     self.sync_pix_deposit_hold();
                     self.sync_refuel_reach();
                     self.sync_other_vpn_watch(&results_sender);
+                    #[cfg(target_os = "macos")]
+                    self.sync_tailnet_watch(&results_sender);
                 }
 
                 // React to internal results from spawned runner tasks
@@ -543,6 +555,8 @@ impl Core {
                     self.sync_pix_deposit_hold();
                     self.sync_refuel_reach();
                     self.sync_other_vpn_watch(&results_sender);
+                    #[cfg(target_os = "macos")]
+                    self.sync_tailnet_watch(&results_sender);
                 }
 
                 _ = probing_tick.tick() => self.sync_network_probing(),
@@ -636,6 +650,12 @@ impl Core {
                     }
                 };
 
+                true
+            }
+
+            WorkerToCore::AllowTailnet { allowed } => {
+                tracing::info!(allowed, "allow tailnet changed");
+                self.allow_tailnet = allowed;
                 true
             }
 
@@ -1491,6 +1511,17 @@ impl Core {
                     return true;
                 }
                 self.note_other_vpns(res);
+            }
+
+            #[cfg(target_os = "macos")]
+            Results::TailnetServers { servers } => {
+                let is_news = self.tailnet_watch.is_some() && self.tailnet_servers.as_ref() != Some(&servers);
+                if is_news {
+                    tracing::info!(count = servers.len(), "tailnet control and DERP servers changed");
+                    self.tailnet_servers = Some(servers.clone());
+                    let request = RequestToRoot::TailnetServers { servers };
+                    let _ = self.outgoing_sender.send(CoreToWorker::RequestToRoot(request)).await;
+                }
             }
 
             Results::SurbRampTick => match self.phase.clone() {
@@ -3531,7 +3562,12 @@ impl Core {
     }
 
     fn note_other_vpns(&mut self, res: Result<Vec<foreign_vpn::ForeignTunnel>, foreign_vpn::Error>) {
-        let res = res.map(|tunnels| tunnels.into_iter().map(|tunnel| tunnel.name).collect::<Vec<_>>());
+        let allow_tailnet = self.allow_tailnet;
+        let refusing = |tunnel: &foreign_vpn::ForeignTunnel| !(tunnel.is_tailnet && allow_tailnet);
+        let res = res.map(|tunnels| {
+            let refusing: Vec<String> = tunnels.into_iter().filter(refusing).map(|tunnel| tunnel.name).collect();
+            refusing
+        });
         match res {
             Ok(interfaces) if interfaces != self.other_vpns => {
                 tracing::info!(?interfaces, "other VPN tunnels changed");
@@ -3540,6 +3576,31 @@ impl Core {
             Ok(_) => (),
             Err(error) => tracing::warn!(%error, "cannot check for other VPN tunnels"),
         }
+    }
+
+    /// Root passes tailscaled's servers only next to an up tunnel, so they are read only while connecting or connected.
+    #[cfg(target_os = "macos")]
+    fn sync_tailnet_watch(&mut self, results_sender: &mpsc::Sender<Results>) {
+        let is_connection = matches!(self.phase, Phase::Connecting(_) | Phase::Connected(_));
+        let should_watch = self.allow_tailnet && is_connection;
+        if should_watch == self.tailnet_watch.is_some() {
+            return;
+        }
+        if let Some(cancel) = self.tailnet_watch.take() {
+            cancel.cancel();
+            return;
+        }
+        let cancel = self.cancel_on_shutdown.child_token();
+        self.tailnet_watch = Some(cancel.clone());
+        // Root may hold a set from an earlier watch; the first read is always sent.
+        self.tailnet_servers = None;
+        let resolver = self.worker_params.wan_resolver().clone();
+        let results_sender = results_sender.clone();
+        tokio::spawn(async move {
+            cancel
+                .run_until_cancelled(runner::tailnet_servers_loop(resolver, results_sender))
+                .await;
+        });
     }
 
     /// Only a first connect checks for other VPNs: once a target is set, the killswitch must never wait on them.

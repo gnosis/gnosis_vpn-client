@@ -69,7 +69,7 @@ impl KillswitchSettings {
         KillswitchSettings {
             lockdown: change.lockdown.unwrap_or(self.lockdown),
             lan_lockdown: change.lan_lockdown.unwrap_or(self.lan_lockdown),
-            ..self
+            allow_tailnet: change.allow_tailnet.unwrap_or(self.allow_tailnet),
         }
     }
 
@@ -77,7 +77,7 @@ impl KillswitchSettings {
         ipc::KillswitchSettings {
             lockdown: self.lockdown,
             lan_lockdown: self.lan_lockdown,
-            allow_tailnet: false,
+            allow_tailnet: self.allow_tailnet,
         }
     }
 }

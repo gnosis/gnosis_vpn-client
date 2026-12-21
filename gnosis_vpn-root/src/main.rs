@@ -625,6 +625,7 @@ async fn daemon(args: cli::Cli) -> Result<(), exitcode::ExitCode> {
         reconnect_tx,
         kept_recovery_state,
         lan_lockdown,
+        persisted.settings.allow_tailnet,
         #[cfg(target_os = "macos")]
         worker_gid,
     )
@@ -1520,10 +1521,12 @@ impl DaemonState {
             tracing::error!(%error, "failed to persist killswitch settings - keeping the previous ones");
             return self.persisted.settings.reported();
         }
+        let tailnet_changed = settings.allow_tailnet != self.persisted.settings.allow_tailnet;
         self.persisted = changed;
         tracing::info!(
             lockdown = settings.lockdown,
             lan_lockdown = settings.lan_lockdown,
+            allow_tailnet = settings.allow_tailnet,
             "killswitch settings changed"
         );
         let _ = self
@@ -1532,6 +1535,21 @@ impl DaemonState {
                 lan_lockdown: settings.lan_lockdown,
             })
             .await;
+        let _ = self
+            .routing_actor_sender
+            .send(routing_actor::Msg::SetAllowTailnet {
+                allow_tailnet: settings.allow_tailnet,
+            })
+            .await;
+        if tailnet_changed
+            && matches!(self.shutdown_ongoing, Shutdown::None)
+            && let Some(ref mut child) = self.worker_child
+        {
+            let message = RootToWorker::AllowTailnet {
+                allowed: settings.allow_tailnet,
+            };
+            send_to_worker_lossy(message, &mut child.socket_writer).await;
+        }
         match killswitch_policy::lockdown_effect(&self.policy, settings.lockdown) {
             LockdownEffect::Block => self.block(ipc::BlockReason::Lockdown).await,
             LockdownEffect::Lift => self.lift_to_off().await,
@@ -1659,6 +1677,14 @@ impl DaemonState {
                 let _ = self
                     .routing_actor_sender
                     .send(routing_actor::Msg::UpdatePeerIps { peer_ips })
+                    .await;
+                Ok(())
+            }
+            #[cfg(target_os = "macos")]
+            RequestToRoot::TailnetServers { servers } => {
+                let _ = self
+                    .routing_actor_sender
+                    .send(routing_actor::Msg::SetTailnetServers { servers })
                     .await;
                 Ok(())
             }
@@ -2011,7 +2037,8 @@ impl DaemonState {
         let mut spawn_params = self
             .cli
             .spawn_params(owner.dirs.clone())
-            .with_wan_dns(self.wan_dns.clone());
+            .with_wan_dns(self.wan_dns.clone())
+            .with_allow_tailnet(self.persisted.settings.allow_tailnet);
         if self.killswitch_armed {
             spawn_params = spawn_params.armed();
         }

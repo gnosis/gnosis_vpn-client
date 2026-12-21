@@ -49,8 +49,7 @@ pub(super) const LAN_MULTICAST_NETS: [IpNetwork; 8] = [
 
 /// The tailnet passes only next to an up tunnel: while Blocked, tailscaled would forward MagicDNS to the WAN.
 pub(super) fn tailnet_passes(tunnel: &TunnelAccess) -> bool {
-    let _ = tunnel;
-    false
+    !matches!(tunnel, TunnelAccess::Closed)
 }
 
 cfg_if::cfg_if! {

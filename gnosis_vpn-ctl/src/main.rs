@@ -372,6 +372,7 @@ fn pretty_print(resp: &Response) {
         Response::SetKillswitch(settings) => {
             println!("Lockdown: {}", on_off(settings.lockdown));
             println!("LAN lockdown: {}", on_off(settings.lan_lockdown));
+            println!("Allow tailnet: {}", on_off(settings.allow_tailnet));
         }
         // Traffic capture is driven by the desktop app; the ctl never requests it.
         Response::TrafficInterfaces(_)

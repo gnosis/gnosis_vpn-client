@@ -13,7 +13,8 @@ use std::time::Duration;
 #[cfg(target_os = "macos")]
 use std::time::Instant;
 
-use gnosis_vpn_lib::killswitch::{self, Firewall, TunnelAccess};
+use gnosis_vpn_lib::foreign_vpn;
+use gnosis_vpn_lib::killswitch::{self, Firewall, Tailnet, TunnelAccess};
 use gnosis_vpn_lib::shell_command_ext::Logs;
 use gnosis_vpn_lib::wireguard;
 use tokio::sync::{mpsc, oneshot};
@@ -48,6 +49,15 @@ pub enum Msg {
     /// Fire-and-forget: rules follow at once, a live tunnel reconnects to rebuild its routes.
     SetLanLockdown {
         lan_lockdown: bool,
+    },
+    /// Fire-and-forget: the rules follow at once; on macOS a live tunnel reconnects for the scoped WAN default.
+    SetAllowTailnet {
+        allow_tailnet: bool,
+    },
+    /// Fire-and-forget: tailscaled's control and DERP servers as the worker reads them.
+    #[cfg(target_os = "macos")]
+    SetTailnetServers {
+        servers: Vec<std::net::IpAddr>,
     },
     DisableKillswitch,
     /// Fire-and-forget: update the peer bypass routes from a snapshot of announced peer IPv4 addresses.
@@ -87,6 +97,11 @@ struct Actor {
     applied_policy: Option<TunnelAccess>,
     /// Shapes both the firewall and the routes.
     lan_lockdown: bool,
+    /// The tailnet passes next to an up tunnel; on macOS it also shapes the routes.
+    allow_tailnet: bool,
+    /// Public unicast only; root passes them to root-owned sockets on the WAN.
+    #[cfg(target_os = "macos")]
+    tailnet_servers: Vec<std::net::IpAddr>,
     /// Asks root for the one reconnect path after a network change.
     reconnect_tx: mpsc::Sender<()>,
     /// The only gid the killswitch lets out.
@@ -117,6 +132,9 @@ struct SetupRequest {
     dns: Option<String>,
     /// The LAN bypass routes exist only without LAN lockdown.
     lan_lockdown: bool,
+    /// The scoped WAN default exists only with the tailnet allowed.
+    #[cfg(target_os = "macos")]
+    allow_tailnet: bool,
 }
 
 /// Reuse is only sound when the live device matches and the WAN its bypass routes use is unchanged.
@@ -128,6 +146,7 @@ impl Actor {
     fn new(
         kept_recovery_state: Option<bool>,
         lan_lockdown: bool,
+        allow_tailnet: bool,
         reconnect_tx: mpsc::Sender<()>,
         #[cfg(target_os = "macos")] worker_gid: u32,
     ) -> Result<Self, String> {
@@ -138,6 +157,9 @@ impl Actor {
             router: None,
             applied_policy: None,
             lan_lockdown,
+            allow_tailnet,
+            #[cfg(target_os = "macos")]
+            tailnet_servers: Vec::new(),
             reconnect_tx,
             #[cfg(target_os = "macos")]
             worker_gid,
@@ -181,7 +203,7 @@ impl Actor {
                 None
             }
             Msg::ApplyPolicy { tunnel, reply } => {
-                let result = self.apply_policy(tunnel);
+                let result = self.apply_policy(tunnel).await;
                 let start_monitor = result.is_ok();
                 let _ = reply.send(result);
                 if start_monitor {
@@ -191,7 +213,16 @@ impl Actor {
                 }
             }
             Msg::SetLanLockdown { lan_lockdown } => {
-                self.set_lan_lockdown(lan_lockdown);
+                self.set_lan_lockdown(lan_lockdown).await;
+                None
+            }
+            Msg::SetAllowTailnet { allow_tailnet } => {
+                self.set_allow_tailnet(allow_tailnet).await;
+                None
+            }
+            #[cfg(target_os = "macos")]
+            Msg::SetTailnetServers { servers } => {
+                self.set_tailnet_servers(servers).await;
                 None
             }
             Msg::DisableKillswitch => {
@@ -276,6 +307,8 @@ impl Actor {
             mtu,
             dns,
             lan_lockdown: self.lan_lockdown,
+            #[cfg(target_os = "macos")]
+            allow_tailnet: self.allow_tailnet,
         };
         if let Some(reused) = self.reuse_live_device(&request).await {
             return Ok(reused);
@@ -289,6 +322,8 @@ impl Actor {
             mtu,
             dns,
             lan_lockdown,
+            #[cfg(target_os = "macos")]
+            allow_tailnet,
         } = request.clone();
         #[cfg(target_os = "linux")]
         let built = routing::static_router(interface_address, mtu, dns, blokli_ip, lan_lockdown);
@@ -300,6 +335,7 @@ impl Actor {
             self.setup_remotes.clone(),
             blokli_ip,
             lan_lockdown,
+            allow_tailnet,
         );
         let mut router = match built {
             Ok(router) => router,
@@ -434,7 +470,7 @@ impl Actor {
         self.active_bypass = reconciled;
     }
 
-    fn apply_policy(&mut self, tunnel: TunnelAccess) -> Result<(), String> {
+    async fn apply_policy(&mut self, tunnel: TunnelAccess) -> Result<(), String> {
         let recovery_state = self
             .firewall
             .capture_recovery_state()
@@ -442,7 +478,7 @@ impl Actor {
         routing::sweep::record_killswitch(recovery_state);
         // Flushing PF states again would cut the HOPR flows opened while the killswitch was already up.
         let is_first_arm = self.applied_policy.is_none();
-        match self.send_rules(&tunnel, is_first_arm) {
+        match self.send_rules(&tunnel, is_first_arm).await {
             Ok(()) => {
                 self.applied_policy = Some(tunnel);
                 Ok(())
@@ -454,28 +490,23 @@ impl Actor {
         }
     }
 
-    fn reapply_policy(&mut self) {
+    async fn reapply_policy(&mut self) {
         let Some(tunnel) = self.applied_policy.take() else {
             return;
         };
         tracing::info!("re-applying killswitch after network change");
-        if let Err(error) = self.send_rules(&tunnel, false) {
+        if let Err(error) = self.send_rules(&tunnel, false).await {
             tracing::warn!(%error, "failed to re-apply killswitch after network change");
         }
         self.applied_policy = Some(tunnel);
     }
 
-    fn set_lan_lockdown(&mut self, lan_lockdown: bool) {
+    async fn set_lan_lockdown(&mut self, lan_lockdown: bool) {
         if self.lan_lockdown == lan_lockdown {
             return;
         }
         self.lan_lockdown = lan_lockdown;
-        if let Some(tunnel) = self.applied_policy.take() {
-            if let Err(error) = self.send_rules(&tunnel, false) {
-                tracing::warn!(%error, lan_lockdown, "failed to apply the LAN lockdown change");
-            }
-            self.applied_policy = Some(tunnel);
-        }
+        self.resend_rules("failed to apply the LAN lockdown change").await;
         if self.router.is_some() {
             tracing::info!(
                 lan_lockdown,
@@ -486,20 +517,86 @@ impl Actor {
         }
     }
 
-    #[cfg(target_os = "linux")]
-    fn send_rules(&mut self, tunnel: &TunnelAccess, first_arm: bool) -> Result<(), killswitch::Error> {
-        if first_arm {
-            return self.firewall.apply_policy(tunnel, self.lan_lockdown, None);
+    async fn set_allow_tailnet(&mut self, allow_tailnet: bool) {
+        if self.allow_tailnet == allow_tailnet {
+            return;
         }
-        self.firewall.reapply_policy(tunnel, self.lan_lockdown, None)
+        self.allow_tailnet = allow_tailnet;
+        self.resend_rules("failed to apply the allow tailnet change").await;
+        #[cfg(target_os = "macos")]
+        if self.router.is_some() {
+            tracing::info!(
+                allow_tailnet,
+                "allow tailnet changed - reconnecting to rebuild the routes"
+            );
+            // Never wait on root here: root may be waiting on this actor.
+            let _ = self.reconnect_tx.try_send(());
+        }
     }
 
     #[cfg(target_os = "macos")]
-    fn send_rules(&mut self, tunnel: &TunnelAccess, first_arm: bool) -> Result<(), killswitch::Error> {
+    async fn set_tailnet_servers(&mut self, servers: Vec<std::net::IpAddr>) {
+        let servers = public_unicast(servers);
+        if self.tailnet_servers == servers {
+            return;
+        }
+        tracing::info!(count = servers.len(), "tailnet servers changed");
+        self.tailnet_servers = servers;
+        self.resend_rules("failed to apply the tailnet servers").await;
+    }
+
+    async fn resend_rules(&mut self, failure: &'static str) {
+        let Some(tunnel) = self.applied_policy.take() else {
+            return;
+        };
+        if let Err(error) = self.send_rules(&tunnel, false).await {
+            tracing::warn!(%error, "{failure}");
+        }
+        self.applied_policy = Some(tunnel);
+    }
+
+    /// Looked up on every apply: a link event reapplies, so a tailnet that comes up later is picked up.
+    async fn tailnet(&mut self, tunnel: &TunnelAccess) -> Option<Tailnet> {
+        let needs_tailnet = self.allow_tailnet && !matches!(tunnel, TunnelAccess::Closed);
+        if !needs_tailnet {
+            return None;
+        }
+        let own = self.wg_interface_name.as_deref().unwrap_or(wireguard::WG_INTERFACE);
+        let interface = match foreign_vpn::tailnet_interface(own).await {
+            Ok(Some(interface)) => interface,
+            Ok(None) => return None,
+            Err(error) => {
+                tracing::warn!(%error, "cannot look up the tailnet interface");
+                return None;
+            }
+        };
+        #[cfg(target_os = "linux")]
+        return Some(Tailnet { interface });
+        #[cfg(target_os = "macos")]
+        return Some(Tailnet {
+            interface,
+            wan_interface: self.router.as_ref()?.wan_device()?,
+            control_servers: self.tailnet_servers.clone(),
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn send_rules(&mut self, tunnel: &TunnelAccess, first_arm: bool) -> Result<(), killswitch::Error> {
+        let tailnet = self.tailnet(tunnel).await;
+        if first_arm {
+            return self.firewall.apply_policy(tunnel, self.lan_lockdown, tailnet.as_ref());
+        }
+        self.firewall
+            .reapply_policy(tunnel, self.lan_lockdown, tailnet.as_ref())
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn send_rules(&mut self, tunnel: &TunnelAccess, first_arm: bool) -> Result<(), killswitch::Error> {
+        let tailnet = self.tailnet(tunnel).await;
         if first_arm {
             return self
                 .firewall
-                .apply_policy(tunnel, self.worker_gid, self.lan_lockdown, None);
+                .apply_policy(tunnel, self.worker_gid, self.lan_lockdown, tailnet.as_ref());
         }
         let worker_remotes: Vec<std::net::IpAddr> = self
             .setup_remotes
@@ -507,8 +604,13 @@ impl Actor {
             .chain(&self.active_bypass)
             .map(|ip| std::net::IpAddr::V4(*ip))
             .collect();
-        self.firewall
-            .reapply_policy(tunnel, self.worker_gid, self.lan_lockdown, None, &worker_remotes)
+        self.firewall.reapply_policy(
+            tunnel,
+            self.worker_gid,
+            self.lan_lockdown,
+            tailnet.as_ref(),
+            &worker_remotes,
+        )
     }
 
     async fn teardown(&mut self, firewall: ExitFirewall) {
@@ -530,11 +632,13 @@ pub fn start(
     reconnect_tx: mpsc::Sender<()>,
     kept_recovery_state: Option<bool>,
     lan_lockdown: bool,
+    allow_tailnet: bool,
     #[cfg(target_os = "macos")] worker_gid: u32,
 ) -> Result<(mpsc::Sender<Msg>, tokio::task::JoinHandle<()>), String> {
     let actor = Actor::new(
         kept_recovery_state,
         lan_lockdown,
+        allow_tailnet,
         reconnect_tx,
         #[cfg(target_os = "macos")]
         worker_gid,
@@ -623,7 +727,7 @@ async fn run(mut actor: Actor, mut receiver: mpsc::Receiver<Msg>, cancel: Cancel
                 debounce_started = None;
                 tracing::debug!(removed_link = ?removed_link, burst_affects_firewall, "network burst settled");
                 if burst_affects_firewall {
-                    actor.reapply_policy();
+                    actor.reapply_policy().await;
                 }
                 burst_affects_firewall = false;
                 if actor.should_reconnect(removed_link.take()).await {
@@ -645,7 +749,23 @@ async fn run(mut actor: Actor, mut receiver: mpsc::Receiver<Msg>, cancel: Cancel
 /// The worker reports these from Tailscale's own state; root lets nothing but a public server through.
 #[cfg(target_os = "macos")]
 fn public_unicast(servers: Vec<std::net::IpAddr>) -> Vec<std::net::IpAddr> {
-    servers
+    use std::net::IpAddr;
+    let is_public = |ip: &IpAddr| match ip {
+        IpAddr::V4(v4) => {
+            let octets = v4.octets();
+            let is_shared = octets[0] == 100 && (octets[1] & 0xc0) == 64;
+            let is_reserved = octets[0] == 0 || octets[0] >= 240;
+            let is_special =
+                v4.is_private() || v4.is_loopback() || v4.is_link_local() || v4.is_multicast() || v4.is_documentation();
+            !(is_shared || is_reserved || is_special)
+        }
+        IpAddr::V6(v6) => {
+            let is_global_unicast = (v6.segments()[0] & 0xe000) == 0x2000;
+            let is_documentation = v6.segments()[0] == 0x2001 && v6.segments()[1] == 0x0db8;
+            is_global_unicast && !is_documentation
+        }
+    };
+    servers.into_iter().filter(is_public).collect()
 }
 
 fn log_network_event(event: &NetworkEvent) {
@@ -693,7 +813,20 @@ mod tests {
             mtu: 1280,
             dns: Some("10.128.0.1".to_string()),
             lan_lockdown: false,
+            #[cfg(target_os = "macos")]
+            allow_tailnet: false,
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_allow_tailnet_change_rebuilds_the_device() {
+        let live = request("10.128.0.5/32");
+        let allowed = SetupRequest {
+            allow_tailnet: true,
+            ..request("10.128.0.5/32")
+        };
+        assert!(!can_reuse(Some(&live), &allowed, false));
     }
 
     #[test]

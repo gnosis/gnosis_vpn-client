@@ -23,7 +23,7 @@ use std::net::Ipv4Addr;
 use std::os::fd::{AsFd, BorrowedFd};
 
 use super::route_ops::{RouteOps, WanRoute};
-use super::route_ops_macos::DarwinRouteOps;
+use super::route_ops_macos::{self, DarwinRouteOps};
 use super::{Error, Routing, VPN_TUNNEL_SUBNET, bypass_nets, dns, ipv6_blackhole, sweep, tun};
 
 /// VPN split routes: two /1 halves cover all IPv4 space.
@@ -38,6 +38,7 @@ pub fn static_router(
     peer_ips: Vec<Ipv4Addr>,
     blokli_ip: Ipv4Addr,
     lan_lockdown: bool,
+    allow_tailnet: bool,
 ) -> Result<impl Routing, Error> {
     Ok(StaticRouter {
         interface_address,
@@ -47,8 +48,10 @@ pub fn static_router(
         peer_ips,
         blokli_ip,
         lan_lockdown,
+        allow_tailnet,
         route_ops: DarwinRouteOps,
         active_bypass_routes: Vec::new(),
+        scoped_wan_default: None,
         blackholes_added: false,
         tun: None,
         wg_interface_name: None,
@@ -74,9 +77,12 @@ struct StaticRouter {
     /// Real WAN-bound destination whose route picks the bypass device; a lookup key, never contacted.
     blokli_ip: Ipv4Addr,
     lan_lockdown: bool,
+    allow_tailnet: bool,
     route_ops: DarwinRouteOps,
     /// Bypass routes currently installed: (dest_cidr, wan_device).
     active_bypass_routes: Vec<(String, String)>,
+    /// The WAN device whose scoped default we added for the tailnet.
+    scoped_wan_default: Option<String>,
     /// Whether IPv6 blackhole cleanup is still required.
     blackholes_added: bool,
     /// The created TUN device; holding it keeps root's fd (and the interface) alive.
@@ -103,6 +109,7 @@ impl StaticRouter {
             dns_mechanism_applied: self.dns_mechanism,
             blackholes_added: self.blackholes_added,
             bypass_routes: self.active_bypass_routes.clone(),
+            scoped_wan_default: self.scoped_wan_default.clone(),
             ..sweep::TeardownState::default()
         });
     }
@@ -127,6 +134,31 @@ impl StaticRouter {
             if let Err(e) = self.route_ops.route_del(&cidr, &iface).await {
                 tracing::warn!(%e, cidr = %cidr, "failed to remove VPN route");
             }
+        }
+    }
+
+    /// Tailscale's extension binds its control sockets to the WAN; without a scoped default they get ENETUNREACH.
+    async fn add_tailnet_route(&mut self, device: &str, gateway: Option<&str>) {
+        let Some(gateway) = gateway.filter(|_| self.allow_tailnet) else {
+            return;
+        };
+        match route_ops_macos::add_scoped_default(gateway, device).await {
+            Ok(true) => {
+                self.scoped_wan_default = Some(device.to_string());
+                self.persist_teardown_state();
+            }
+            Ok(false) => tracing::debug!(%device, "scoped WAN default already present"),
+            Err(error) => tracing::warn!(%error, %device, "failed to add the scoped WAN default for the tailnet"),
+        }
+    }
+
+    async fn remove_tailnet_route(&mut self) {
+        let Some(device) = self.scoped_wan_default.clone() else {
+            return;
+        };
+        match route_ops_macos::delete_scoped_default(&device).await {
+            Ok(()) => self.scoped_wan_default = None,
+            Err(error) => tracing::warn!(%error, %device, "failed to remove the scoped WAN default"),
         }
     }
 
@@ -197,6 +229,8 @@ impl Routing for StaticRouter {
         let device = wan_route.device.clone();
         let gateway = wan_route.gateway.clone();
         tracing::debug!(device = %device, gateway = ?gateway, src_ip = ?wan_route.src_ip, "WAN interface for bypass routes");
+
+        self.add_tailnet_route(&device, gateway.as_deref()).await;
 
         // Phase 1: bypass routes before the TUN (avoids race with HOPR p2p connections)
         for ip in self.peer_ips.clone() {
@@ -308,6 +342,7 @@ impl Routing for StaticRouter {
             }
         }
         self.active_bypass_routes = failed;
+        self.remove_tailnet_route().await;
         self.wan_info = None;
         self.persist_teardown_state();
         self.wg_interface_name = None;
@@ -344,6 +379,10 @@ impl Routing for StaticRouter {
         self.active_bypass_routes.push((dest, device));
         self.persist_teardown_state();
         Ok(())
+    }
+
+    fn wan_device(&self) -> Option<String> {
+        self.wan_info.as_ref().map(|wan| wan.device.clone())
     }
 
     async fn remove_peer_bypass_route(&mut self, ip: Ipv4Addr) -> Result<(), Error> {

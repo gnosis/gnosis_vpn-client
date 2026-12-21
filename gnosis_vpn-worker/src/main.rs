@@ -62,6 +62,7 @@ enum IncomingResolution {
     Shutdown(exitcode::ExitCode),
     ShutdownToCore,
     ForceReconnectToCore,
+    AllowTailnetToCore(bool),
     SustainLoop,
 }
 
@@ -417,6 +418,13 @@ impl State {
                 self.wan_resolver.set_servers(servers);
                 IncomingResolution::SustainLoop
             }
+            RootToWorker::AllowTailnet { allowed } => {
+                let Some(pending) = &mut self.pending_startup else {
+                    return IncomingResolution::AllowTailnetToCore(allowed);
+                };
+                pending.spawn_params.set_allow_tailnet(allowed);
+                IncomingResolution::SustainLoop
+            }
             RootToWorker::ResponseFromRoot(response) => {
                 tracing::debug!(?response, "received response from root");
                 IncomingResolution::ResponseToCore(Box::new(response))
@@ -517,9 +525,12 @@ impl State {
                     return IncomingResolution::SustainLoop;
                 };
                 tracing::info!(network = worker_params.network(), "blokli network");
+                let mut worker_params = *worker_params;
+                // The lookup ran on a copy; a change since then landed on the pending params.
+                worker_params.set_allow_tailnet(pending.spawn_params.allow_tailnet());
                 self.start_core(
                     pending.config,
-                    *worker_params,
+                    worker_params,
                     pending.target_dest_id,
                     worker_to_core_receiver_wrapper,
                     core_to_worker_sender,
@@ -645,6 +656,9 @@ impl State {
                     IncomingResolution::ForceReconnectToCore => {
                         let _ = worker_to_core_sender.send(WorkerToCore::ForceReconnect).await;
                     }
+                    IncomingResolution::AllowTailnetToCore(allowed) => {
+                        let _ = worker_to_core_sender.send(WorkerToCore::AllowTailnet { allowed }).await;
+                    }
                     IncomingResolution::SustainLoop => {}
                     }
                 }
@@ -739,6 +753,35 @@ mod tests {
         assert_eq!(pending.target_dest_id, None);
         assert!(!pending.spawn_params.killswitch_armed());
         pending.lookup.abort();
+    }
+
+    #[tokio::test]
+    async fn allow_tailnet_before_core_init_lands_on_the_pending_params() {
+        let (root_end, _worker_end) = TokioUnixStream::pair().expect("socket pair");
+        let (_, writer) = io::split(root_end);
+        let mut state = State::new(BufWriter::new(writer));
+        state.pending_startup = Some(pending(None));
+
+        let resolution = state
+            .incoming_command(RootToWorker::AllowTailnet { allowed: true })
+            .await;
+
+        assert!(matches!(resolution, IncomingResolution::SustainLoop));
+        let pending = state.pending_startup.expect("still pending");
+        assert!(pending.spawn_params.allow_tailnet());
+    }
+
+    #[tokio::test]
+    async fn allow_tailnet_after_core_init_goes_to_the_core() {
+        let (root_end, _worker_end) = TokioUnixStream::pair().expect("socket pair");
+        let (_, writer) = io::split(root_end);
+        let mut state = State::new(BufWriter::new(writer));
+
+        let resolution = state
+            .incoming_command(RootToWorker::AllowTailnet { allowed: true })
+            .await;
+
+        assert!(matches!(resolution, IncomingResolution::AllowTailnetToCore(true)));
     }
 
     #[tokio::test]

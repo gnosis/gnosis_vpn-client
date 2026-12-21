@@ -114,6 +114,10 @@ pub trait Routing {
     /// Should be a no-op (return Ok) if routing is not yet set up.
     #[cfg(target_os = "macos")]
     async fn remove_peer_bypass_route(&mut self, ip: Ipv4Addr) -> Result<(), Error>;
+
+    /// The WAN interface captured at setup; `None` before setup or after teardown.
+    #[cfg(target_os = "macos")]
+    fn wan_device(&self) -> Option<String>;
 }
 
 #[cfg(test)]

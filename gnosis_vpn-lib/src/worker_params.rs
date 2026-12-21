@@ -123,6 +123,10 @@ impl SpawnParams {
         self.allow_tailnet = allow_tailnet;
     }
 
+    pub fn allow_tailnet(&self) -> bool {
+        self.allow_tailnet
+    }
+
     pub fn with_wan_dns(self, wan_dns: Vec<IpAddr>) -> Self {
         Self { wan_dns, ..self }
     }
@@ -203,7 +207,7 @@ impl WorkerParams {
             cow_api_url,
             killswitch_armed,
             wan_dns: _,
-            allow_tailnet: _,
+            allow_tailnet,
             user_dirs,
         } = spawn;
         Ok(Self {
@@ -212,7 +216,7 @@ impl WorkerParams {
             blokli_url,
             blokli_ip,
             spawned_armed: killswitch_armed,
-            allow_tailnet: false,
+            allow_tailnet,
             cow_api_url,
             wan_resolver,
             user_dirs,
@@ -344,6 +348,10 @@ impl WorkerParams {
 
     pub fn allow_tailnet(&self) -> bool {
         self.allow_tailnet
+    }
+
+    pub fn set_allow_tailnet(&mut self, allow_tailnet: bool) {
+        self.allow_tailnet = allow_tailnet;
     }
 
     pub fn wan_resolver(&self) -> &WanResolver {

@@ -61,6 +61,7 @@ impl TeardownState {
         self.dns_mechanism_applied.is_none()
             && !self.blackholes_added
             && self.bypass_routes.is_empty()
+            && self.scoped_wan_default.is_none()
             && !self.worker_routing
             && !self.killswitch_active
     }
@@ -145,6 +146,13 @@ pub async fn startup_sweep(leftover_killswitch: LeftoverKillswitch) -> Option<bo
         tracing::warn!("cannot restore leftover DNS because its interface name was not recorded");
     }
     state.bypass_routes = remove_bypass_routes(&state.bypass_routes).await;
+    #[cfg(target_os = "macos")]
+    if let Some(device) = state.scoped_wan_default.clone() {
+        match super::route_ops_macos::delete_scoped_default(&device).await {
+            Ok(()) => state.scoped_wan_default = None,
+            Err(e) => tracing::warn!(%e, %device, "failed to remove leftover scoped WAN default (continuing)"),
+        }
+    }
     #[cfg(target_os = "linux")]
     if state.worker_routing && remove_worker_routing().await {
         state.worker_routing = false;
@@ -280,6 +288,7 @@ fn record_routing_at(paths: &[PathBuf], routing: &TeardownState) {
         state.dns_mechanism_applied = routing.dns_mechanism_applied;
         state.blackholes_added = routing.blackholes_added;
         state.bypass_routes.clone_from(&routing.bypass_routes);
+        state.scoped_wan_default.clone_from(&routing.scoped_wan_default);
     });
 }
 
@@ -293,6 +302,7 @@ fn clear_routing_at(paths: &[PathBuf]) {
         state.dns_mechanism_applied = None;
         state.blackholes_added = false;
         state.bypass_routes.clear();
+        state.scoped_wan_default = None;
     });
 }
 
