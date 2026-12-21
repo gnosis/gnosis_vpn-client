@@ -1,4 +1,6 @@
 //! Root stops the worker over its socket, so a stop signal from anywhere else ends it like any process.
+// macOS: the worker refuses to start outside root's spawn, which sets its groups.
+#![cfg(target_os = "linux")]
 
 use std::io::{BufRead, BufReader};
 use std::os::unix::net::UnixStream;
