@@ -673,6 +673,30 @@ mod tests {
         assert!(!can_reuse(None, &request("10.128.0.5/32"), false));
     }
 
+    // Root sends Stop and cancels right after; the Stop must win every time.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_queued_stop_decides_the_exit_firewall_even_when_cancelled() {
+        for _ in 0..64 {
+            let mut actor = Actor::new(None).expect("actor");
+            let (sender, receiver) = mpsc::channel(1);
+            let (reconnect_tx, _reconnect_rx) = mpsc::channel(1);
+            let cancel = CancellationToken::new();
+            sender
+                .send(Msg::Stop {
+                    firewall: ExitFirewall::Reset,
+                })
+                .await
+                .expect("send");
+            cancel.cancel();
+
+            assert_eq!(
+                serve(&mut actor, receiver, cancel, reconnect_tx).await,
+                ExitFirewall::Reset
+            );
+        }
+    }
+
     #[test]
     fn route_events_do_not_trigger_a_killswitch_reapply() {
         assert!(!event_affects_firewall(&NetworkEvent::RouteAdded));
