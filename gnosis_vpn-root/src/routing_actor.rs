@@ -3,7 +3,7 @@
 //! Serialises all routing and firewall mutations through a single message queue so that
 //! setup, teardown, and policy changes cannot interleave.
 //!
-//! The killswitch passes the worker by identity; macOS still routes its WAN destinations by `/32` until CORE-1581.
+//! The killswitch passes the worker by identity; macOS still routes its WAN destinations by `/32`.
 
 #[cfg(target_os = "macos")]
 use std::collections::HashSet;

@@ -126,8 +126,7 @@ pub enum Response {
     FundPixPool(FundPixPoolResponse),
     Refuel(RefuelResponse),
     SetMode(SetModeResponse),
-    /// The settings now in force.
-    SetKillswitch(KillswitchSettings),
+    SetKillswitch(SetKillswitchResponse),
     TrafficInterfaces(Vec<traffic::Interface>),
     TrafficStart(traffic::StartReply),
     TrafficRead(traffic::ReadResponse),
@@ -211,7 +210,7 @@ pub enum BlockReason {
     StateUnreadable,
 }
 
-/// Why the worker cannot run; a respawn would fail the same way.
+/// Why the worker cannot run; respawns fail the same way until the cause is fixed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum WorkerFailure {
@@ -957,6 +956,15 @@ pub enum SetModeResponse {
     Unchanged,
     /// The configuration has no bootstrap node set.
     Unavailable,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum SetKillswitchResponse {
+    /// The settings now in force.
+    Applied { settings: KillswitchSettings },
+    /// Root cannot trust its persisted state; only Disconnect rewrites it.
+    StateUnreadable,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

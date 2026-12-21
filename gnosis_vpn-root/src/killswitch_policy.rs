@@ -102,6 +102,33 @@ pub fn lockdown_effect(policy: &ipc::Policy, lockdown: bool) -> LockdownEffect {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SettingsDecision {
+    Keep,
+    Store(KillswitchSettings),
+    Refuse,
+}
+
+/// Rewriting an untrusted file would end the block at the next start; only Disconnect may replace it.
+pub fn settings_decision(
+    policy: &ipc::Policy,
+    current: KillswitchSettings,
+    change: SettingsChange,
+) -> SettingsDecision {
+    let settings = current.changed(change);
+    let state_unreadable = *policy
+        == ipc::Policy::Blocked {
+            reason: ipc::BlockReason::StateUnreadable,
+        };
+    if state_unreadable {
+        return SettingsDecision::Refuse;
+    }
+    if settings == current {
+        return SettingsDecision::Keep;
+    }
+    SettingsDecision::Store(settings)
+}
+
 /// Where Disconnect, StopClient and a lifting stop leave the firewall.
 pub fn policy_after_lift(settings: &KillswitchSettings) -> ipc::Policy {
     if settings.lockdown {
@@ -372,6 +399,21 @@ pub fn startup_plan(persisted: &Result<Option<PersistedKillswitch>, StateError>)
     StartupPlan::Reset
 }
 
+/// What root does with the firewall before it reads the config or opens its socket.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StartupFirewall {
+    Reset,
+    /// After a reboot on macOS no firewall is left, so traffic flows until root blocks.
+    BlockFirst,
+}
+
+pub fn startup_firewall(plan: &StartupPlan) -> StartupFirewall {
+    match plan {
+        StartupPlan::Reset => StartupFirewall::Reset,
+        StartupPlan::Block { .. } => StartupFirewall::BlockFirst,
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EarlyBoot {
@@ -446,37 +488,23 @@ pub fn arm_request_is_current(shutdown: Shutdown, connect_in_force: bool) -> boo
     matches!(shutdown, Shutdown::None) && connect_in_force
 }
 
-/// A request that may bring a worker up while none runs.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SpawnRequest {
-    StartClient,
-    Connect,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum SpawnDecision {
-    Spawn,
-    /// Answer with the stored cause; the worker stays down.
-    Refuse {
-        cause: ipc::WorkerFailure,
-    },
-    /// Answer as today without a worker.
-    StayOffline,
-}
-
-/// A permanent failure only clears on Disconnect or a new Connect, never on the app's repeated StartClient.
-pub fn spawn_decision(policy: &ipc::Policy, request: SpawnRequest) -> SpawnDecision {
-    let failed_cause = match policy {
+/// A Connect respawns the worker only here; elsewhere it needs a running worker.
+pub fn is_worker_failed(policy: &ipc::Policy) -> bool {
+    matches!(
+        policy,
         ipc::Policy::Blocked {
-            reason: ipc::BlockReason::WorkerFailed { cause },
-        } => Some(*cause),
-        _ => None,
-    };
-    match (request, failed_cause) {
-        (SpawnRequest::StartClient, Some(cause)) => SpawnDecision::Refuse { cause },
-        (SpawnRequest::StartClient, None) => SpawnDecision::Spawn,
-        (SpawnRequest::Connect, Some(_)) => SpawnDecision::Spawn,
-        (SpawnRequest::Connect, None) => SpawnDecision::StayOffline,
+            reason: ipc::BlockReason::WorkerFailed { .. }
+        }
+    )
+}
+
+/// The failure stays in Status until the respawned worker arms the killswitch, so repeated StartClient attempts don't flip it.
+pub fn policy_after_spawn(policy: &ipc::Policy, secured: bool) -> ipc::Policy {
+    if !secured || is_worker_failed(policy) {
+        return policy.clone();
+    }
+    ipc::Policy::Blocked {
+        reason: ipc::BlockReason::Reconnecting,
     }
 }
 
@@ -811,6 +839,22 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_start_that_keeps_the_block_applies_it_before_the_config_is_read() {
+        let unreadable = Err(StateError::Untrusted {
+            path: PathBuf::from(STATE_FILE),
+        });
+        for loaded in [Ok(Some(connected())), Ok(Some(idle_in_lockdown())), unreadable] {
+            let plan = startup_plan(&loaded);
+            assert_eq!(startup_firewall(&plan), StartupFirewall::BlockFirst, "{plan:?}");
+        }
+    }
+
+    #[test]
+    fn an_unsecured_start_resets_the_firewall() {
+        assert_eq!(startup_firewall(&StartupPlan::Reset), StartupFirewall::Reset);
+    }
+
     // Early boot
 
     #[cfg(target_os = "linux")]
@@ -948,6 +992,57 @@ mod tests {
         );
     }
 
+    fn state_unreadable() -> ipc::Policy {
+        ipc::Policy::Blocked {
+            reason: ipc::BlockReason::StateUnreadable,
+        }
+    }
+
+    // Rewriting the file would end the block at the next start, and the caller must learn why nothing changed.
+    #[test]
+    fn a_settings_change_under_an_unreadable_state_is_refused() {
+        let current = KillswitchSettings::default();
+        let changes = [
+            SettingsChange {
+                lockdown: Some(true),
+                ..SettingsChange::default()
+            },
+            SettingsChange {
+                allow_tailnet: Some(true),
+                ..SettingsChange::default()
+            },
+            SettingsChange::default(),
+        ];
+        for change in changes {
+            let decision = settings_decision(&state_unreadable(), current, change);
+            assert_eq!(decision, SettingsDecision::Refuse, "{change:?}");
+        }
+    }
+
+    #[test]
+    fn a_settings_change_is_stored() {
+        let change = SettingsChange {
+            lockdown: Some(true),
+            ..SettingsChange::default()
+        };
+        let change = settings_decision(&ipc::Policy::Off, KillswitchSettings::default(), change);
+        let expected = KillswitchSettings {
+            lockdown: true,
+            ..KillswitchSettings::default()
+        };
+        assert_eq!(change, SettingsDecision::Store(expected));
+    }
+
+    #[test]
+    fn an_unchanged_setting_is_kept() {
+        let change = SettingsChange {
+            lockdown: Some(false),
+            ..SettingsChange::default()
+        };
+        let change = settings_decision(&ipc::Policy::Off, KillswitchSettings::default(), change);
+        assert_eq!(change, SettingsDecision::Keep);
+    }
+
     #[test]
     fn disconnect_without_lockdown_goes_off() {
         assert_eq!(policy_after_lift(&KillswitchSettings::default()), ipc::Policy::Off);
@@ -1067,64 +1162,40 @@ mod tests {
         }
     }
 
-    // The app re-sends StartClient every few seconds; a permanent failure must not respawn on each.
     #[test]
-    fn start_client_after_a_permanent_worker_failure_is_refused_with_the_stored_error() {
-        let decision = spawn_decision(&worker_failed(), SpawnRequest::StartClient);
-        assert_eq!(
-            decision,
-            SpawnDecision::Refuse {
-                cause: ipc::WorkerFailure::DataUnavailable
-            }
-        );
+    fn a_permanent_worker_failure_is_recognised() {
+        assert!(is_worker_failed(&worker_failed()));
     }
 
     #[test]
-    fn start_client_spawns_when_off_or_reconnecting() {
+    fn other_policies_are_no_worker_failure() {
         let reconnecting = ipc::Policy::Blocked {
             reason: ipc::BlockReason::Reconnecting,
         };
         for policy in [ipc::Policy::Off, reconnecting] {
-            assert_eq!(
-                spawn_decision(&policy, SpawnRequest::StartClient),
-                SpawnDecision::Spawn,
-                "{policy:?}"
-            );
+            assert!(!is_worker_failed(&policy), "{policy:?}");
         }
     }
 
+    // Clients repeat StartClient while the failure lasts; each attempt must not flip Status.
     #[test]
-    fn a_new_connect_after_a_permanent_worker_failure_spawns() {
-        assert_eq!(
-            spawn_decision(&worker_failed(), SpawnRequest::Connect),
-            SpawnDecision::Spawn
-        );
+    fn a_respawn_keeps_a_permanent_worker_failure_in_status() {
+        assert_eq!(policy_after_spawn(&worker_failed(), true), worker_failed());
     }
 
     #[test]
-    fn disconnect_under_lockdown_clears_a_worker_failure_to_the_lockdown_block() {
-        let lifted = policy_after_lift(&idle_in_lockdown().settings);
-        assert_eq!(
-            lifted,
-            ipc::Policy::Blocked {
-                reason: ipc::BlockReason::Lockdown
-            }
-        );
-        assert_eq!(spawn_decision(&lifted, SpawnRequest::StartClient), SpawnDecision::Spawn);
-    }
-
-    #[test]
-    fn connect_without_a_worker_otherwise_stays_offline() {
+    fn a_respawn_of_a_secured_worker_otherwise_reconnects() {
         let reconnecting = ipc::Policy::Blocked {
             reason: ipc::BlockReason::Reconnecting,
         };
-        for policy in [ipc::Policy::Off, reconnecting] {
-            assert_eq!(
-                spawn_decision(&policy, SpawnRequest::Connect),
-                SpawnDecision::StayOffline,
-                "{policy:?}"
-            );
+        for policy in [ipc::Policy::Off, ipc::Policy::Connected, reconnecting.clone()] {
+            assert_eq!(policy_after_spawn(&policy, true), reconnecting, "{policy:?}");
         }
+    }
+
+    #[test]
+    fn a_respawn_of_an_unsecured_worker_keeps_the_policy() {
+        assert_eq!(policy_after_spawn(&ipc::Policy::Off, false), ipc::Policy::Off);
     }
 
     #[test]

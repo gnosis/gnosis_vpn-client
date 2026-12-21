@@ -128,7 +128,9 @@ fn respond(request: Request, run_mode: RunMode) -> Response {
         Request::StartClient { .. } => Response::StartClient(StartClientResponse::Started),
         Request::StopClient => Response::StopClient(StopClientResponse::Stopped),
         Request::SetMode { .. } => Response::SetMode(SetModeResponse::Unavailable),
-        Request::SetKillswitch { .. } => Response::SetKillswitch(KillswitchSettings::default()),
+        Request::SetKillswitch { .. } => Response::SetKillswitch(SetKillswitchResponse::Applied {
+            settings: KillswitchSettings::default(),
+        }),
         Request::Destinations => Response::Destinations(vec![]),
         Request::Probe { .. } => Response::Probe(ProbeResponse::DestinationNotFound),
         Request::Unprobe => Response::Unprobe(UnprobeResponse::NotProbing),

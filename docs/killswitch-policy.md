@@ -80,8 +80,8 @@ struct KillswitchSettings { lockdown: bool, lan_lockdown: bool, allow_tailnet: b
   that no one else can write.
 - **Missing** means nothing persisted. **Unreadable or untrusted** means Blocked with
   `StateUnreadable` and no worker. Disconnect lifts and rewrites the file; every other stop except
-  uninstall keeps the block. Settings changes are ignored until then, since rewriting the file would
-  end the block at the next start.
+  uninstall keeps the block. Until then `SetKillswitch` is refused with `StateUnreadable`, since
+  rewriting the file would end the block at the next start.
 - **Settings** live only in this file and change only over `SetKillswitch`. The config key
   `connection.lan_lockdown` is not read; a leftover is reported as an unsupported key.
 
@@ -168,12 +168,16 @@ the table otherwise.
 3. Secured, lockdown or unreadable: keep the firewall the previous root left. Otherwise reset it.
 4. Sweep routing leftovers (bypass routes, blackholes, DNS). They belong to a dead tunnel; the
    reconnect rebuilds them.
-5. Read the config, open the socket, start the routing actor.
-6. Secured, lockdown or unreadable: apply Blocked.
-7. Secured: restore owner, mode and target, then spawn the owner's worker, which reconnects to the
+5. Secured, lockdown or unreadable: apply Blocked at once, tailnet shut. Blocked needs only the state
+   file (LAN rules included), the firewall and the worker identity, no config and no network
+   interface.
+6. Read the config, open the socket, start the routing actor.
+7. Secured, lockdown or unreadable: hand Blocked to the routing actor, which lets the tailnet through
+   when allowed and re-asserts the block on network changes.
+8. Secured: restore owner, mode and target, then spawn the owner's worker, which reconnects to the
    target.
 
-The worker dies with root on both OSes, so step 7 runs after every root crash.
+The worker dies with root on both OSes, so step 8 runs after every root crash.
 
 ## Worker exits
 
@@ -182,17 +186,20 @@ Root decides by the worker's exit status, never by a message from it.
 | Exit                       | Secured                                  | Not secured     |
 | -------------------------- | ---------------------------------------- | --------------- |
 | clean, no stop requested   | respawn at once                          | respawn at once |
-| permanent code (see below) | Blocked, `WorkerFailed`, no retry        | forget owner    |
+| permanent code (see below) | Blocked, `WorkerFailed`                  | forget owner    |
 | any other code or a signal | Blocked, respawn after a backoff         | forget owner    |
 | spawn failed               | Blocked, `WorkerFailed { start_failed }` | forget owner    |
 | requested stop             | forget owner                             | forget owner    |
 
 - The backoff starts at 1 s, doubles up to 30 s and has no limit. Reaching Connected resets it.
-- Under `WorkerFailed`, owner and target stay. `StartClient` is answered with the cause as a sentence
-  (`SpawnFailed`) and spawns nothing. Disconnect or a new Connect clears it.
+- Under `WorkerFailed`, owner and target stay. Root keeps no retry of its own: each `StartClient` or
+  Connect respawns the worker, so it recovers once the cause is fixed outside Gnosis VPN. Status
+  keeps `WorkerFailed` through failed attempts, each updating the `cause`, until the respawned worker
+  arms the killswitch for the persisted target. Disconnect lifts it.
+- Root logs the failure when it starts or its cause changes; identical repeats log at debug.
 
-Permanent exit codes are the sysexits a respawn cannot fix. `WorkerFailed` carries a typed `cause`,
-so user interfaces show a plain message without parsing text; the detail goes to root's log.
+Permanent exit codes are the sysexits a respawn cannot fix until the user acts. `WorkerFailed`
+carries a typed `cause`, so user interfaces show a plain message without parsing text; the detail goes to root's log.
 
 | Exit code | Meaning                                                   | `cause`                        |
 | --------- | --------------------------------------------------------- | ------------------------------ |
@@ -201,8 +208,8 @@ so user interfaces show a plain message without parsing text; the detail goes to
 | 64, 78    | usage or configuration rejected                           | `invalid_config { exit_code }` |
 | –         | root could not start the worker                           | `start_failed`                 |
 
-A locked encrypted home at boot therefore stays Blocked with `data_unavailable`. A new Connect after
-login respawns the worker for the persisted owner.
+A locked encrypted home at boot therefore stays Blocked with `data_unavailable`. After login, the
+next `StartClient` or Connect respawns the worker for the persisted owner.
 
 ## Early-boot block
 
@@ -214,8 +221,9 @@ network comes up.
   (its worker rule matches nothing yet: no mark program is attached before the service starts);
   otherwise it touches nothing, so users who never connected see no boot-time block. The LAN rules
   follow the persisted `lan_lockdown`; an unreadable state blocks the LAN too.
-- **macOS:** there is no early-boot block; launchd has no equivalent of `network-pre.target`. The firewall a previous root left
-  stays across a service restart; after a reboot, Blocked comes up with root's startup.
+- **macOS:** there is no early-boot block; launchd has no equivalent of `network-pre.target`. The
+  firewall a previous root left stays across a service restart; after a reboot, root applies Blocked
+  right after its worker identity check.
 
 ## Worker egress identity
 
@@ -352,8 +360,10 @@ DHCP, NDP and LAN match any interface, so the tunnel verdict must come first.
 ```rust
 // Request, owner-gated like StopClient; changes only the settings given, none just reads them
 SetKillswitch { lockdown: Option<bool>, lan_lockdown: Option<bool>, allow_tailnet: Option<bool> },
-// Response: the settings in force
-SetKillswitch(KillswitchSettings),
+// Response
+SetKillswitch(SetKillswitchResponse),
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum SetKillswitchResponse { Applied { settings: KillswitchSettings }, StateUnreadable }
 
 // Status
 pub killswitch: KillswitchStatus,
