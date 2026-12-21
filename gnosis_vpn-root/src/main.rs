@@ -2393,6 +2393,62 @@ mod tests {
         Ok(())
     }
 
+    /// INFO lines this thread logs while the guard lives.
+    #[derive(Clone, Default)]
+    struct InfoLines(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for InfoLines {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("lock").extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl InfoLines {
+        fn capture(&self) -> tracing::subscriber::DefaultGuard {
+            let subscriber = tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::INFO)
+                .with_ansi(false)
+                .with_writer({
+                    let lines = self.clone();
+                    move || lines.clone()
+                })
+                .finish();
+            tracing::subscriber::set_default(subscriber)
+        }
+
+        fn count(&self, message: &str) -> usize {
+            let text = String::from_utf8(self.0.lock().expect("lock").clone()).expect("utf8");
+            text.lines().filter(|line| line.contains(message)).count()
+        }
+    }
+
+    // Clients repeat StartClient every few seconds while a permanent failure lasts; the target holds the countdown.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_repeated_ignite_with_the_same_duration_logs_once() {
+        let lines = InfoLines::default();
+        let _guard = lines.capture();
+        let (sender, receiver) = mpsc::channel(32);
+        let (cancel, _expired) = keep_alive_timer(receiver).await.expect("timer");
+        let duration = Duration::from_secs(14400);
+
+        for _ in 0..3 {
+            sender.send(KeepAliveInstruction::Ignite(duration)).await.expect("send");
+            sender.send(KeepAliveInstruction::Suspend).await.expect("send");
+        }
+        while sender.capacity() < sender.max_capacity() {
+            tokio::task::yield_now().await;
+        }
+        tokio::task::yield_now().await;
+        cancel.cancel();
+
+        assert_eq!(lines.count("ignite keep alive timer"), 1);
+    }
+
     #[test]
     fn daemon_lock_excludes_another_instance_until_released() -> anyhow::Result<()> {
         let path = std::env::temp_dir().join(format!("gvpn-daemon-lock-{}", std::process::id()));

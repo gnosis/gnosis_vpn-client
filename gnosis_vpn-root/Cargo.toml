@@ -39,8 +39,9 @@ libc.workspace   = true
 rustix.workspace = true
 
 [dev-dependencies]
-anyhow.workspace   = true
-tempfile.workspace = true
+anyhow.workspace             = true
+tempfile.workspace           = true
+tracing-subscriber.workspace = true
 
 [features]
 default   = ["pix-curvy"]
