@@ -1987,10 +1987,7 @@ impl DaemonState {
         worker_command.uid(owner.uid).gid(owner.gid);
         // pf passes the worker by this gid; the worker verifies it holds nothing else.
         #[cfg(target_os = "macos")]
-        {
-            let ids = worker_identity::spawn_ids(&owner, self.worker_gid);
-            worker_command.uid(ids.uid).gid(ids.gid);
-        }
+        worker_command.uid(owner.uid).gid(self.worker_gid);
 
         // Before spawn, so only the startup send can fail with a worker running, and that path kills it.
         parent_socket.set_nonblocking(true).map_err(|err| {

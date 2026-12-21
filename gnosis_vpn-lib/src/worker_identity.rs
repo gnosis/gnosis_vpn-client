@@ -7,8 +7,6 @@ use std::path::{Path, PathBuf};
 
 #[cfg(target_os = "macos")]
 use crate::shell_command_ext::{self, Logs, ShellCommandExt};
-#[cfg(target_os = "macos")]
-use crate::worker::WorkerOwner;
 
 #[derive(Debug, Error)]
 pub enum Error {
@@ -240,22 +238,6 @@ fn user_records(gids: &str) -> Vec<UserRecord> {
         .collect()
 }
 
-#[cfg(target_os = "macos")]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SpawnIds {
-    pub uid: u32,
-    pub gid: u32,
-}
-
-/// The worker runs as its owner but on the worker gid, the only thing pf passes.
-#[cfg(target_os = "macos")]
-pub fn spawn_ids(owner: &WorkerOwner, worker_gid: u32) -> SpawnIds {
-    SpawnIds {
-        uid: owner.uid,
-        gid: worker_gid,
-    }
-}
-
 #[cfg(all(test, target_os = "macos"))]
 mod settle_tests {
     use super::*;
@@ -432,24 +414,5 @@ mod macos_tests {
         let users = user_records("someone             20\n_spotlight          89\n");
         assert_eq!(users.len(), 2);
         assert_eq!(users[1].primary_gid, 89);
-    }
-
-    #[test]
-    fn spawn_ids_use_the_worker_gid() {
-        let home = tempfile::tempdir().expect("tempdir");
-        let owner = WorkerOwner {
-            uid: 501,
-            gid: 20,
-            name: "someone".into(),
-            home: home.path().to_path_buf(),
-            dirs: crate::dirs::user_dirs(home.path()),
-        };
-        assert_eq!(
-            spawn_ids(&owner, WORKER_GID),
-            SpawnIds {
-                uid: 501,
-                gid: WORKER_GID
-            }
-        );
     }
 }
