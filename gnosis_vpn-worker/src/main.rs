@@ -304,14 +304,18 @@ async fn send_to_root(
 }
 
 fn main() {
+    let args = cli::parse();
     // Before the runtime starts threads and before any file or socket exists.
     if let Err(error) = settle_identity() {
-        eprintln!("refusing to run: {error}");
+        // Root logged this cause on the first attempt.
+        if args.startup_log == StartupLog::Full {
+            eprintln!("refusing to run: {error}");
+        }
         process::exit(exitcode::NOPERM);
     }
     match hopr_lib::prepare_tokio_runtime(None, None, None) {
         Ok(rt) => {
-            rt.block_on(main_inner());
+            rt.block_on(main_inner(args));
         }
         Err(e) => {
             eprintln!("error preparing tokio runtime: {}", e);
@@ -332,9 +336,7 @@ fn settle_identity() -> Result<(), worker_identity::Error> {
     worker_identity::settle_worker_ids()
 }
 
-async fn main_inner() {
-    let args = cli::parse();
-
+async fn main_inner(args: cli::Cli) {
     let _app_nap_token = gnosis_vpn_lib::app_nap::disable("Gnosis VPN session monitoring requires timely execution");
 
     match daemon(args).await {
