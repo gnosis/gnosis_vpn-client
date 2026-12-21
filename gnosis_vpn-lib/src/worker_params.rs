@@ -346,6 +346,10 @@ impl WorkerParams {
         self.spawned_armed
     }
 
+    pub fn lift_killswitch(&mut self) {
+        self.spawned_armed = false;
+    }
+
     pub fn allow_tailnet(&self) -> bool {
         self.allow_tailnet
     }
