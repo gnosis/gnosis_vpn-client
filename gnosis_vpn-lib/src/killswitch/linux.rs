@@ -75,11 +75,14 @@ enum Protocol {
 /// Applies a default-drop policy: all traffic blocked unless it matches
 /// loopback, DHCP, NDP, the WireGuard tunnel interface, or an explicitly
 /// listed IP.
-pub struct Firewall;
+pub struct Firewall {
+    /// A previous process's table: until an apply of ours succeeds, a failed one must not remove it.
+    kept_table: bool,
+}
 
 impl Firewall {
     pub fn new() -> Result<Self, Error> {
-        Ok(Firewall)
+        Ok(Firewall { kept_table: false })
     }
 
     /// Capture platform firewall state that must survive a daemon crash.
@@ -92,7 +95,9 @@ impl Firewall {
     pub fn adopt_recovery_state(&mut self, _was_enabled: Option<PfWasEnabled>) {}
 
     /// Take over the table a previous process kept.
-    pub fn adopt_kept_policy(&mut self) {}
+    pub fn adopt_kept_policy(&mut self) {
+        self.kept_table = true;
+    }
 
     /// Apply killswitch policy: block everything except `allowed_ips` and infrastructure.
     /// When `lan_lockdown` is false, private LAN ranges are also let through.
@@ -103,8 +108,12 @@ impl Firewall {
         lan_lockdown: bool,
     ) -> Result<(), Error> {
         let Err(error) = send_policy(tunnel, allowed_ips, lan_lockdown) else {
+            self.kept_table = false;
             return Ok(());
         };
+        if self.kept_table {
+            return Err(error);
+        }
         // A lost ACK can hide a committed table; don't leave a lockdown root thinks failed.
         if let Err(reset_error) = self.reset_policy() {
             tracing::warn!(error = %reset_error, "failed to remove killswitch table after failed apply");
@@ -125,6 +134,7 @@ impl Firewall {
 
     /// Remove the killswitch table, restoring normal networking.
     pub fn reset_policy(&mut self) -> Result<(), Error> {
+        self.kept_table = false;
         let table = Table::new(TABLE_NAME, ProtoFamily::Inet);
         let mut batch = Batch::new();
         // Add-then-Del avoids ENOENT if the table was never created.
