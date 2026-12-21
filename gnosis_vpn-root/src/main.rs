@@ -2493,6 +2493,66 @@ mod tests {
         Ok(())
     }
 
+    /// A running worker; the returned lines are what root sends it.
+    fn attach_worker(state: &mut DaemonState) -> anyhow::Result<io::Lines<BufReader<TokioUnixStream>>> {
+        let (root_end, worker_end) = TokioUnixStream::pair()?;
+        let (_, writer_half) = io::split(root_end);
+        let (tun_fd_socket, child_tun_socket) = UnixStream::pair()?;
+        state.worker_child = Some(WorkerChild {
+            socket_writer: BufWriter::new(writer_half),
+            cancel: CancellationToken::new(),
+            tun_fd_socket,
+            _child_tun_socket: child_tun_socket,
+            kill: CancellationToken::new(),
+        });
+        Ok(BufReader::new(worker_end).lines())
+    }
+
+    // Root may start before the network; the servers it brings must reach the worker whatever the policy.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_network_change_hands_only_new_wan_dns_to_the_worker_in_every_policy() -> anyhow::Result<()> {
+        use routing_actor::{NetworkChange, SessionAction};
+        let servers: Vec<IpAddr> = vec!["192.0.2.53".parse()?];
+        let policies = [
+            ipc::Policy::Off,
+            ipc::Policy::Blocked {
+                reason: ipc::BlockReason::Reconnecting,
+            },
+            ipc::Policy::Blocked {
+                reason: ipc::BlockReason::Lockdown,
+            },
+            ipc::Policy::Connecting,
+            ipc::Policy::Connected,
+        ];
+        for policy in policies {
+            let dir = tempfile::tempdir()?;
+            let (mut state, _applied) = daemon_state(dir.path());
+            state.policy = policy.clone();
+            let mut worker = attach_worker(&mut state)?;
+
+            for wan_dns in [servers.clone(), servers.clone(), Vec::new()] {
+                state
+                    .incoming_network_change(NetworkChange {
+                        wan_dns,
+                        session: SessionAction::Keep,
+                    })
+                    .await;
+            }
+            state.worker_child = None;
+
+            let mut sent = Vec::new();
+            while let Some(line) = worker.next_line().await? {
+                sent.push(serde_json::from_str::<RootToWorker>(&line)?);
+            }
+            assert_eq!(sent.len(), 1, "{policy:?}: {sent:?}");
+            assert!(
+                matches!(&sent[0], RootToWorker::WanDns { servers: sent_servers } if *sent_servers == servers),
+                "{policy:?}: {sent:?}"
+            );
+        }
+        Ok(())
+    }
+
     /// INFO lines this thread logs while the guard lives.
     #[derive(Clone, Default)]
     struct InfoLines(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);

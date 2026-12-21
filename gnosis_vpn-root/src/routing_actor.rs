@@ -695,6 +695,51 @@ mod tests {
         }
     }
 
+    // A worker in Off still needs the network's DNS servers; rules without a worker still need re-applying.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_device_monitor_watches_while_a_worker_runs_or_rules_hold() {
+        let mut actor = Actor::new(None).expect("actor");
+        assert!(!actor.wants_monitor());
+
+        actor.handle(Msg::WorkerStarted).await;
+        assert!(actor.wants_monitor());
+        actor.handle(Msg::WorkerExited).await;
+        assert!(!actor.wants_monitor());
+
+        actor.applied_policy = Some(AppliedPolicy {
+            tunnel: TunnelAccess::Closed,
+            lan_lockdown: false,
+        });
+        assert!(actor.wants_monitor());
+    }
+
+    // Root may start before the network and before any tunnel: a monitor start counts as a change, without a reconnect.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_device_monitor_start_reports_a_network_change_without_a_tunnel() {
+        let mut actor = Actor::new(None).expect("actor");
+        let (sender, receiver) = mpsc::channel(4);
+        let (change_tx, mut change_rx) = mpsc::unbounded_channel();
+        let cancel = CancellationToken::new();
+        sender.send(Msg::WorkerStarted).await.expect("send");
+        let serving = tokio::spawn(async move { serve(&mut actor, receiver, cancel, change_tx).await });
+
+        let change = time::timeout(Duration::from_secs(5), change_rx.recv())
+            .await
+            .expect("a network change within the debounce")
+            .expect("channel open");
+        assert_eq!(change.session, SessionAction::Keep);
+
+        sender
+            .send(Msg::Stop {
+                firewall: ExitFirewall::Reset,
+            })
+            .await
+            .expect("send");
+        assert_eq!(serving.await.expect("serve"), ExitFirewall::Reset);
+    }
+
     #[test]
     fn route_events_do_not_trigger_a_killswitch_reapply() {
         assert!(!event_affects_firewall(&NetworkEvent::RouteAdded));
