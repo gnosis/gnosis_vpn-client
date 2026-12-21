@@ -38,7 +38,8 @@ impl Default for Options {
     }
 }
 
-#[tracing::instrument(name = "ping", ret)]
+// The health check pings every few seconds; the worker acts on the outcome, so a result is not news.
+#[tracing::instrument(name = "ping", level = "debug", ret)]
 pub async fn ping(opts: &Options) -> Result<Duration, Error> {
     // prefer system ping as it seems way more robust that ping crate
     let available = Command::new("which").arg("ping").spawn_no_capture().await;
@@ -174,5 +175,45 @@ round-trip min/avg/max/stddev = 17.999/33.538/57.212/17.011 ms
         assert_eq!(d_mac, std::time::Duration::from_micros(33538));
 
         Ok(())
+    }
+
+    #[derive(Clone, Default)]
+    struct Captured(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Captured {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("lock").extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    // The health check pings every few seconds while connected; a line per result floods root's log.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_ping_result_logs_nothing_at_info() {
+        let captured = Captured::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::INFO)
+            .with_ansi(false)
+            .with_writer({
+                let captured = captured.clone();
+                move || captured.clone()
+            })
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let opts = super::Options {
+            address: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            timeout: std::time::Duration::from_secs(1),
+            ..Default::default()
+        };
+
+        let _ = super::ping(&opts).await;
+
+        let text = String::from_utf8(captured.0.lock().expect("lock").clone()).expect("utf8");
+        let info_lines = text.lines().filter(|line| line.contains(" INFO ")).collect::<Vec<_>>();
+        assert!(info_lines.is_empty(), "{info_lines:#?}");
     }
 }
