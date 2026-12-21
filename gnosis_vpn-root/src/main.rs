@@ -2401,8 +2401,17 @@ mod tests {
     /// Root as `daemon` builds it, with a routing actor that applies nothing and reports each policy it was sent.
     fn daemon_state(state_dir: &Path) -> (DaemonState, mpsc::UnboundedReceiver<TunnelAccess>) {
         use clap::Parser;
-        let cli =
-            cli::Cli::try_parse_from(["gnosis_vpn-root", "--hopr-blokli-url", "http://127.0.0.1:1"]).expect("cli");
+        #[cfg(target_os = "linux")]
+        let args = vec!["gnosis_vpn-root", "--hopr-blokli-url", "http://127.0.0.1:1"];
+        #[cfg(target_os = "macos")]
+        let args = vec![
+            "gnosis_vpn-root",
+            "--hopr-blokli-url",
+            "http://127.0.0.1:1",
+            "--worker-gid",
+            "26486",
+        ];
+        let cli = cli::Cli::try_parse_from(args).expect("cli");
         let (routing_actor_sender, mut routing_actor) = mpsc::channel(32);
         let (applied_tx, applied_rx) = mpsc::unbounded_channel();
         tokio::spawn(async move {
