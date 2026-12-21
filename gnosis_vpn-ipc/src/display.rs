@@ -387,6 +387,22 @@ impl Display for InternalFailure {
     }
 }
 
+impl Display for WorkerFailure {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            WorkerFailure::DataUnavailable => {
+                f.write_str("Gnosis VPN cannot access your data, e.g. while your home directory is locked")
+            }
+            WorkerFailure::IdentityRejected => f.write_str("Gnosis VPN rejected the permissions of its identity files"),
+            WorkerFailure::InvalidConfig { exit_code } => {
+                write!(f, "Gnosis VPN rejected its configuration (exit code {exit_code})")
+            }
+            WorkerFailure::StartFailed => f.write_str("the service could not start Gnosis VPN for you"),
+            WorkerFailure::Other { exit_code } => write!(f, "Gnosis VPN stopped with exit code {exit_code}"),
+        }
+    }
+}
+
 impl Display for DisconnectPhase {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         let text = match self {

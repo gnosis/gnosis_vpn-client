@@ -97,7 +97,7 @@ fn killswitch_line(policy: &ipc::Policy) -> Option<String> {
         ipc::Policy::Blocked { reason } => match reason {
             ipc::BlockReason::Lockdown => "blocked by lockdown".to_string(),
             ipc::BlockReason::Reconnecting => "blocked until the worker reconnects".to_string(),
-            ipc::BlockReason::WorkerFailed { error } => format!("blocked, worker failed: {error}"),
+            ipc::BlockReason::WorkerFailed { cause } => format!("blocked, {cause}"),
             ipc::BlockReason::StateUnreadable => "blocked, persisted state unreadable; disconnect lifts it".to_string(),
         },
     };
@@ -452,12 +452,14 @@ mod tests {
         let mut status = status();
         status.killswitch.policy = ipc::Policy::Blocked {
             reason: ipc::BlockReason::WorkerFailed {
-                error: "exit code 73".to_string(),
+                cause: ipc::WorkerFailure::DataUnavailable,
             },
         };
         let out = overview(&status);
         assert!(
-            out.contains("Killswitch: blocked, worker failed: exit code 73\n"),
+            out.contains(
+                "Killswitch: blocked, Gnosis VPN cannot access your data, e.g. while your home directory is locked\n"
+            ),
             "{out}"
         );
     }
