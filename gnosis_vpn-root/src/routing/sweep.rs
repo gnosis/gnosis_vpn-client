@@ -277,6 +277,7 @@ fn record_routing_at(paths: &[PathBuf], routing: &TeardownState) {
         state.dns_mechanism_applied = routing.dns_mechanism_applied;
         state.blackholes_added = routing.blackholes_added;
         state.bypass_routes.clone_from(&routing.bypass_routes);
+        state.worker_routing = routing.worker_routing;
     });
 }
 
@@ -290,6 +291,7 @@ fn clear_routing_at(paths: &[PathBuf]) {
         state.dns_mechanism_applied = None;
         state.blackholes_added = false;
         state.bypass_routes.clear();
+        state.worker_routing = false;
     });
 }
 
