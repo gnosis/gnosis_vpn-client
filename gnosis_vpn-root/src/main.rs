@@ -462,7 +462,13 @@ async fn keep_alive_timer(
                 Some(msg) = keep_alive_instruction_receiver.recv() => {
                     match msg {
                         KeepAliveInstruction::Ignite(duration) => {
-                            tracing::info!(?duration, "ignite keep alive timer");
+                            // Clients repeat StartClient while a worker failure lasts; only a new countdown is news.
+                            let is_repeat = (active || suspended) && duration == dur;
+                            if is_repeat {
+                                tracing::debug!(?duration, "ignite keep alive timer");
+                            } else {
+                                tracing::info!(?duration, "ignite keep alive timer");
+                            }
                             active = true;
                             suspended = false;
                             dur = duration;
