@@ -190,14 +190,16 @@ mod tests {
         raw.parse().expect("valid ip")
     }
 
-    // Every network burst re-reads while offline; field disks are capped.
+    // Every network burst re-reads while the WAN is unusable; field disks are capped.
     #[test]
-    fn a_missing_wan_route_is_reported_only_on_entering_and_leaving() {
-        let route = RouteState::online();
-        assert!(route.record(RouteSeen::Missing));
-        assert!(!route.record(RouteSeen::Missing));
-        assert!(route.record(RouteSeen::Present));
-        assert!(!route.record(RouteSeen::Present));
+    fn an_unusable_wan_is_reported_only_on_entering_and_leaving() {
+        let wan = WanTracker::usable();
+        assert_eq!(wan.record(WanState::Offline), Some(WanState::Usable));
+        assert_eq!(wan.record(WanState::Offline), None);
+        assert_eq!(wan.record(WanState::NoServers), Some(WanState::Offline));
+        assert_eq!(wan.record(WanState::NoServers), None);
+        assert_eq!(wan.record(WanState::Usable), Some(WanState::NoServers));
+        assert_eq!(wan.record(WanState::Usable), None);
     }
 
     #[test]
