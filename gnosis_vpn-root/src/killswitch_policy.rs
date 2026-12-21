@@ -94,31 +94,31 @@ pub fn lockdown_effect(policy: &ipc::Policy, lockdown: bool) -> LockdownEffect {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SettingsChange {
+pub enum SettingsDecision {
     Keep,
     Store(KillswitchSettings),
     Refuse,
 }
 
 /// Rewriting an untrusted file would end the block at the next start; only Disconnect may replace it.
-pub fn settings_change(
+pub fn settings_decision(
     policy: &ipc::Policy,
     current: KillswitchSettings,
     lockdown: Option<bool>,
     lan_lockdown: Option<bool>,
-) -> SettingsChange {
+) -> SettingsDecision {
     let settings = current.changed(lockdown, lan_lockdown);
     let state_unreadable = *policy
         == ipc::Policy::Blocked {
             reason: ipc::BlockReason::StateUnreadable,
         };
     if state_unreadable {
-        return SettingsChange::Refuse;
+        return SettingsDecision::Refuse;
     }
     if settings == current {
-        return SettingsChange::Keep;
+        return SettingsDecision::Keep;
     }
-    SettingsChange::Store(settings)
+    SettingsDecision::Store(settings)
 }
 
 /// Where Disconnect, StopClient and a lifting stop leave the firewall.
@@ -962,25 +962,25 @@ mod tests {
     fn a_settings_change_under_an_unreadable_state_is_refused() {
         let current = KillswitchSettings::default();
         for (lockdown, lan_lockdown) in [(Some(true), None), (None, Some(true)), (Some(false), None)] {
-            let change = settings_change(&state_unreadable(), current, lockdown, lan_lockdown);
-            assert_eq!(change, SettingsChange::Refuse, "{lockdown:?} {lan_lockdown:?}");
+            let change = settings_decision(&state_unreadable(), current, lockdown, lan_lockdown);
+            assert_eq!(change, SettingsDecision::Refuse, "{lockdown:?} {lan_lockdown:?}");
         }
     }
 
     #[test]
     fn a_settings_change_is_stored() {
-        let change = settings_change(&ipc::Policy::Off, KillswitchSettings::default(), Some(true), None);
+        let change = settings_decision(&ipc::Policy::Off, KillswitchSettings::default(), Some(true), None);
         let expected = KillswitchSettings {
             lockdown: true,
             ..KillswitchSettings::default()
         };
-        assert_eq!(change, SettingsChange::Store(expected));
+        assert_eq!(change, SettingsDecision::Store(expected));
     }
 
     #[test]
     fn an_unchanged_setting_is_kept() {
-        let change = settings_change(&ipc::Policy::Off, KillswitchSettings::default(), Some(false), None);
-        assert_eq!(change, SettingsChange::Keep);
+        let change = settings_decision(&ipc::Policy::Off, KillswitchSettings::default(), Some(false), None);
+        assert_eq!(change, SettingsDecision::Keep);
     }
 
     #[test]

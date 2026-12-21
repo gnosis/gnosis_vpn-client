@@ -34,7 +34,7 @@ use gnosis_vpn_lib::worker_identity;
 use gnosis_vpn_lib::{dirs, hopr, logging, ping, socket};
 
 use killswitch_policy::{
-    LockdownEffect, Markers, PersistedKillswitch, Secured, SettingsChange, StartupFirewall, StartupPlan, StopOutcome,
+    LockdownEffect, Markers, PersistedKillswitch, Secured, SettingsDecision, StartupFirewall, StartupPlan, StopOutcome,
     StopSignal, SystemState, WorkerExitAction,
 };
 use routing_actor::ExitFirewall;
@@ -1527,17 +1527,17 @@ impl DaemonState {
         lan_lockdown: Option<bool>,
     ) -> ipc::SetKillswitchResponse {
         let current = self.persisted.settings;
-        let settings = match killswitch_policy::settings_change(&self.policy, current, lockdown, lan_lockdown) {
-            SettingsChange::Keep => {
+        let settings = match killswitch_policy::settings_decision(&self.policy, current, lockdown, lan_lockdown) {
+            SettingsDecision::Keep => {
                 return ipc::SetKillswitchResponse::Applied {
                     settings: current.reported(),
                 };
             }
-            SettingsChange::Refuse => {
+            SettingsDecision::Refuse => {
                 tracing::warn!("refusing a killswitch settings change while the persisted state is unreadable");
                 return ipc::SetKillswitchResponse::StateUnreadable;
             }
-            SettingsChange::Store(settings) => settings,
+            SettingsDecision::Store(settings) => settings,
         };
         let changed = PersistedKillswitch {
             settings,
