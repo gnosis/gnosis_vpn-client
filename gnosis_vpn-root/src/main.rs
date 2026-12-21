@@ -2528,6 +2528,49 @@ mod tests {
         assert_eq!(state.policy, ipc::Policy::Connected);
     }
 
+    fn connecting_to(id: &str) -> Response {
+        Response::Connect(ipc::ConnectResponse::Connecting {
+            destination: Box::new(ipc::Destination {
+                id: id.to_string().into(),
+                meta: ipc::Meta::default(),
+                geo: None,
+                address: ipc::Address::new([1; 20]),
+                hops: ipc::Hops::try_from(1).expect("hops"),
+                gnosis_vpn_server: "10.0.0.1:8000".parse().expect("addr"),
+                wireguard_server: "10.0.0.1:51820".parse().expect("addr"),
+                source: ipc::DestinationSource::Discovered,
+                overrides: ipc::Overrides::default(),
+            }),
+        })
+    }
+
+    // The worker answered a Connect the user already withdrew; securing it would resume after a restart.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_connect_reply_from_before_a_disconnect_secures_nothing() -> anyhow::Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir()?;
+        let (mut state, _applied) = daemon_state(dir.path());
+        state.worker_owner = Some(WorkerOwner::from_uid(dir.path().metadata()?.uid())?);
+        state.worker_mode = Some(ipc::Mode::Normal);
+        let (stale_tx, _stale_rx) = oneshot::channel();
+        state.pending_response_counter = 1;
+        state.pending_responses.insert(1, stale_tx);
+
+        state.handle_disconnect_cmd(&WorkerCommand::Disconnect).await;
+        let _ = state.incoming_worker_response(1, connecting_to("exit-a")).await;
+
+        assert_eq!(state.target_dest_id, None);
+        assert_eq!(killswitch_policy::load_at(dir.path())?.and_then(|p| p.secured), None);
+
+        let (fresh_tx, _fresh_rx) = oneshot::channel();
+        state.pending_response_counter = 2;
+        state.pending_responses.insert(2, fresh_tx);
+        let _ = state.incoming_worker_response(2, connecting_to("exit-b")).await;
+
+        assert_eq!(state.target_dest_id.as_deref(), Some("exit-b"));
+        Ok(())
+    }
+
     /// INFO lines this thread logs while the guard lives.
     #[derive(Clone, Default)]
     struct InfoLines(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
