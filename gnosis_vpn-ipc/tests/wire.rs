@@ -794,28 +794,6 @@ fn a_worker_failure_is_a_tagged_cause() {
         &WorkerFailure::InvalidConfig { exit_code: 78 },
         json!({"type": "invalid_config", "exit_code": 78}),
     );
-    round_trips(
-        &WorkerFailure::Other { exit_code: 99 },
-        json!({"type": "other", "exit_code": 99}),
-    );
-}
-
-#[test]
-fn a_permanent_worker_exit_code_maps_to_its_cause() {
-    assert_eq!(WorkerFailure::from_exit_code(73), WorkerFailure::DataUnavailable);
-    assert_eq!(WorkerFailure::from_exit_code(77), WorkerFailure::IdentityRejected);
-    assert_eq!(
-        WorkerFailure::from_exit_code(64),
-        WorkerFailure::InvalidConfig { exit_code: 64 }
-    );
-    assert_eq!(
-        WorkerFailure::from_exit_code(78),
-        WorkerFailure::InvalidConfig { exit_code: 78 }
-    );
-    assert_eq!(
-        WorkerFailure::from_exit_code(99),
-        WorkerFailure::Other { exit_code: 99 }
-    );
 }
 
 #[test]
@@ -827,9 +805,5 @@ fn a_worker_failure_reads_as_a_plain_sentence() {
     assert_eq!(
         WorkerFailure::InvalidConfig { exit_code: 78 }.to_string(),
         "Gnosis VPN rejected its configuration (exit code 78)"
-    );
-    assert_eq!(
-        WorkerFailure::Other { exit_code: 99 }.to_string(),
-        "Gnosis VPN stopped with exit code 99"
     );
 }

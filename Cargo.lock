@@ -4402,7 +4402,6 @@ name = "gnosis_vpn-ipc"
 version = "1.5.2"
 dependencies = [
  "base64 0.23.1",
- "exitcode",
  "humantime",
  "semver 1.0.28",
  "serde",

@@ -2,7 +2,7 @@ use std::net::{IpAddr, Ipv6Addr};
 
 use ipnetwork::{IpNetwork, Ipv6Network};
 
-use super::{DNS_PORTS, LAN_MULTICAST_NETS, LAN_NETS, TunnelAccess};
+use super::{DNS_PORTS, LAN_MULTICAST_NETS, LAN_NETS, PfWasEnabled, TunnelAccess};
 use pfctl::{DropAction, FilterRuleAction};
 use thiserror::Error;
 
@@ -36,7 +36,7 @@ const SOLICITED_NODE_MULTICAST: Ipv6Network =
 pub struct Firewall {
     pf: pfctl::PfCtl,
     // Saved so reset_policy can restore PF to its original state.
-    pf_was_enabled: Option<bool>,
+    pf_was_enabled: Option<PfWasEnabled>,
     tunnel_open: bool,
     lan_locked: bool,
 }
@@ -53,8 +53,8 @@ enum PfRestoreAction {
     Disable,
 }
 
-fn pf_restore_action(was_enabled: Option<bool>) -> Option<PfRestoreAction> {
-    was_enabled.map(|enabled| {
+fn pf_restore_action(was_enabled: Option<PfWasEnabled>) -> Option<PfRestoreAction> {
+    was_enabled.map(|PfWasEnabled(enabled)| {
         if enabled {
             PfRestoreAction::Enable
         } else {
@@ -75,15 +75,15 @@ impl Firewall {
 
     /// Capture PF's original global enablement before the killswitch changes it.
     /// The returned bit is persisted by root for crash recovery.
-    pub fn capture_recovery_state(&mut self) -> Result<Option<bool>, Error> {
+    pub fn capture_recovery_state(&mut self) -> Result<Option<PfWasEnabled>, Error> {
         if self.pf_was_enabled.is_none() {
-            self.pf_was_enabled = Some(self.pf.is_enabled()?);
+            self.pf_was_enabled = Some(PfWasEnabled(self.pf.is_enabled()?));
         }
         Ok(self.pf_was_enabled)
     }
 
     /// Take over PF's original enablement from a previous process whose policy is kept, so a later lift restores it.
-    pub fn adopt_recovery_state(&mut self, was_enabled: Option<bool>) {
+    pub fn adopt_recovery_state(&mut self, was_enabled: Option<PfWasEnabled>) {
         if self.pf_was_enabled.is_none() {
             self.pf_was_enabled = was_enabled;
         }
@@ -133,7 +133,7 @@ impl Firewall {
 
     /// Reset a policy created by this or a previous process, restoring PF's
     /// original global enablement when that state was persisted.
-    pub fn reset_policy_with_state(&mut self, was_enabled: Option<bool>) -> Result<(), Error> {
+    pub fn reset_policy_with_state(&mut self, was_enabled: Option<PfWasEnabled>) -> Result<(), Error> {
         if self.pf_was_enabled.is_none() {
             self.pf_was_enabled = was_enabled;
         }
@@ -353,7 +353,10 @@ mod recovery_tests {
 
     #[test]
     fn persisted_disabled_pf_state_requests_disable_after_anchor_cleanup() {
-        assert_eq!(pf_restore_action(Some(false)), Some(PfRestoreAction::Disable));
+        assert_eq!(
+            pf_restore_action(Some(PfWasEnabled(false))),
+            Some(PfRestoreAction::Disable)
+        );
     }
 
     #[test]

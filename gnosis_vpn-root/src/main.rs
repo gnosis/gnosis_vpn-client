@@ -27,15 +27,15 @@ use gnosis_vpn_ipc::{self as ipc, Reply, Request, Response, ServiceError};
 use gnosis_vpn_lib::command::{CommandRoute, RootCommand, WorkerCommand};
 use gnosis_vpn_lib::config::{self, Config};
 use gnosis_vpn_lib::event::{RequestToRoot, ResponseFromRoot, RootToWorker, WorkerToRoot};
-use gnosis_vpn_lib::killswitch::TunnelAccess;
+use gnosis_vpn_lib::killswitch::{PfWasEnabled, TunnelAccess};
 use gnosis_vpn_lib::worker::{self, WorkerOwner};
 #[cfg(target_os = "macos")]
 use gnosis_vpn_lib::worker_identity;
 use gnosis_vpn_lib::{dirs, hopr, logging, ping, socket};
 
 use killswitch_policy::{
-    LockdownEffect, Markers, PersistedKillswitch, Secured, SettingsDecision, StartupFirewall, StartupPlan, StopOutcome,
-    StopSignal, SystemState, WorkerExitAction,
+    LockdownEffect, Markers, PersistedKillswitch, Secured, SettingsDecision, StartupPlan, StopOutcome, StopSignal,
+    SystemState, WorkerExitAction,
 };
 use routing_actor::ExitFirewall;
 
@@ -83,8 +83,6 @@ struct DaemonState {
     worker_owner: Option<WorkerOwner>,
     /// Whose killswitch is armed; outlives a crashed owner so no other user can lift it.
     killswitch_holder: Option<u32>,
-    /// Mirrors the routing actor's policy; a worker spawned armed keeps payment traffic off the WAN.
-    killswitch_armed: bool,
     /// The WAN link's DNS servers as last read; the worker resolves its WAN names with them.
     wan_dns: Vec<IpAddr>,
     /// The config file as read; workers run [`DaemonState::effective_config`].
@@ -127,9 +125,8 @@ struct DaemonState {
     /// Decided at the first stop signal, before any teardown.
     stop_outcome: Option<StopOutcome>,
     respawn_backoff: ExponentialBackoff,
-    /// A backoff respawn is due; Disconnect and StopClient cancel it.
-    respawn_pending: bool,
-    respawn_channel: (mpsc::Sender<()>, mpsc::Receiver<()>),
+    /// When a backoff respawn is due; Disconnect and StopClient cancel it.
+    respawn_at: Option<time::Instant>,
     /// `daemon` keeps the mark program attached for this root's lifetime.
     #[cfg(target_os = "linux")]
     worker_cgroup_dir: PathBuf,
@@ -580,16 +577,18 @@ async fn daemon(args: cli::Cli) -> Result<(), exitcode::ExitCode> {
     let startup_plan = killswitch_policy::startup_plan(&loaded);
     let lan_lockdown = killswitch_policy::lan_lockdown_in_force(&loaded);
     let persisted = loaded.ok().flatten().unwrap_or_default();
-    let startup_firewall = killswitch_policy::startup_firewall(&startup_plan);
-    let leftover_killswitch = match startup_firewall {
-        StartupFirewall::Reset => routing::sweep::LeftoverKillswitch::Reset,
-        StartupFirewall::BlockFirst => routing::sweep::LeftoverKillswitch::Keep,
+    // After a reboot on macOS no firewall is left, so traffic flows until root blocks.
+    let keeps_block = startup_plan.keeps_block();
+    let leftover_killswitch = if keeps_block {
+        ExitFirewall::Keep
+    } else {
+        ExitFirewall::Reset
     };
 
     // Sweep persistent tunnel side effects left behind if a previous root exited
     // without tearing down its tunnel.
     let mut recovery_state = routing::sweep::startup_sweep(leftover_killswitch).await;
-    if startup_firewall == StartupFirewall::BlockFirst {
+    if keeps_block {
         recovery_state = block_now(
             recovery_state,
             lan_lockdown,
@@ -657,7 +656,6 @@ async fn daemon(args: cli::Cli) -> Result<(), exitcode::ExitCode> {
         worker_binary,
         worker_owner: None,
         killswitch_holder: None,
-        killswitch_armed: false,
         wan_dns: Vec::new(),
         config,
         mode: ipc::Mode::Normal,
@@ -682,8 +680,7 @@ async fn daemon(args: cli::Cli) -> Result<(), exitcode::ExitCode> {
         policy: ipc::Policy::Off,
         stop_outcome: None,
         respawn_backoff: killswitch_policy::respawn_backoff(),
-        respawn_pending: false,
-        respawn_channel: mpsc::channel(1),
+        respawn_at: None,
         #[cfg(target_os = "linux")]
         worker_cgroup_dir: worker_cgroup.dir().to_path_buf(),
         #[cfg(target_os = "macos")]
@@ -932,7 +929,7 @@ async fn early_boot_block() -> Result<(), exitcode::ExitCode> {
     if let Err(error) = &loaded {
         tracing::error!(%error, "persisted killswitch state is unreadable - blocking");
     }
-    if killswitch_policy::early_boot(&loaded) == killswitch_policy::EarlyBoot::LeaveAlone {
+    if !killswitch_policy::startup_plan(&loaded).keeps_block() {
         tracing::info!("killswitch not secured - leaving the firewall alone");
         return Ok(());
     }
@@ -947,10 +944,10 @@ async fn early_boot_block() -> Result<(), exitcode::ExitCode> {
 
 /// Blocked with the tunnel closed; returns the recovery state to hand on, adopting a kept one first so PF's original bit survives.
 fn block_now(
-    kept_recovery_state: Option<bool>,
+    kept_recovery_state: Option<PfWasEnabled>,
     lan_lockdown: bool,
     #[cfg(target_os = "macos")] worker_gid: u32,
-) -> Result<Option<bool>, gnosis_vpn_lib::killswitch::Error> {
+) -> Result<Option<PfWasEnabled>, gnosis_vpn_lib::killswitch::Error> {
     let mut firewall = gnosis_vpn_lib::killswitch::Firewall::new()?;
     firewall.adopt_recovery_state(kept_recovery_state);
     let recovery_state = match firewall.capture_recovery_state() {
@@ -979,6 +976,8 @@ impl DaemonState {
     ) -> Result<(), exitcode::ExitCode> {
         tracing::info!("entering root main loop");
         loop {
+            // Evaluated but never polled while no respawn is due.
+            let respawn_due = time::sleep_until(self.respawn_at.unwrap_or_else(time::Instant::now));
             tokio::select! {
                 Some(signal) = signal_receiver.recv() => self.incoming_signal(signal).await?,
                 Some(cmd) = socket_listener.recv() => self.incoming_socket_command(cmd).await?,
@@ -991,7 +990,7 @@ impl DaemonState {
                 Some(res) = self.worker_exit_channel.1.recv() => self.incoming_worker_exit(res).await?,
                 Some(dur) = keep_alive_expired.recv() => self.keep_alive_expired(dur).await?,
                 Some(change) = network_change_rx.recv() => self.incoming_network_change(change).await,
-                Some(()) = self.respawn_channel.1.recv() => self.respawn_due().await,
+                _ = respawn_due, if self.respawn_at.is_some() => self.respawn_due().await,
                 else => {
                     tracing::error!("unexpected channel closure");
                     return Err(exitcode::IOERR);
@@ -1121,7 +1120,6 @@ impl DaemonState {
         match CommandRoute::from(request) {
             CommandRoute::Worker(w_cmd) => {
                 self.handle_disconnect_cmd(&w_cmd).await;
-                self.retry_failed_worker_on_connect(&w_cmd).await;
                 if matches!(self.shutdown_ongoing, Shutdown::None)
                     && let Some(ref mut child) = self.worker_child
                 {
@@ -1501,7 +1499,7 @@ impl DaemonState {
     /// Lifting: what Disconnect and StopClient do; lockdown lowers only to Blocked.
     async fn disable_killswitch(&mut self) {
         self.killswitch_holder = None;
-        self.respawn_pending = false;
+        self.respawn_at = None;
         self.set_secured(None);
         match killswitch_policy::policy_after_lift(&self.persisted.settings) {
             ipc::Policy::Blocked { reason } => self.block(reason).await,
@@ -1514,12 +1512,15 @@ impl DaemonState {
         if let Err(error) = self.send_policy(TunnelAccess::Closed).await {
             tracing::error!(%error, ?reason, "failed to apply the block");
         }
-        self.killswitch_armed = true;
         self.policy = ipc::Policy::Blocked { reason };
     }
 
+    /// Any policy but Off arms the firewall; a worker spawned armed keeps payment traffic off the WAN.
+    fn killswitch_armed(&self) -> bool {
+        self.policy != ipc::Policy::Off
+    }
+
     async fn lift_to_off(&mut self) {
-        self.killswitch_armed = false;
         self.policy = ipc::Policy::Off;
         let _ = self
             .routing_actor_sender
@@ -1600,7 +1601,6 @@ impl DaemonState {
                 // Each connect starts here, so the worker's lookups for it see the current WAN.
                 self.refresh_wan_dns().await;
                 let res = self.apply_killswitch(tunnel).await;
-                self.killswitch_armed |= res.is_ok();
                 self.answer_killswitch_request(request_id, res).await;
                 Ok(())
             }
@@ -1769,22 +1769,7 @@ impl DaemonState {
         }
     }
 
-    /// A new Connect is the user's retry after a permanent worker failure; it is forwarded once the worker is up.
-    async fn retry_failed_worker_on_connect(&mut self, cmd: &WorkerCommand) {
-        let is_connect = matches!(cmd, WorkerCommand::Connect { .. });
-        let worker_down = self.worker_child.is_none() && matches!(self.shutdown_ongoing, Shutdown::None);
-        if !is_connect || !worker_down {
-            return;
-        }
-        if !killswitch_policy::is_worker_failed(&self.policy) {
-            return;
-        }
-        tracing::info!("new connect after a permanent worker failure - respawning the worker");
-        self.block(ipc::BlockReason::Reconnecting).await;
-        self.respawn_or_forget().await;
-    }
-
-    /// Secured: stay blocked with owner and target until a StartClient or Connect respawns it. Otherwise the owner goes.
+    /// Secured: stay blocked with owner and target until a StartClient respawns it. Otherwise the owner goes.
     async fn worker_failed(&mut self, cause: ipc::WorkerFailure) {
         if self.persisted.secured.is_none() {
             self.forget_owner();
@@ -1815,18 +1800,11 @@ impl DaemonState {
             delay_ms = delay.as_millis() as u64,
             "respawning the crashed worker after a backoff"
         );
-        self.respawn_pending = true;
-        let sender = self.respawn_channel.0.clone();
-        tokio::spawn(async move {
-            time::sleep(delay).await;
-            let _ = sender.send(()).await;
-        });
+        self.respawn_at = Some(time::Instant::now() + delay);
     }
 
     async fn respawn_due(&mut self) {
-        if !std::mem::take(&mut self.respawn_pending) {
-            return;
-        }
+        self.respawn_at = None;
         let worker_runs = self.worker_child.is_some();
         let shutting_down = !matches!(self.shutdown_ongoing, Shutdown::None);
         if worker_runs || shutting_down {
@@ -1917,17 +1895,15 @@ impl DaemonState {
             .await;
     }
 
-    /// A change restarts a running worker in the new mode, like a config reload does. The target is
-    /// dropped because the new mode has other exits; the killswitch stays until the next connect or
-    /// a disconnect, so no traffic leaks while the app reconnects.
+    /// A switch disconnects, since the target is an exit of the old mode, then restarts a running worker in the new mode.
     async fn set_mode(&mut self, mode: ipc::Mode) -> ipc::SetModeResponse {
         let response = mode_change(self.mode, mode, self.config.bootstrap.is_some());
         if response != ipc::SetModeResponse::Switching {
             return response;
         }
         tracing::info!(?mode, "switching mode");
+        self.disconnect_now().await;
         self.mode = mode;
-        self.target_dest_id = None;
         // A switch back before the old worker exits would otherwise let its replies match again.
         self.worker_mode = None;
         if matches!(self.shutdown_ongoing, Shutdown::None)
@@ -2088,7 +2064,7 @@ impl DaemonState {
             .cli
             .spawn_params(owner.dirs.clone())
             .with_wan_dns(self.wan_dns.clone());
-        if self.killswitch_armed {
+        if self.killswitch_armed() {
             spawn_params = spawn_params.armed();
         }
         self.worker_mode = Some(self.mode);
@@ -2263,6 +2239,11 @@ impl DaemonState {
             return;
         }
         tracing::debug!("clearing target destination from disconnect command");
+        self.disconnect_now().await;
+    }
+
+    /// Disconnect's root half; idempotent, so callers need not know whether anything is connected.
+    async fn disconnect_now(&mut self) {
         self.target_dest_id = None;
         // The killswitch must not open while the exit's routes and DNS are still in place.
         self.teardown_any_routing().await;
@@ -2501,7 +2482,6 @@ mod tests {
             worker_binary: PathBuf::from("/nonexistent/gnosis_vpn-worker"),
             worker_owner: None,
             killswitch_holder: None,
-            killswitch_armed: false,
             wan_dns: Vec::new(),
             config: config::parse("version = 7").expect("minimal config"),
             mode: ipc::Mode::Normal,
@@ -2526,8 +2506,7 @@ mod tests {
             policy: ipc::Policy::Off,
             stop_outcome: None,
             respawn_backoff: killswitch_policy::respawn_backoff(),
-            respawn_pending: false,
-            respawn_channel: mpsc::channel(1),
+            respawn_at: None,
             #[cfg(target_os = "linux")]
             worker_cgroup_dir: state_dir.join("worker"),
             #[cfg(target_os = "macos")]
@@ -2634,6 +2613,85 @@ mod tests {
                 "{policy:?}: {sent:?}"
             );
         }
+        Ok(())
+    }
+
+    // A persisted target of the old mode would resume after a restart and undo the switch.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_mode_switch_lifts_like_disconnect() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (mut state, _applied) = daemon_state(dir.path());
+        state.mode = ipc::Mode::Bootstrap;
+        accepted_connect_without_rules(&mut state);
+        state.policy = ipc::Policy::Connected;
+        state.target_dest_id = Some("exit-a".to_string());
+
+        let response = state.set_mode(ipc::Mode::Normal).await;
+
+        assert_eq!(response, ipc::SetModeResponse::Switching);
+        assert_eq!(state.policy, ipc::Policy::Off);
+        assert_eq!(state.target_dest_id, None);
+        let persisted = killswitch_policy::load_at(dir.path())?.expect("state file written");
+        assert_eq!(persisted.secured, None);
+        Ok(())
+    }
+
+    // Disconnect cancels a pending respawn; its timer must not serve the next crash's longer backoff.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_cancelled_respawns_stale_timer_does_not_respawn_early() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (mut state, _applied) = daemon_state(dir.path());
+        accepted_connect_without_rules(&mut state);
+        state.schedule_respawn();
+        state.disable_killswitch().await;
+        accepted_connect_without_rules(&mut state);
+        // The second backoff step: due 2 s from now, while the cancelled one was due after 1 s.
+        state.schedule_respawn();
+
+        // Without an owner a due respawn fails at once, so a WorkerFailed policy marks when it ran.
+        let (_signal_tx, signal_rx) = mpsc::channel(1);
+        let (_socket_tx, socket_rx) = mpsc::channel(1);
+        let (_config_tx, config_rx) = mpsc::channel(1);
+        let (_expired_tx, expired_rx) = mpsc::channel(1);
+        let (_network_change_tx, network_change_rx) = mpsc::unbounded_channel();
+        let main_loop = state.daemon_loop(signal_rx, socket_rx, config_rx, expired_rx, network_change_rx);
+        let _ = time::timeout(Duration::from_millis(1500), main_loop).await;
+        assert_eq!(state.policy, ipc::Policy::Connecting, "respawned before its backoff");
+
+        let (_signal_tx, signal_rx) = mpsc::channel(1);
+        let (_socket_tx, socket_rx) = mpsc::channel(1);
+        let (_config_tx, config_rx) = mpsc::channel(1);
+        let (_expired_tx, expired_rx) = mpsc::channel(1);
+        let (_network_change_tx, network_change_rx) = mpsc::unbounded_channel();
+        let main_loop = state.daemon_loop(signal_rx, socket_rx, config_rx, expired_rx, network_change_rx);
+        let _ = time::timeout(Duration::from_secs(1), main_loop).await;
+        assert!(
+            killswitch_policy::is_worker_failed(&state.policy),
+            "no respawn once the backoff passed: {:?}",
+            state.policy
+        );
+        Ok(())
+    }
+
+    // No worker asked for these rules, so the stop must not read as a connect in progress.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_lockdown_stop_blocks_for_lockdown() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (mut state, mut applied) = daemon_state(dir.path());
+        accepted_connect_without_rules(&mut state);
+        state.persisted.settings.lockdown = true;
+        state.stop_outcome = Some(StopOutcome::LiftToBlocked);
+
+        state.finish_killswitch().await;
+
+        assert_eq!(
+            state.policy,
+            ipc::Policy::Blocked {
+                reason: ipc::BlockReason::Lockdown
+            }
+        );
+        assert_eq!(last_applied(&mut applied), Some(TunnelAccess::Closed));
+        assert_eq!(state.persisted.secured, None);
         Ok(())
     }
 
