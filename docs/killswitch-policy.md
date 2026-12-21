@@ -182,13 +182,14 @@ control-socket EOF), so step 5 runs after every root crash.
 - **Worker exit while secured:** decided by the worker's exit code, never by a message from it.
   - A sysexits code a respawn cannot fix (64 usage, 73 locked home or identity dir, 77 identity check,
     78 config): stay Blocked with owner and target, show `WorkerFailed` in `Status`, no retry. A
-    failed spawn counts the same.
+    failed spawn counts the same. Root answers `StartClient` with the stored error (`SpawnFailed`)
+    instead of respawning; only Disconnect or a new Connect clears it.
   - Any other code or a signal: Blocked, then respawn after a backon backoff (1 s doubling to 30 s,
     no limit). Reaching `Connected` resets it.
   - A clean exit without a stop request respawns at once, as before.
 - **Owner home not available** (locked encrypted home at boot): the worker exits with 73, so root
-  stays Blocked. The owner's app sends `StartClient` at login and root spawns with the persisted
-  target. Measured with an fscrypt home on Linux: the identity is untouched.
+  stays Blocked with `WorkerFailed`. The app's `StartClient` at login gets that error; a new Connect
+  respawns with the persisted owner. Measured with an fscrypt home on Linux: the identity is untouched.
 
 ### Early-boot blocking
 
@@ -500,6 +501,9 @@ marked Linux VM or macOS host need root and are checked in a test round.
       `secured_worker_crash_respawns_after_a_backoff`, `respawn_backoff_grows_from_one_second_to_a_thirty_second_cap`
 - [x] Secured permanent exit or failed spawn stays Blocked with owner and target, `WorkerFailed` in
       `Status`. `secured_worker_with_a_permanent_exit_stays_blocked`
+- [x] Under `WorkerFailed`, `StartClient` gets the stored error and no respawn; a new Connect
+      respawns. `start_client_after_a_permanent_worker_failure_is_refused_with_the_stored_error`,
+      `a_new_connect_after_a_permanent_worker_failure_spawns`
 - [x] Unsecured crash and requested stop forget as today. `unsecured_worker_crash_forgets_its_owner`,
       `requested_worker_stop_forgets_its_owner_even_when_secured`
 
