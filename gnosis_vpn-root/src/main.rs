@@ -125,6 +125,8 @@ struct DaemonState {
     respawn_backoff: ExponentialBackoff,
     /// When a backoff respawn is due; Disconnect and StopClient cancel it.
     respawn_at: Option<time::Instant>,
+    /// Why the last killswitch write failed; every later write stores the whole state again.
+    state_not_saved: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -646,6 +648,7 @@ async fn daemon(args: cli::Cli) -> Result<(), exitcode::ExitCode> {
         stop_outcome: None,
         respawn_backoff: killswitch_policy::respawn_backoff(),
         respawn_at: None,
+        state_not_saved: None,
     };
     state.apply_startup_plan(startup_plan).await;
     let res = state
@@ -1101,8 +1104,13 @@ impl DaemonState {
                 }
             }
             CommandRoute::Root(root_cmd) => {
+                let changes_intent = matches!(root_cmd, RootCommand::StopClient | RootCommand::SetMode(_));
                 let response = self.incoming_root_command(root_cmd, peer_uid).await?;
-                let _ = resp.send(Reply::Ok { response }).map_err(|error| {
+                let reply = match self.unsaved_state_error() {
+                    Some(error) if changes_intent => Reply::Err { error },
+                    _ => Reply::Ok { response },
+                };
+                let _ = resp.send(reply).map_err(|error| {
                     tracing::error!(?error, "socket command response channel closed");
                 });
                 Ok(())
@@ -1380,8 +1388,13 @@ impl DaemonState {
             }
             self.sync_idle_hold().await;
         }
+        let changes_intent = matches!(resp, Response::Connect(_) | Response::Disconnect(_));
+        let reply = match self.unsaved_state_error() {
+            Some(error) if changes_intent => Reply::Err { error },
+            _ => Reply::Ok { response: resp },
+        };
         if let Some(resp_sender) = self.pending_responses.remove(&id) {
-            if resp_sender.send(Reply::Ok { response: resp }).is_err() {
+            if resp_sender.send(reply).is_err() {
                 tracing::error!(id, "unexpected channel closure");
             }
         } else {
@@ -1691,9 +1704,19 @@ impl DaemonState {
     /// Always writes, so a lift also replaces an unreadable file.
     fn set_secured(&mut self, secured: Option<Secured>) {
         self.persisted.secured = secured;
-        if let Err(error) = killswitch_policy::store_at(&self.state_dir, &self.persisted) {
-            tracing::error!(%error, "failed to persist killswitch state");
+        match killswitch_policy::store_at(&self.state_dir, &self.persisted) {
+            Ok(()) => self.state_not_saved = None,
+            Err(error) => {
+                tracing::error!(%error, "failed to persist killswitch state");
+                self.state_not_saved = Some(error.to_string());
+            }
         }
+    }
+
+    /// A command that changes what a restart resumes must not be acknowledged while the disk lags behind.
+    fn unsaved_state_error(&self) -> Option<ServiceError> {
+        let reason = self.state_not_saved.clone()?;
+        Some(ServiceError::StateNotSaved { reason })
     }
 
     /// Blocked again through the routing actor with the configured LAN setting, then the persisted owner's worker reconnects to its target.
@@ -1753,7 +1776,13 @@ impl DaemonState {
         let outcome = self.stop_outcome.unwrap_or_else(unclassified);
         tracing::info!(?outcome, "finishing the killswitch on exit");
         let firewall = match outcome {
-            StopOutcome::Keep => ExitFirewall::Keep,
+            StopOutcome::Keep => {
+                // Retries an earlier failed write, so the next root resumes what this one held.
+                if self.state_not_saved.is_some() {
+                    self.set_secured(self.persisted.secured.clone());
+                }
+                ExitFirewall::Keep
+            }
             StopOutcome::LiftToOff => {
                 self.set_secured(None);
                 ExitFirewall::Reset
@@ -2342,6 +2371,7 @@ mod tests {
             stop_outcome: None,
             respawn_backoff: killswitch_policy::respawn_backoff(),
             respawn_at: None,
+            state_not_saved: None,
         };
         (state, applied_rx)
     }
@@ -2609,7 +2639,12 @@ mod tests {
         };
         let _ = state.incoming_socket_command(socket_cmd).await;
 
-        assert!(matches!(reply.await, Ok(Reply::Err { .. })));
+        assert!(matches!(
+            reply.await,
+            Ok(Reply::Err {
+                error: ServiceError::StateNotSaved { .. }
+            })
+        ));
     }
 
     // An acknowledged connect that the disk did not take would not survive a restart.
@@ -2627,7 +2662,12 @@ mod tests {
 
         let _ = state.incoming_worker_response(1, connecting_to("exit-a")).await;
 
-        assert!(matches!(reply.await, Ok(Reply::Err { .. })));
+        assert!(matches!(
+            reply.await,
+            Ok(Reply::Err {
+                error: ServiceError::StateNotSaved { .. }
+            })
+        ));
         Ok(())
     }
 

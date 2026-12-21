@@ -109,6 +109,7 @@ fn service_error_exitcode(error: &ServiceError) -> ExitCode {
         ServiceError::RootCannotOwnWorker => exitcode::USAGE,
         ServiceError::ProtocolMismatch { .. } => exitcode::PROTOCOL,
         ServiceError::InvalidRequest { .. } => exitcode::SOFTWARE,
+        ServiceError::StateNotSaved { .. } => exitcode::IOERR,
     }
 }
 
