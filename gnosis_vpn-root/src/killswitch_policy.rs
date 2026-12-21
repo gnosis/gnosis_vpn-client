@@ -1055,6 +1055,18 @@ mod tests {
     }
 
     #[test]
+    fn disconnect_under_lockdown_clears_a_worker_failure_to_the_lockdown_block() {
+        let lifted = policy_after_lift(&idle_in_lockdown().settings);
+        assert_eq!(
+            lifted,
+            ipc::Policy::Blocked {
+                reason: ipc::BlockReason::Lockdown
+            }
+        );
+        assert_eq!(spawn_decision(&lifted, SpawnRequest::StartClient), SpawnDecision::Spawn);
+    }
+
+    #[test]
     fn connect_without_a_worker_otherwise_stays_offline() {
         let reconnecting = ipc::Policy::Blocked {
             reason: ipc::BlockReason::Reconnecting,

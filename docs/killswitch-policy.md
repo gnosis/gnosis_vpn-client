@@ -548,6 +548,8 @@ Acceptance list for GNO-672. Decisions are unit-tested in `gnosis_vpn-root/src/k
       `lockdown_changes_leave_a_connection_alone`
 - [x] Disconnect and StopClient under lockdown return to Blocked, not Off; without lockdown Off.
       `disconnect_under_lockdown_returns_to_blocked`, `disconnect_without_lockdown_goes_off`
+- [x] Disconnect under lockdown clears `WorkerFailed` to Blocked by lockdown, and `StartClient` spawns
+      again. `disconnect_under_lockdown_clears_a_worker_failure_to_the_lockdown_block`
 - [ ] Connect works from Blocked by lockdown: the worker's `KillswitchLockdown` moves it to
       Connecting. VM
 - [x] A session drop under lockdown stays on the one reconnect path with the block up; a worker
