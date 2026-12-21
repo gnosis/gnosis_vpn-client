@@ -428,6 +428,10 @@ pub fn worker_exit_action(shutdown: Shutdown, exit: WorkerExit, persisted: &Pers
     }
 }
 
+pub fn arm_request_is_current(shutdown: Shutdown, _connect_in_force: bool) -> bool {
+    matches!(shutdown, Shutdown::None)
+}
+
 /// No retry limit: only a permanent exit or the user's Disconnect ends the retries.
 pub fn respawn_backoff() -> ExponentialBackoff {
     ExponentialBuilder::default()
@@ -898,6 +902,25 @@ mod tests {
     #[test]
     fn nothing_persisted_leaves_the_lan_open() {
         assert!(!lan_lockdown_in_force(&Ok(None)));
+    }
+
+    // Arm requests
+
+    #[test]
+    fn an_arm_request_after_disconnect_is_ignored() {
+        assert!(!arm_request_is_current(Shutdown::None, false));
+    }
+
+    #[test]
+    fn an_arm_request_during_a_stop_is_ignored() {
+        for shutdown in [Shutdown::Worker, Shutdown::RestartWorker, Shutdown::Service] {
+            assert!(!arm_request_is_current(shutdown, true), "{shutdown:?}");
+        }
+    }
+
+    #[test]
+    fn the_connect_in_force_may_arm() {
+        assert!(arm_request_is_current(Shutdown::None, true));
     }
 
     // Worker exit

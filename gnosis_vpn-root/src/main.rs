@@ -1526,7 +1526,7 @@ impl DaemonState {
         match request {
             RequestToRoot::KillswitchLockdown { request_id, tunnel } => {
                 // A stop may have lifted the killswitch while this request was in flight; never re-arm after it.
-                if !matches!(self.shutdown_ongoing, Shutdown::None) {
+                if !killswitch_policy::arm_request_is_current(self.shutdown_ongoing, self.target_dest_id.is_some()) {
                     tracing::info!(request_id, "ignoring killswitch lockdown during worker shutdown");
                     return Ok(());
                 }
