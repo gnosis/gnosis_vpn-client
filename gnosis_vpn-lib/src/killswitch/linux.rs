@@ -91,6 +91,9 @@ impl Firewall {
     /// Take over recovery state a previous process recorded for a policy that is kept.
     pub fn adopt_recovery_state(&mut self, _was_enabled: Option<PfWasEnabled>) {}
 
+    /// Take over the table a previous process kept.
+    pub fn adopt_kept_policy(&mut self) {}
+
     /// Apply killswitch policy: block everything except `allowed_ips` and infrastructure.
     /// When `lan_lockdown` is false, private LAN ranges are also let through.
     pub fn apply_policy(
@@ -641,6 +644,41 @@ mod tests {
             .reapply_policy(&open_tunnel(), &mixed_ips(500), true)
             .expect("reapply policy");
         firewall.reset_policy().expect("reset policy");
+    }
+
+    // Root's startup block must not remove the table that kept the host blocked so far.
+    // Needs a throwaway user+net namespace with `ip` on PATH: unshare -rn <test binary> a_failed_first_apply --ignored
+    #[test]
+    #[ignore]
+    fn a_failed_first_apply_leaves_an_adopted_table_in_place() {
+        for args in [
+            "link add gvpn-lan type dummy",
+            "addr add 192.0.2.2/24 dev gvpn-lan",
+            "link set gvpn-lan up",
+        ] {
+            let status = std::process::Command::new("ip")
+                .args(args.split(' '))
+                .status()
+                .expect("ip");
+            assert!(status.success(), "ip {args}");
+        }
+        let mut previous_root = Firewall::new().expect("firewall");
+        previous_root
+            .apply_policy(&TunnelAccess::Closed, &[], true)
+            .expect("apply policy");
+        let mut firewall = Firewall::new().expect("firewall");
+        firewall.adopt_kept_policy();
+        // The kernel rejects interface names of IFNAMSIZ (16) bytes and more.
+        let rejected = TunnelAccess::Open {
+            interface: "x".repeat(16),
+        };
+
+        let applied = firewall.apply_policy(&rejected, &[], true);
+        let sent = send_to_lan_server(5067);
+        firewall.reset_policy().expect("reset policy");
+
+        assert!(applied.is_err());
+        assert_eq!(sent.map_err(|error| error.raw_os_error()), Err(Some(libc::EPERM)));
     }
 
     /// Sends one UDP datagram from `src_port` to the test LAN's DHCP server address.
