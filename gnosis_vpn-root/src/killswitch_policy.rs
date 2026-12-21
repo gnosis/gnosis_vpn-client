@@ -48,7 +48,7 @@ pub struct Secured {
     pub mode: ipc::Mode,
 }
 
-/// Changed only over IPC; `allow_tailnet` is reserved for C4.
+/// Changed only over IPC; `allow_tailnet` is persisted but has no IPC field and no effect.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KillswitchSettings {
     pub lockdown: bool,
