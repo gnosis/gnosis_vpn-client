@@ -475,6 +475,23 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    // The post-crash sweep removes the worker's fwmark rule and table only if the record says so.
+    #[test]
+    fn recorded_routing_round_trips_every_routing_effect() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let paths = [dir.path().join("teardown-state.json")];
+        let routing = TeardownState {
+            killswitch_active: false,
+            pf_was_enabled: None,
+            ..sample_state()
+        };
+
+        record_routing_at(&paths, &routing);
+
+        assert_eq!(load_leftover_at(&paths), Some(routing));
+        Ok(())
+    }
+
     #[test]
     fn record_falls_back_when_the_first_location_is_unwritable() -> anyhow::Result<()> {
         let dir = test_dir("fallback");
