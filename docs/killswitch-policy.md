@@ -524,7 +524,7 @@ lockdown IPC (C3); C2 identity work. Until C2 lands, a worker respawned under Bl
 ## C3 spec
 
 Acceptance list for GNO-672. Decisions are unit-tested in `gnosis_vpn-root/src/killswitch_policy.rs`;
-`netns_*` tests are ignored and run under `unshare -rn`; items marked VM or officemac need root.
+`netns_*` tests are ignored and run under `unshare -rn`; items marked Linux VM or macOS host need root.
 
 **Settings** (see [IPC and Status](#ipc-and-status))
 
@@ -565,7 +565,7 @@ NDP reaches a LAN address outside the tunnel, the gateway included, while armed 
       `unreadable_state_locks_the_lan`, `nothing_persisted_leaves_the_lan_open`
 - [ ] A change applies at once and, with a tunnel up, rebuilds the routes through the network-change
       reconnect; on macOS locking the LAN flushes pf states.
-      `locking_the_lan_flushes_pf_states_like_closing_the_tunnel` (macOS); live: VM, officemac
+      `locking_the_lan_flushes_pf_states_like_closing_the_tunnel` (macOS); live: Linux VM, macOS host
 
 **DNS** (see [DNS](#dns))
 
