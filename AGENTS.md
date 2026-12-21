@@ -19,7 +19,7 @@ Root service (`gnosis_vpn-root`), unprivileged worker (`gnosis_vpn-worker`), CLI
 
 - Never auto-disconnect. On unrecoverable errors, stop retrying and surface the error in `Status`.
 - The service has no notion of an app; the app only renders the daemon's `Status`.
-- No legacy paths or migrations. Relocations are rows in the installer's `gnosis_vpn-migrate`.
+- No legacy paths or migrations in the client. Relocations are rows in the toolkit's `gnosis_vpn-migrate` (`src/layout.rs`), run by the installer's postinstall.
 - Required values fail startup loudly: no fallback constants, one source per derived value.
 - Deployment endpoints live in typed config, validated at parse time. Policy that differs from the upstream preset goes in the installer's per-network configs, never a client constant.
 - Logging never stops a process: an unopenable log falls back to stdout/stderr with one notice.
