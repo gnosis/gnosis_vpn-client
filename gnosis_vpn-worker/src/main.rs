@@ -790,6 +790,58 @@ mod tests {
         ));
     }
 
+    /// INFO lines this thread logs while the guard lives.
+    #[derive(Clone, Default)]
+    struct InfoLines(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl Write for InfoLines {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("lock").extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl InfoLines {
+        fn capture(&self) -> tracing::subscriber::DefaultGuard {
+            let subscriber = tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::INFO)
+                .with_ansi(false)
+                .with_writer({
+                    let lines = self.clone();
+                    move || lines.clone()
+                })
+                .finish();
+            tracing::subscriber::set_default(subscriber)
+        }
+
+        fn count(&self, message: &str) -> usize {
+            let text = String::from_utf8(self.0.lock().expect("lock").clone()).expect("utf8");
+            text.lines().filter(|line| line.contains(message)).count()
+        }
+    }
+
+    // Root respawns a failed worker every few seconds and already logged the failure once.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_quiet_retry_logs_its_wan_dns_servers_at_debug() {
+        for (startup_log, info_lines) in [(StartupLog::Full, 1), (StartupLog::QuietRetry, 0)] {
+            let lines = InfoLines::default();
+            let _guard = lines.capture();
+            let (root_end, _worker_end) = TokioUnixStream::pair().expect("socket pair");
+            let (_, writer) = io::split(root_end);
+            let mut state = State::new(BufWriter::new(writer), startup_log);
+            let startup = pending(None);
+
+            state.cmd_startup_params(startup.config, startup.spawn_params, None);
+
+            state.pending_startup.take().expect("pending").lookup.abort();
+            assert_eq!(lines.count("WAN DNS servers"), info_lines, "{startup_log:?}");
+        }
+    }
+
     #[test]
     fn tun_fd_socket_timeout_is_cleared_when_receiving_the_fd_fails() {
         let (mut root_socket, worker_socket) = UnixStream::pair().unwrap();
