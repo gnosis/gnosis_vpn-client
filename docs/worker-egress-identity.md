@@ -54,7 +54,8 @@ process can take as its effective gid.
 - **Routing.** pf passes by gid, but routing still goes by address: root adds `/32` WAN routes for
   the worker's remotes (peers, Blokli, the WAN DNS servers) when the tunnel comes up and for each
   new peer. Other apps cannot reach those addresses while connected: their packets take the WAN
-  route and pf drops them.
+  route and pf drops them. That includes a public resolver the WAN hands out, such as `1.1.1.1`: an
+  app that queries it directly gets no answer while connected.
 
 ## Worker DNS
 

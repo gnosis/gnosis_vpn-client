@@ -328,6 +328,10 @@ impl WorkerParams {
         self.spawned_armed
     }
 
+    pub fn lift_killswitch(&mut self) {
+        self.spawned_armed = false;
+    }
+
     pub fn wan_resolver(&self) -> &WanResolver {
         &self.wan_resolver
     }
