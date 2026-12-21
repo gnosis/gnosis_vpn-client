@@ -1424,6 +1424,16 @@ impl DaemonState {
         }
     }
 
+    /// A stopping worker never reads the answer.
+    async fn answer_killswitch_request(&mut self, request_id: u64, res: Result<(), String>) {
+        if matches!(self.shutdown_ongoing, Shutdown::None)
+            && let Some(ref mut child) = self.worker_child
+        {
+            let answer = ResponseFromRoot::KillswitchLockdown { request_id, res };
+            send_to_worker_lossy(RootToWorker::ResponseFromRoot(answer), &mut child.socket_writer).await;
+        }
+    }
+
     /// What the worker's tunnel steps arm; the owner becomes the holder.
     async fn apply_killswitch(&mut self, tunnel: TunnelAccess) -> Result<(), String> {
         let tunnel_policy = tunnel.clone();
@@ -1525,24 +1535,19 @@ impl DaemonState {
         tracing::debug!(?request, "received worker request to root");
         match request {
             RequestToRoot::KillswitchLockdown { request_id, tunnel } => {
-                // A stop may have lifted the killswitch while this request was in flight; never re-arm after it.
-                if !matches!(self.shutdown_ongoing, Shutdown::None) {
-                    tracing::info!(request_id, "ignoring killswitch lockdown during worker shutdown");
+                // A Disconnect or stop may have lifted the killswitch while this request was in flight; never re-arm after it.
+                let connect_in_force = self.target_dest_id.is_some();
+                if !killswitch_policy::arm_request_is_current(self.shutdown_ongoing, connect_in_force) {
+                    tracing::info!(request_id, shutdown = ?self.shutdown_ongoing, connect_in_force, "ignoring killswitch arm request from a superseded connect");
+                    let refused = Err("the connect was superseded".to_string());
+                    self.answer_killswitch_request(request_id, refused).await;
                     return Ok(());
                 }
                 // Each connect starts here, so the worker's lookups for it see the current WAN.
                 self.refresh_wan_dns().await;
                 let res = self.apply_killswitch(tunnel).await;
                 self.killswitch_armed |= res.is_ok();
-                if matches!(self.shutdown_ongoing, Shutdown::None)
-                    && let Some(ref mut child) = self.worker_child
-                {
-                    send_to_worker_lossy(
-                        RootToWorker::ResponseFromRoot(ResponseFromRoot::KillswitchLockdown { request_id, res }),
-                        &mut child.socket_writer,
-                    )
-                    .await;
-                }
+                self.answer_killswitch_request(request_id, res).await;
                 Ok(())
             }
             RequestToRoot::SetupTunnel {
