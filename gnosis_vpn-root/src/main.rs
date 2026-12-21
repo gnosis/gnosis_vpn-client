@@ -2487,6 +2487,18 @@ mod tests {
         Ok(())
     }
 
+    // A StartClient during the backoff spawns early; the old deadline would spawn again after a permanent failure.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_spawn_attempt_cancels_a_pending_respawn() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (mut state, _applied) = daemon_state(dir.path());
+        state.respawn_at = Some(time::Instant::now() + Duration::from_secs(4));
+
+        let _ = state.setup_worker().await;
+
+        assert_eq!(state.respawn_at, None);
+    }
+
     /// INFO lines this thread logs while the guard lives.
     #[derive(Clone, Default)]
     struct InfoLines(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
