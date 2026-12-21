@@ -370,6 +370,26 @@ pub fn worker_exit_action(shutdown: Shutdown, exit: WorkerExit, persisted: &Pers
     }
 }
 
+/// A request that may bring a worker up while none runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpawnRequest {
+    StartClient,
+    Connect,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SpawnDecision {
+    Spawn,
+    /// Answer with the stored error; the worker stays down.
+    Refuse { error: String },
+    /// Answer as today without a worker.
+    StayOffline,
+}
+
+pub fn spawn_decision(_policy: &ipc::Policy, _request: SpawnRequest) -> SpawnDecision {
+    SpawnDecision::Spawn
+}
+
 /// No retry limit: only a permanent exit or the user's Disconnect ends the retries.
 pub fn respawn_backoff() -> ExponentialBackoff {
     ExponentialBuilder::default()
@@ -782,6 +802,62 @@ mod tests {
     fn requested_worker_stop_forgets_its_owner_even_when_secured() {
         let action = worker_exit_action(Shutdown::Worker, WorkerExit::Clean, &connected());
         assert_eq!(action, WorkerExitAction::Forget);
+    }
+
+    fn worker_failed() -> ipc::Policy {
+        ipc::Policy::Blocked {
+            reason: ipc::BlockReason::WorkerFailed {
+                error: "worker exit status: 73".to_string(),
+            },
+        }
+    }
+
+    // The app re-sends StartClient every few seconds; a permanent failure must not respawn on each.
+    #[test]
+    fn start_client_after_a_permanent_worker_failure_is_refused_with_the_stored_error() {
+        let decision = spawn_decision(&worker_failed(), SpawnRequest::StartClient);
+        assert_eq!(
+            decision,
+            SpawnDecision::Refuse {
+                error: "worker exit status: 73".to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn start_client_spawns_when_off_or_reconnecting() {
+        let reconnecting = ipc::Policy::Blocked {
+            reason: ipc::BlockReason::Reconnecting,
+        };
+        for policy in [ipc::Policy::Off, reconnecting] {
+            assert_eq!(
+                spawn_decision(&policy, SpawnRequest::StartClient),
+                SpawnDecision::Spawn,
+                "{policy:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_new_connect_after_a_permanent_worker_failure_spawns() {
+        assert_eq!(
+            spawn_decision(&worker_failed(), SpawnRequest::Connect),
+            SpawnDecision::Spawn
+        );
+    }
+
+    #[test]
+    fn connect_without_a_worker_otherwise_stays_offline() {
+        let reconnecting = ipc::Policy::Blocked {
+            reason: ipc::BlockReason::Reconnecting,
+        };
+        for policy in [ipc::Policy::Off, reconnecting] {
+            assert_eq!(
+                spawn_decision(&policy, SpawnRequest::Connect),
+                SpawnDecision::StayOffline,
+                "{policy:?}"
+            );
+        }
     }
 
     #[test]
