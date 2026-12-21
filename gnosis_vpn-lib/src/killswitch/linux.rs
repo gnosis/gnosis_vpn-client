@@ -643,4 +643,39 @@ mod tests {
             .expect("reapply policy");
         firewall.reset_policy().expect("reset policy");
     }
+
+    /// Sends one UDP datagram from `src_port` to the test LAN's DHCP server address.
+    fn send_to_lan_server(src_port: u16) -> std::io::Result<usize> {
+        let socket = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, src_port))?;
+        socket.send_to(b"dhcp", (Ipv4Addr::new(192, 0, 2, 1), DHCPV4_SERVER_PORT))
+    }
+
+    // A unicast renew goes straight to the server; dropping it delays the lease to the broadcast rebind.
+    // Needs a throwaway user+net namespace with `ip` on PATH: unshare -rn <test binary> --ignored --test-threads=1
+    #[test]
+    #[ignore]
+    fn lan_lockdown_lets_a_unicast_dhcp_renew_reach_the_server() {
+        for args in [
+            "link add gvpn-lan type dummy",
+            "addr add 192.0.2.2/24 dev gvpn-lan",
+            "link set gvpn-lan up",
+        ] {
+            let status = std::process::Command::new("ip")
+                .args(args.split(' '))
+                .status()
+                .expect("ip");
+            assert!(status.success(), "ip {args}");
+        }
+        let mut firewall = Firewall::new().expect("firewall");
+        firewall
+            .apply_policy(&TunnelAccess::Closed, &[], true)
+            .expect("apply policy");
+
+        let other_port = send_to_lan_server(5067);
+        let renew = send_to_lan_server(DHCPV4_CLIENT_PORT);
+        firewall.reset_policy().expect("reset policy");
+
+        assert_eq!(other_port.map_err(|error| error.raw_os_error()), Err(Some(libc::EPERM)));
+        assert!(renew.is_ok(), "{renew:?}");
+    }
 }
