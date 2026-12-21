@@ -2399,6 +2399,26 @@ mod tests {
         Ok(())
     }
 
+    // A persisted target of the old mode would resume after a restart and undo the switch.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_mode_switch_lifts_like_disconnect() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (mut state, _applied) = daemon_state(dir.path());
+        state.mode = ipc::Mode::Bootstrap;
+        accepted_connect_without_rules(&mut state);
+        state.policy = ipc::Policy::Connected;
+        state.target_dest_id = Some("exit-a".to_string());
+
+        let response = state.set_mode(ipc::Mode::Normal).await;
+
+        assert_eq!(response, ipc::SetModeResponse::Switching);
+        assert_eq!(state.policy, ipc::Policy::Off);
+        assert_eq!(state.target_dest_id, None);
+        let persisted = killswitch_policy::load_at(dir.path())?.expect("state file written");
+        assert_eq!(persisted.secured, None);
+        Ok(())
+    }
+
     /// INFO lines this thread logs while the guard lives.
     #[derive(Clone, Default)]
     struct InfoLines(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
