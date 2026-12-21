@@ -100,6 +100,7 @@ pub enum SettingsChange {
     Refuse,
 }
 
+/// Rewriting an untrusted file would end the block at the next start; only Disconnect may replace it.
 pub fn settings_change(
     policy: &ipc::Policy,
     current: KillswitchSettings,
@@ -111,7 +112,10 @@ pub fn settings_change(
         == ipc::Policy::Blocked {
             reason: ipc::BlockReason::StateUnreadable,
         };
-    if settings == current || state_unreadable {
+    if state_unreadable {
+        return SettingsChange::Refuse;
+    }
+    if settings == current {
         return SettingsChange::Keep;
     }
     SettingsChange::Store(settings)

@@ -34,8 +34,8 @@ use gnosis_vpn_lib::worker_identity;
 use gnosis_vpn_lib::{dirs, hopr, logging, ping, socket};
 
 use killswitch_policy::{
-    LockdownEffect, Markers, PersistedKillswitch, Secured, StartupFirewall, StartupPlan, StopOutcome, StopSignal,
-    SystemState, WorkerExitAction,
+    LockdownEffect, Markers, PersistedKillswitch, Secured, SettingsChange, StartupFirewall, StartupPlan, StopOutcome,
+    StopSignal, SystemState, WorkerExitAction,
 };
 use routing_actor::ExitFirewall;
 
@@ -1521,27 +1521,33 @@ impl DaemonState {
     }
 
     /// Persisted before it takes effect: a setting the next start would not see is not in force.
-    async fn set_killswitch(&mut self, lockdown: Option<bool>, lan_lockdown: Option<bool>) -> ipc::KillswitchSettings {
-        let settings = self.persisted.settings.changed(lockdown, lan_lockdown);
-        if settings == self.persisted.settings {
-            return settings.reported();
-        }
-        let state_unreadable = self.policy
-            == ipc::Policy::Blocked {
-                reason: ipc::BlockReason::StateUnreadable,
-            };
-        // Rewriting the file would end the block at the next start; only Disconnect may replace it.
-        if state_unreadable {
-            tracing::warn!("refusing a killswitch settings change while the persisted state is unreadable");
-            return self.persisted.settings.reported();
-        }
+    async fn set_killswitch(
+        &mut self,
+        lockdown: Option<bool>,
+        lan_lockdown: Option<bool>,
+    ) -> ipc::SetKillswitchResponse {
+        let current = self.persisted.settings;
+        let settings = match killswitch_policy::settings_change(&self.policy, current, lockdown, lan_lockdown) {
+            SettingsChange::Keep => {
+                return ipc::SetKillswitchResponse::Applied {
+                    settings: current.reported(),
+                };
+            }
+            SettingsChange::Refuse => {
+                tracing::warn!("refusing a killswitch settings change while the persisted state is unreadable");
+                return ipc::SetKillswitchResponse::StateUnreadable;
+            }
+            SettingsChange::Store(settings) => settings,
+        };
         let changed = PersistedKillswitch {
             settings,
             ..self.persisted.clone()
         };
         if let Err(error) = killswitch_policy::store_at(&self.state_dir, &changed) {
             tracing::error!(%error, "failed to persist killswitch settings - keeping the previous ones");
-            return self.persisted.settings.reported();
+            return ipc::SetKillswitchResponse::Applied {
+                settings: current.reported(),
+            };
         }
         self.persisted = changed;
         tracing::info!(
@@ -1560,7 +1566,9 @@ impl DaemonState {
             LockdownEffect::Lift => self.lift_to_off().await,
             LockdownEffect::Keep => {}
         }
-        settings.reported()
+        ipc::SetKillswitchResponse::Applied {
+            settings: settings.reported(),
+        }
     }
 
     async fn incoming_worker_request(&mut self, request: RequestToRoot) -> Result<(), exitcode::ExitCode> {

@@ -369,9 +369,14 @@ fn pretty_print(resp: &Response) {
         Response::SetMode(ipc::SetModeResponse::Unavailable) => {
             eprintln!("Bootstrap mode is not available: the configuration has no [bootstrap] section");
         }
-        Response::SetKillswitch(settings) => {
+        Response::SetKillswitch(ipc::SetKillswitchResponse::Applied { settings }) => {
             println!("Lockdown: {}", on_off(settings.lockdown));
             println!("LAN lockdown: {}", on_off(settings.lan_lockdown));
+        }
+        Response::SetKillswitch(ipc::SetKillswitchResponse::StateUnreadable) => {
+            eprintln!(
+                "Killswitch settings unchanged: the service cannot trust its persisted state - disconnect to reset it"
+            );
         }
         // Traffic capture is driven by the desktop app; the ctl never requests it.
         Response::TrafficInterfaces(_)
@@ -528,7 +533,8 @@ fn determine_exitcode(resp: &Response) -> ExitCode {
         Response::Destinations(..) => exitcode::OK,
         Response::SetMode(ipc::SetModeResponse::Switching | ipc::SetModeResponse::Unchanged) => exitcode::OK,
         Response::SetMode(ipc::SetModeResponse::Unavailable) => exitcode::UNAVAILABLE,
-        Response::SetKillswitch(..) => exitcode::OK,
+        Response::SetKillswitch(ipc::SetKillswitchResponse::Applied { .. }) => exitcode::OK,
+        Response::SetKillswitch(ipc::SetKillswitchResponse::StateUnreadable) => exitcode::UNAVAILABLE,
         // See pretty_print: these never answer a ctl command.
         Response::TrafficInterfaces(..)
         | Response::TrafficStart(..)

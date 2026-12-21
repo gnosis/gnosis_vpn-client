@@ -144,9 +144,9 @@ pub fn set_killswitch(
     socket_path: &Path,
     lockdown: Option<bool>,
     lan_lockdown: Option<bool>,
-) -> Result<KillswitchSettings, CallError> {
+) -> Result<SetKillswitchResponse, CallError> {
     match call(socket_path, Request::SetKillswitch { lockdown, lan_lockdown })? {
-        Response::SetKillswitch(settings) => Ok(settings),
+        Response::SetKillswitch(response) => Ok(response),
         other => Err(unexpected(other)),
     }
 }

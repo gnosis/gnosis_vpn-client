@@ -80,8 +80,8 @@ struct KillswitchSettings { lockdown: bool, lan_lockdown: bool, allow_tailnet: b
   that no one else can write.
 - **Missing** means nothing persisted. **Unreadable or untrusted** means Blocked with
   `StateUnreadable` and no worker. Disconnect lifts and rewrites the file; every other stop except
-  uninstall keeps the block. Settings changes are ignored until then, since rewriting the file would
-  end the block at the next start.
+  uninstall keeps the block. Until then `SetKillswitch` is refused with `StateUnreadable`, since
+  rewriting the file would end the block at the next start.
 - **Settings** live only in this file and change only over `SetKillswitch`. The config key
   `connection.lan_lockdown` is not read; a leftover is reported as an unsupported key.
 
@@ -287,8 +287,10 @@ DHCP, NDP and LAN match any interface, so the tunnel verdict must come first.
 ```rust
 // Request, owner-gated like StopClient; changes only the settings given, none just reads them
 SetKillswitch { lockdown: Option<bool>, lan_lockdown: Option<bool> },
-// Response: the settings in force
-SetKillswitch(KillswitchSettings),
+// Response
+SetKillswitch(SetKillswitchResponse),
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum SetKillswitchResponse { Applied { settings: KillswitchSettings }, StateUnreadable }
 
 // Status
 pub killswitch: KillswitchStatus,

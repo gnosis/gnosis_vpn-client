@@ -778,8 +778,12 @@ fn killswitch_settings_travel_in_status_and_requests() {
         json!({"type": "set_killswitch", "lockdown": true, "lan_lockdown": null}),
     );
     round_trips(
-        &Response::SetKillswitch(settings),
-        json!({"type": "set_killswitch", "data": {"lockdown": true, "lan_lockdown": false}}),
+        &Response::SetKillswitch(SetKillswitchResponse::Applied { settings }),
+        json!({"type": "set_killswitch", "data": {"type": "applied", "settings": {"lockdown": true, "lan_lockdown": false}}}),
+    );
+    round_trips(
+        &Response::SetKillswitch(SetKillswitchResponse::StateUnreadable),
+        json!({"type": "set_killswitch", "data": {"type": "state_unreadable"}}),
     );
 }
 
