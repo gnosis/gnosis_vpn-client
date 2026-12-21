@@ -387,6 +387,12 @@ impl Display for InternalFailure {
     }
 }
 
+impl Display for WorkerFailure {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("worker failed")
+    }
+}
+
 impl Display for DisconnectPhase {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         let text = match self {

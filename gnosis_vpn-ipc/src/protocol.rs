@@ -189,6 +189,28 @@ pub enum BlockReason {
     StateUnreadable,
 }
 
+/// Why the worker cannot run; a respawn would fail the same way.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum WorkerFailure {
+    /// The user's data cannot be read or written, e.g. a locked encrypted home.
+    DataUnavailable,
+    /// The identity or its file permissions failed the worker's check.
+    IdentityRejected,
+    /// The worker refused its configuration or arguments.
+    InvalidConfig { exit_code: i32 },
+    /// Root could not start the worker process.
+    StartFailed,
+    /// Any other exit root treats as permanent.
+    Other { exit_code: i32 },
+}
+
+impl WorkerFailure {
+    pub fn from_exit_code(exit_code: i32) -> Self {
+        WorkerFailure::Other { exit_code }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Connection {
