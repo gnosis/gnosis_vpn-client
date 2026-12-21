@@ -7,7 +7,7 @@
 
 #[cfg(target_os = "macos")]
 use std::collections::HashSet;
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::os::fd::OwnedFd;
 use std::time::Duration;
 #[cfg(target_os = "macos")]
@@ -22,6 +22,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::device_monitor::{self, NetworkEvent};
 use crate::routing::{self, Routing};
+use crate::wan_dns;
 
 const DEBOUNCE_SETTLE: Duration = Duration::from_millis(250);
 const DEBOUNCE_MAX: Duration = Duration::from_secs(1);
@@ -50,6 +51,8 @@ pub enum Msg {
         lan_lockdown: bool,
     },
     DisableKillswitch,
+    WorkerStarted,
+    WorkerExited,
     /// Fire-and-forget: update the peer bypass routes from a snapshot of announced peer IPv4 addresses.
     /// The actor applies hysteresis and diffs against its current active set.
     #[cfg(target_os = "macos")]
@@ -68,10 +71,19 @@ pub enum ExitFirewall {
     Reset,
 }
 
-/// Returned by `Actor::handle` to tell `run` whether to start or stop the device monitor.
-enum MonitorAction {
-    Start,
-    Stop,
+/// A settled burst of network events, as root acts on it.
+#[derive(Debug, PartialEq)]
+pub struct NetworkChange {
+    /// The WAN link's DNS servers now; empty keeps the worker's.
+    pub wan_dns: Vec<IpAddr>,
+    pub session: SessionAction,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum SessionAction {
+    Keep,
+    /// The tunnel, the WAN under it or the routes it needs changed.
+    Reconnect,
 }
 
 #[cfg(target_os = "macos")]
@@ -87,8 +99,8 @@ struct Actor {
     applied_policy: Option<TunnelAccess>,
     /// Shapes both the firewall and the routes.
     lan_lockdown: bool,
-    /// Asks root for the one reconnect path after a network change.
-    reconnect_tx: mpsc::Sender<()>,
+    /// Tells root about network changes and asks for the one reconnect path.
+    network_change_tx: mpsc::UnboundedSender<NetworkChange>,
     /// The only gid the killswitch lets out.
     #[cfg(target_os = "macos")]
     worker_gid: u32,
@@ -107,6 +119,7 @@ struct Actor {
     wg_interface_name: Option<String>,
     /// What the live router was built for; a matching request reuses the device instead of rebuilding it.
     last_setup: Option<SetupRequest>,
+    worker_running: bool,
 }
 
 /// The parameters that decide whether an existing TUN device can serve a new connection.
@@ -128,7 +141,7 @@ impl Actor {
     fn new(
         kept_recovery_state: Option<bool>,
         lan_lockdown: bool,
-        reconnect_tx: mpsc::Sender<()>,
+        network_change_tx: mpsc::UnboundedSender<NetworkChange>,
         #[cfg(target_os = "macos")] worker_gid: u32,
     ) -> Result<Self, String> {
         let mut firewall = Firewall::new().map_err(|e| e.to_string())?;
@@ -138,7 +151,7 @@ impl Actor {
             router: None,
             applied_policy: None,
             lan_lockdown,
-            reconnect_tx,
+            network_change_tx,
             #[cfg(target_os = "macos")]
             worker_gid,
             #[cfg(target_os = "macos")]
@@ -149,6 +162,7 @@ impl Actor {
             active_bypass: HashSet::new(),
             wg_interface_name: None,
             last_setup: None,
+            worker_running: false,
         })
     }
 
@@ -156,7 +170,7 @@ impl Actor {
     // so they run inline. Routing setup/teardown (wg-quick, route changes) is
     // genuinely async and may take seconds — queued messages simply wait,
     // which is exactly the serialization we want.
-    async fn handle(&mut self, msg: Msg) -> Option<MonitorAction> {
+    async fn handle(&mut self, msg: Msg) {
         match msg {
             Msg::SetupRouting {
                 interface_address,
@@ -173,27 +187,16 @@ impl Actor {
                 }
                 let result = self.setup_routing(interface_address, mtu, dns, blokli_ip).await;
                 let _ = reply.send(result);
-                None
             }
             Msg::TeardownRouting { reply } => {
                 self.teardown_routing().await;
                 let _ = reply.send(());
-                None
             }
             Msg::ApplyPolicy { tunnel, reply } => {
                 let result = self.apply_policy(tunnel);
-                let start_monitor = result.is_ok();
                 let _ = reply.send(result);
-                if start_monitor {
-                    Some(MonitorAction::Start)
-                } else {
-                    None
-                }
             }
-            Msg::SetLanLockdown { lan_lockdown } => {
-                self.set_lan_lockdown(lan_lockdown);
-                None
-            }
+            Msg::SetLanLockdown { lan_lockdown } => self.set_lan_lockdown(lan_lockdown),
             Msg::DisableKillswitch => {
                 self.applied_policy = None;
                 if let Err(error) = self.firewall.reset_policy() {
@@ -201,15 +204,30 @@ impl Actor {
                 } else {
                     routing::sweep::clear_killswitch();
                 }
-                Some(MonitorAction::Stop)
             }
+            Msg::WorkerStarted => self.worker_running = true,
+            Msg::WorkerExited => self.worker_running = false,
             #[cfg(target_os = "macos")]
-            Msg::UpdatePeerIps { peer_ips } => {
-                self.update_peer_ips(peer_ips).await;
-                None
-            }
+            Msg::UpdatePeerIps { peer_ips } => self.update_peer_ips(peer_ips).await,
             // `run` intercepts it.
-            Msg::Stop { .. } => None,
+            Msg::Stop { .. } => {}
+        }
+    }
+
+    /// The worker resolves with the WAN's DNS servers in every policy; applied rules re-apply on link changes.
+    fn wants_monitor(&self) -> bool {
+        self.worker_running || self.applied_policy.is_some()
+    }
+
+    async fn settle(&mut self, removed_link: Option<String>) -> NetworkChange {
+        let session = if self.should_reconnect(removed_link).await {
+            SessionAction::Reconnect
+        } else {
+            SessionAction::Keep
+        };
+        NetworkChange {
+            wan_dns: wan_dns::read().await,
+            session,
         }
     }
 
@@ -481,8 +499,10 @@ impl Actor {
                 lan_lockdown,
                 "LAN lockdown changed - reconnecting to rebuild the routes"
             );
-            // Never wait on root here: root may be waiting on this actor; a pending reconnect rebuilds the routes too.
-            let _ = self.reconnect_tx.try_send(());
+            let _ = self.network_change_tx.send(NetworkChange {
+                wan_dns: Vec::new(),
+                session: SessionAction::Reconnect,
+            });
         }
     }
 
@@ -525,7 +545,7 @@ impl Actor {
 
 pub fn start(
     cancel: CancellationToken,
-    reconnect_tx: mpsc::Sender<()>,
+    network_change_tx: mpsc::UnboundedSender<NetworkChange>,
     kept_recovery_state: Option<bool>,
     lan_lockdown: bool,
     #[cfg(target_os = "macos")] worker_gid: u32,
@@ -533,7 +553,7 @@ pub fn start(
     let actor = Actor::new(
         kept_recovery_state,
         lan_lockdown,
-        reconnect_tx,
+        network_change_tx,
         #[cfg(target_os = "macos")]
         worker_gid,
     )?;
@@ -574,29 +594,27 @@ async fn serve(actor: &mut Actor, mut receiver: mpsc::Receiver<Msg>, cancel: Can
                         break;
                     }
                     Some(msg) => {
-                        match actor.handle(msg).await {
-                            Some(MonitorAction::Start) => {
-                                if monitor_cancel.is_none() {
-                                    match device_monitor::start(network_tx.clone()) {
-                                        Ok((cancel_dm, _handle)) => {
-                                            tracing::debug!("device monitor started");
-                                            monitor_cancel = Some(cancel_dm);
-                                        }
-                                        Err(error) => tracing::error!(?error, "failed to start device monitor"),
-                                    }
+                        actor.handle(msg).await;
+                        let wants_monitor = actor.wants_monitor();
+                        if wants_monitor && monitor_cancel.is_none() {
+                            match device_monitor::start(network_tx.clone()) {
+                                Ok((cancel_dm, _handle)) => {
+                                    tracing::debug!("device monitor started");
+                                    monitor_cancel = Some(cancel_dm);
+                                    // Changes before the start went unseen, e.g. the network coming up after root.
+                                    debounce.as_mut().reset(time::Instant::now() + DEBOUNCE_SETTLE);
+                                    debounce_pending = true;
                                 }
+                                Err(error) => tracing::error!(?error, "failed to start device monitor"),
                             }
-                            Some(MonitorAction::Stop) => {
-                                if let Some(c) = monitor_cancel.take() {
-                                    c.cancel();
-                                    tracing::debug!("device monitor stopped");
-                                }
-                                debounce_pending = false;
-                                debounce_started = None;
-                                removed_link = None;
-                                burst_affects_firewall = false;
-                            }
-                            None => {}
+                        }
+                        if !wants_monitor && let Some(c) = monitor_cancel.take() {
+                            c.cancel();
+                            tracing::debug!("device monitor stopped");
+                            debounce_pending = false;
+                            debounce_started = None;
+                            removed_link = None;
+                            burst_affects_firewall = false;
                         }
                     }
                     None => {
@@ -631,12 +649,10 @@ async fn serve(actor: &mut Actor, mut receiver: mpsc::Receiver<Msg>, cancel: Can
                     actor.reapply_policy();
                 }
                 burst_affects_firewall = false;
-                if actor.should_reconnect(removed_link.take()).await {
-                    tracing::info!("network changed — notifying daemon to reconnect");
-                    let _ = actor.reconnect_tx.send(()).await;
-                } else {
-                    tracing::debug!("network event burst, no reconnect needed");
-                }
+                let change = actor.settle(removed_link.take()).await;
+                tracing::debug!(?change, "network change settled");
+                // Unbounded: root may be awaiting this actor's reply, so a bounded send could deadlock.
+                let _ = actor.network_change_tx.send(change);
             }
         }
     }
@@ -719,8 +735,8 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn a_queued_stop_decides_the_exit_firewall_even_when_cancelled() {
         for _ in 0..64 {
-            let (reconnect_tx, _reconnect_rx) = mpsc::channel(1);
-            let mut actor = Actor::new(None, true, reconnect_tx).expect("actor");
+            let (network_change_tx, _network_change_rx) = mpsc::unbounded_channel();
+            let mut actor = Actor::new(None, true, network_change_tx).expect("actor");
             let (sender, receiver) = mpsc::channel(1);
             let cancel = CancellationToken::new();
             sender
@@ -733,6 +749,49 @@ mod tests {
 
             assert_eq!(serve(&mut actor, receiver, cancel).await, ExitFirewall::Reset);
         }
+    }
+
+    // A worker in Off still needs the network's DNS servers; rules without a worker still need re-applying.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_device_monitor_watches_while_a_worker_runs_or_rules_hold() {
+        let (network_change_tx, _network_change_rx) = mpsc::unbounded_channel();
+        let mut actor = Actor::new(None, false, network_change_tx).expect("actor");
+        assert!(!actor.wants_monitor());
+
+        actor.handle(Msg::WorkerStarted).await;
+        assert!(actor.wants_monitor());
+        actor.handle(Msg::WorkerExited).await;
+        assert!(!actor.wants_monitor());
+
+        actor.applied_policy = Some(TunnelAccess::Closed);
+        assert!(actor.wants_monitor());
+    }
+
+    // Root may start before the network and before any tunnel: a monitor start counts as a change, without a reconnect.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_device_monitor_start_reports_a_network_change_without_a_tunnel() {
+        let (network_change_tx, mut network_change_rx) = mpsc::unbounded_channel();
+        let mut actor = Actor::new(None, false, network_change_tx).expect("actor");
+        let (sender, receiver) = mpsc::channel(4);
+        let cancel = CancellationToken::new();
+        sender.send(Msg::WorkerStarted).await.expect("send");
+        let serving = tokio::spawn(async move { serve(&mut actor, receiver, cancel).await });
+
+        let change = time::timeout(Duration::from_secs(5), network_change_rx.recv())
+            .await
+            .expect("a network change within the debounce")
+            .expect("channel open");
+        assert_eq!(change.session, SessionAction::Keep);
+
+        sender
+            .send(Msg::Stop {
+                firewall: ExitFirewall::Reset,
+            })
+            .await
+            .expect("send");
+        assert_eq!(serving.await.expect("serve"), ExitFirewall::Reset);
     }
 
     #[test]
