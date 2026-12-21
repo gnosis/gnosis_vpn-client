@@ -2,7 +2,8 @@
 
 Root owns the killswitch: it decides the firewall policy, persists what must survive a restart, and
 is the only writer of `Status.killswitch`. The worker asks root for tunnel steps; it never lifts the
-killswitch itself. After Connect, only the user's Disconnect leaves the killswitch.
+killswitch itself. Only the user lifts it: Disconnect, StopClient, stopping the service, or
+uninstall. Crashes, restarts, upgrades and reboots keep it.
 
 The decisions live in `gnosis_vpn-root/src/killswitch_policy.rs`; the firewall rules in
 `gnosis_vpn-lib/src/killswitch/`.
