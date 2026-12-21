@@ -374,47 +374,24 @@ pub fn worker_exit_action(shutdown: Shutdown, exit: WorkerExit, persisted: &Pers
     }
 }
 
-/// A request that may bring a worker up while none runs.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SpawnRequest {
-    StartClient,
-    Connect,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum SpawnDecision {
-    Spawn,
-    /// Answer with the stored cause; the worker stays down.
-    Refuse {
-        cause: ipc::WorkerFailure,
-    },
-    /// Answer as today without a worker.
-    StayOffline,
-}
-
-/// A permanent failure only clears on Disconnect or a new Connect, never on the app's repeated StartClient.
-pub fn spawn_decision(policy: &ipc::Policy, request: SpawnRequest) -> SpawnDecision {
-    let failed_cause = match policy {
+/// A Connect respawns the worker only here; elsewhere it needs a running worker.
+pub fn is_worker_failed(policy: &ipc::Policy) -> bool {
+    matches!(
+        policy,
         ipc::Policy::Blocked {
-            reason: ipc::BlockReason::WorkerFailed { cause },
-        } => Some(*cause),
-        _ => None,
-    };
-    match (request, failed_cause) {
-        (SpawnRequest::StartClient, Some(cause)) => SpawnDecision::Refuse { cause },
-        (SpawnRequest::StartClient, None) => SpawnDecision::Spawn,
-        (SpawnRequest::Connect, Some(_)) => SpawnDecision::Spawn,
-        (SpawnRequest::Connect, None) => SpawnDecision::StayOffline,
-    }
+            reason: ipc::BlockReason::WorkerFailed { .. }
+        }
+    )
 }
 
+/// The failure stays in Status until the respawned worker arms the killswitch, so repeated StartClient attempts don't flip it.
 pub fn policy_after_spawn(policy: &ipc::Policy, secured: bool) -> ipc::Policy {
-    if secured {
-        return ipc::Policy::Blocked {
-            reason: ipc::BlockReason::Reconnecting,
-        };
+    if !secured || is_worker_failed(policy) {
+        return policy.clone();
     }
-    policy.clone()
+    ipc::Policy::Blocked {
+        reason: ipc::BlockReason::Reconnecting,
+    }
 }
 
 /// No retry limit: only a permanent exit or the user's Disconnect ends the retries.
@@ -840,55 +817,22 @@ mod tests {
         }
     }
 
-    // The app re-sends StartClient every few seconds; a permanent failure must not respawn on each.
     #[test]
-    fn start_client_after_a_permanent_worker_failure_is_refused_with_the_stored_error() {
-        let decision = spawn_decision(&worker_failed(), SpawnRequest::StartClient);
-        assert_eq!(
-            decision,
-            SpawnDecision::Refuse {
-                cause: ipc::WorkerFailure::DataUnavailable
-            }
-        );
+    fn a_permanent_worker_failure_is_recognised() {
+        assert!(is_worker_failed(&worker_failed()));
     }
 
     #[test]
-    fn start_client_spawns_when_off_or_reconnecting() {
+    fn other_policies_are_no_worker_failure() {
         let reconnecting = ipc::Policy::Blocked {
             reason: ipc::BlockReason::Reconnecting,
         };
         for policy in [ipc::Policy::Off, reconnecting] {
-            assert_eq!(
-                spawn_decision(&policy, SpawnRequest::StartClient),
-                SpawnDecision::Spawn,
-                "{policy:?}"
-            );
+            assert!(!is_worker_failed(&policy), "{policy:?}");
         }
     }
 
-    #[test]
-    fn a_new_connect_after_a_permanent_worker_failure_spawns() {
-        assert_eq!(
-            spawn_decision(&worker_failed(), SpawnRequest::Connect),
-            SpawnDecision::Spawn
-        );
-    }
-
-    #[test]
-    fn connect_without_a_worker_otherwise_stays_offline() {
-        let reconnecting = ipc::Policy::Blocked {
-            reason: ipc::BlockReason::Reconnecting,
-        };
-        for policy in [ipc::Policy::Off, reconnecting] {
-            assert_eq!(
-                spawn_decision(&policy, SpawnRequest::Connect),
-                SpawnDecision::StayOffline,
-                "{policy:?}"
-            );
-        }
-    }
-
-    // The app re-sends StartClient while it shows the failure; each attempt must not flip Status.
+    // Clients repeat StartClient while the failure lasts; each attempt must not flip Status.
     #[test]
     fn a_respawn_keeps_a_permanent_worker_failure_in_status() {
         assert_eq!(policy_after_spawn(&worker_failed(), true), worker_failed());

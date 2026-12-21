@@ -32,8 +32,7 @@ use gnosis_vpn_lib::worker::{self, WorkerOwner};
 use gnosis_vpn_lib::{dirs, hopr, logging, ping, socket};
 
 use killswitch_policy::{
-    Markers, PersistedKillswitch, Secured, SpawnDecision, SpawnRequest, StartupPlan, StopOutcome, StopSignal,
-    SystemState, WorkerExitAction,
+    Markers, PersistedKillswitch, Secured, StartupPlan, StopOutcome, StopSignal, SystemState, WorkerExitAction,
 };
 use routing_actor::ExitFirewall;
 
@@ -1208,14 +1207,6 @@ impl DaemonState {
                     Ok(Response::StartClient(ipc::StartClientResponse::AlreadyRunning))
                 }
                 (Shutdown::None, None) => {
-                    if let SpawnDecision::Refuse { cause } =
-                        killswitch_policy::spawn_decision(&self.policy, SpawnRequest::StartClient)
-                    {
-                        tracing::debug!(?cause, "refusing start client after a permanent worker failure");
-                        return Ok(Response::StartClient(ipc::StartClientResponse::SpawnFailed {
-                            reason: cause.to_string(),
-                        }));
-                    }
                     let owner = match WorkerOwner::from_uid(peer_uid) {
                         Ok(owner) => owner,
                         Err(error) => {
@@ -1225,7 +1216,12 @@ impl DaemonState {
                             }));
                         }
                     };
-                    tracing::info!(uid = owner.uid, user = %owner.name, "starting worker for user");
+                    // Clients repeat StartClient while a permanent failure lasts.
+                    if killswitch_policy::is_worker_failed(&self.policy) {
+                        tracing::debug!(uid = owner.uid, user = %owner.name, "retrying the failed worker for user");
+                    } else {
+                        tracing::info!(uid = owner.uid, user = %owner.name, "starting worker for user");
+                    }
                     self.worker_owner = Some(owner);
                     if let Err(reason) = self.setup_worker().await {
                         self.worker_failed(ipc::WorkerFailure::StartFailed);
@@ -1554,14 +1550,14 @@ impl DaemonState {
         self.teardown_any_routing().await;
         let exit = killswitch_policy::classify_worker_exit(status);
         let action = killswitch_policy::worker_exit_action(self.shutdown_ongoing, exit, &self.persisted);
-        tracing::info!(
-            user = self.worker_owner.as_ref().map(|owner| owner.name.as_str()),
-            %status,
-            shutdown = ?self.shutdown_ongoing,
-            ?exit,
-            ?action,
-            "worker process exited"
-        );
+        let user = self.worker_owner.as_ref().map(|owner| owner.name.as_str());
+        let shutdown = self.shutdown_ongoing;
+        let is_repeat = matches!(action, WorkerExitAction::StayBlocked { cause } if self.repeats_worker_failure(cause));
+        if is_repeat {
+            tracing::debug!(user, %status, ?shutdown, ?exit, ?action, "worker process exited");
+        } else {
+            tracing::info!(user, %status, ?shutdown, ?exit, ?action, "worker process exited");
+        }
         if action == WorkerExitAction::ExitService {
             return Err(if status.success() {
                 exitcode::OK
@@ -1609,7 +1605,7 @@ impl DaemonState {
         if !is_connect || !worker_down {
             return;
         }
-        if killswitch_policy::spawn_decision(&self.policy, SpawnRequest::Connect) != SpawnDecision::Spawn {
+        if !killswitch_policy::is_worker_failed(&self.policy) {
             return;
         }
         tracing::info!("new connect after a permanent worker failure - respawning the worker");
@@ -1619,17 +1615,28 @@ impl DaemonState {
         self.respawn_or_forget().await;
     }
 
-    /// Secured: stay blocked with owner and target, no retry. Otherwise the owner goes.
+    /// Secured: stay blocked with owner and target until a StartClient or Connect respawns it. Otherwise the owner goes.
     fn worker_failed(&mut self, cause: ipc::WorkerFailure) {
         if self.persisted.secured.is_none() {
             self.forget_owner();
             return;
         }
-        tracing::error!(?cause, "worker cannot run - staying blocked with its target");
+        if self.repeats_worker_failure(cause) {
+            tracing::debug!(?cause, "worker still cannot run");
+        } else {
+            tracing::error!(?cause, "worker cannot run - staying blocked with its target");
+        }
         self.policy = ipc::Policy::Blocked {
             reason: ipc::BlockReason::WorkerFailed { cause },
         };
         answer_pending(&mut self.pending_responses, ServiceError::WorkerOffline);
+    }
+
+    fn repeats_worker_failure(&self, cause: ipc::WorkerFailure) -> bool {
+        self.policy
+            == ipc::Policy::Blocked {
+                reason: ipc::BlockReason::WorkerFailed { cause },
+            }
     }
 
     fn schedule_respawn(&mut self) {
@@ -1961,11 +1968,7 @@ impl DaemonState {
             _child_tun_socket: child_tun_socket,
             kill,
         });
-        if self.persisted.secured.is_some() {
-            self.policy = ipc::Policy::Blocked {
-                reason: ipc::BlockReason::Reconnecting,
-            };
-        }
+        self.policy = killswitch_policy::policy_after_spawn(&self.policy, self.persisted.secured.is_some());
         Ok(())
     }
 

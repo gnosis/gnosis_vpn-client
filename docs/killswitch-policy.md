@@ -173,16 +173,19 @@ Root decides by the worker's exit status, never by a message from it.
 | Exit                       | Secured                                  | Not secured     |
 | -------------------------- | ---------------------------------------- | --------------- |
 | clean, no stop requested   | respawn at once                          | respawn at once |
-| permanent code (see below) | Blocked, `WorkerFailed`, no retry        | forget owner    |
+| permanent code (see below) | Blocked, `WorkerFailed`                  | forget owner    |
 | any other code or a signal | Blocked, respawn after a backoff         | forget owner    |
 | spawn failed               | Blocked, `WorkerFailed { start_failed }` | forget owner    |
 | requested stop             | forget owner                             | forget owner    |
 
 - The backoff starts at 1 s, doubles up to 30 s and has no limit. Reaching Connected resets it.
-- Under `WorkerFailed`, owner and target stay. `StartClient` is answered with the cause as a sentence
-  (`SpawnFailed`) and spawns nothing. Disconnect or a new Connect clears it.
+- Under `WorkerFailed`, owner and target stay. Root keeps no retry of its own: each `StartClient` or
+  Connect respawns the worker, so it recovers once the cause is fixed outside Gnosis VPN. Status
+  keeps `WorkerFailed` through failed attempts, each updating the `cause`, until the respawned worker
+  arms the killswitch for the persisted target. Disconnect lifts it.
+- Root logs the failure when it starts or its cause changes; identical repeats log at debug.
 
-Permanent exit codes are the sysexits a respawn cannot fix. `WorkerFailed` carries a typed `cause`,
+Permanent exit codes are the sysexits a respawn cannot fix until the user acts. `WorkerFailed` carries a typed `cause`,
 so user interfaces show a plain message without parsing text; the detail goes to root's log.
 
 | Exit code | Meaning                                   | `cause`                        |
@@ -192,8 +195,8 @@ so user interfaces show a plain message without parsing text; the detail goes to
 | 64, 78    | usage or configuration rejected           | `invalid_config { exit_code }` |
 | –         | root could not start the worker           | `start_failed`                 |
 
-A locked encrypted home at boot therefore stays Blocked with `data_unavailable`. A new Connect after
-login respawns the worker for the persisted owner.
+A locked encrypted home at boot therefore stays Blocked with `data_unavailable`. After login, the
+next `StartClient` or Connect respawns the worker for the persisted owner.
 
 ## Early-boot block
 
