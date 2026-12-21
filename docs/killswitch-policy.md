@@ -450,7 +450,7 @@ pub enum BlockReason { Lockdown, Reconnecting, WorkerFailed { error: String }, S
 ## C1 spec
 
 Acceptance list for GNO-1444. Unit tests live in `gnosis_vpn-root/src/killswitch_policy.rs`; items
-marked VM or officemac need root and are checked in a test round.
+marked Linux VM or macOS host need root and are checked in a test round.
 
 **Persisted root state** (see [Persisted root state](#persisted-root-state))
 
@@ -501,9 +501,9 @@ marked VM or officemac need root and are checked in a test round.
 
 - [ ] A lift removes our anchors and restores pf enablement as recorded
       ([`reset_policy`](https://github.com/gnosis/gnosis_vpn-client/blob/9c5464d1fc73c6c08ece8ed67cc8ecff93e810b8/gnosis_vpn-lib/src/killswitch/macos.rs#L113-L128)); other anchors in the main
-      ruleset stay. A keep changes nothing. officemac
+      ruleset stay. A keep changes nothing. macOS host
 - [ ] A kept block hands the recorded pf enablement to the next root (`adopt_recovery_state`), so a
-      later lift restores the state from before the first arm. officemac
+      later lift restores the state from before the first arm. macOS host
 
 **Worker exit** (see [Startup](#startup)); today a failed exit forgets owner and target
 ([`main.rs#L1420-L1428`](https://github.com/gnosis/gnosis_vpn-client/blob/9c5464d1fc73c6c08ece8ed67cc8ecff93e810b8/gnosis_vpn-root/src/main.rs#L1420-L1428)), and so does a failed respawn
@@ -529,7 +529,7 @@ lockdown IPC (C3); C2 identity work. Until C2 lands, a worker respawned under Bl
 ## C3 spec
 
 Acceptance list for GNO-672. Decisions are unit-tested in `gnosis_vpn-root/src/killswitch_policy.rs`;
-`netns_*` tests are ignored and run under `unshare -rn`; items marked VM or officemac need root.
+`netns_*` tests are ignored and run under `unshare -rn`; items marked Linux VM or macOS host need root.
 
 **Settings** (see [IPC and Status](#ipc-and-status))
 
@@ -570,7 +570,7 @@ NDP reaches a LAN address outside the tunnel, the gateway included, while armed 
       `unreadable_state_locks_the_lan`, `nothing_persisted_leaves_the_lan_open`
 - [ ] A change applies at once and, with a tunnel up, rebuilds the routes through the network-change
       reconnect; on macOS locking the LAN flushes pf states.
-      `locking_the_lan_flushes_pf_states_like_closing_the_tunnel` (macOS); live: VM, officemac
+      `locking_the_lan_flushes_pf_states_like_closing_the_tunnel` (macOS); live: Linux VM, macOS host
 
 **DNS** (see [DNS](#dns))
 
