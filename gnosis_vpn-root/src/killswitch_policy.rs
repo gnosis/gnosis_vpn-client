@@ -27,9 +27,6 @@ const STATE_FILE: &str = "killswitch.json";
 const UPGRADE_MARKER: &str = "upgrade-pending";
 const UNINSTALL_MARKER: &str = "uninstall-pending";
 
-/// sysexits codes the worker uses for causes a respawn cannot fix: usage, locked home, identity check, config.
-const PERMANENT_WORKER_EXITS: [i32; 4] = [exitcode::USAGE, exitcode::CANTCREAT, exitcode::NOPERM, exitcode::CONFIG];
-
 const SYSTEM_STATE_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub const RESPAWN_MAX_DELAY: Duration = Duration::from_secs(30);
@@ -281,6 +278,13 @@ pub enum StartupPlan {
     },
 }
 
+impl StartupPlan {
+    /// The early-boot unit and root's own start block exactly then, so users who never connected see no boot-time block.
+    pub fn keeps_block(&self) -> bool {
+        matches!(self, StartupPlan::Block { .. })
+    }
+}
+
 pub fn startup_plan(persisted: &Result<Option<PersistedKillswitch>, StateError>) -> StartupPlan {
     let persisted = match persisted {
         Ok(Some(persisted)) => persisted,
@@ -307,37 +311,6 @@ pub fn startup_plan(persisted: &Result<Option<PersistedKillswitch>, StateError>)
     StartupPlan::Reset
 }
 
-/// What root does with the firewall before it reads the config or opens its socket.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum StartupFirewall {
-    Reset,
-    /// After a reboot on macOS no firewall is left, so traffic flows until root blocks.
-    BlockFirst,
-}
-
-pub fn startup_firewall(plan: &StartupPlan) -> StartupFirewall {
-    match plan {
-        StartupPlan::Reset => StartupFirewall::Reset,
-        StartupPlan::Block { .. } => StartupFirewall::BlockFirst,
-    }
-}
-
-#[cfg(target_os = "linux")]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum EarlyBoot {
-    Block,
-    LeaveAlone,
-}
-
-/// Blocks exactly when the service's start would, so users who never connected see no boot-time block.
-#[cfg(target_os = "linux")]
-pub fn early_boot(persisted: &Result<Option<PersistedKillswitch>, StateError>) -> EarlyBoot {
-    match startup_plan(persisted) {
-        StartupPlan::Block { .. } => EarlyBoot::Block,
-        StartupPlan::Reset => EarlyBoot::LeaveAlone,
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WorkerExit {
     Clean,
@@ -353,15 +326,23 @@ pub fn classify_worker_exit(status: ExitStatus) -> WorkerExit {
     if status.success() {
         return WorkerExit::Clean;
     }
-    match status.code() {
-        Some(code) if PERMANENT_WORKER_EXITS.contains(&code) => WorkerExit::Permanent {
-            cause: ipc::WorkerFailure::from_exit_code(code),
-        },
-        Some(_) => WorkerExit::Crashed,
-        None => {
-            tracing::debug!(signal = status.signal(), "worker was killed by a signal");
-            WorkerExit::Crashed
-        }
+    let Some(code) = status.code() else {
+        tracing::debug!(signal = status.signal(), "worker was killed by a signal");
+        return WorkerExit::Crashed;
+    };
+    match permanent_cause(code) {
+        Some(cause) => WorkerExit::Permanent { cause },
+        None => WorkerExit::Crashed,
+    }
+}
+
+/// The worker's sysexits codes for causes a respawn cannot fix.
+fn permanent_cause(code: i32) -> Option<ipc::WorkerFailure> {
+    match code {
+        exitcode::CANTCREAT => Some(ipc::WorkerFailure::DataUnavailable),
+        exitcode::NOPERM => Some(ipc::WorkerFailure::IdentityRejected),
+        exitcode::USAGE | exitcode::CONFIG => Some(ipc::WorkerFailure::InvalidConfig { exit_code: code }),
+        _ => None,
     }
 }
 
@@ -391,7 +372,7 @@ pub fn worker_exit_action(shutdown: Shutdown, exit: WorkerExit, persisted: &Pers
     }
 }
 
-/// A Connect respawns the worker only here; elsewhere it needs a running worker.
+/// StartClient retries the worker here; Connect never respawns it.
 pub fn is_worker_failed(policy: &ipc::Policy) -> bool {
     matches!(
         policy,
@@ -762,55 +743,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_start_that_keeps_the_block_applies_it_before_the_config_is_read() {
-        let unreadable = Err(StateError::Untrusted {
-            path: PathBuf::from(STATE_FILE),
-        });
-        for loaded in [Ok(Some(connected())), Ok(Some(idle_in_lockdown())), unreadable] {
-            let plan = startup_plan(&loaded);
-            assert_eq!(startup_firewall(&plan), StartupFirewall::BlockFirst, "{plan:?}");
-        }
-    }
-
-    #[test]
-    fn an_unsecured_start_resets_the_firewall() {
-        assert_eq!(startup_firewall(&StartupPlan::Reset), StartupFirewall::Reset);
-    }
-
-    // Early boot
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn early_boot_blocks_a_secured_state() {
-        assert_eq!(early_boot(&Ok(Some(connected()))), EarlyBoot::Block);
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn early_boot_blocks_under_lockdown() {
-        assert_eq!(early_boot(&Ok(Some(idle_in_lockdown()))), EarlyBoot::Block);
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn early_boot_blocks_an_unreadable_state() {
-        let unreadable = Err(StateError::Untrusted {
-            path: PathBuf::from(STATE_FILE),
-        });
-        assert_eq!(early_boot(&unreadable), EarlyBoot::Block);
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn early_boot_leaves_an_unsecured_host_alone() {
-        assert_eq!(early_boot(&Ok(None)), EarlyBoot::LeaveAlone);
-        assert_eq!(
-            early_boot(&Ok(Some(PersistedKillswitch::default()))),
-            EarlyBoot::LeaveAlone
-        );
-    }
-
     // Worker exit
 
     fn exited_with(code: i32) -> ExitStatus {
@@ -830,6 +762,12 @@ mod tests {
             classify_worker_exit(exited_with(exitcode::NOPERM)),
             WorkerExit::Permanent {
                 cause: ipc::WorkerFailure::IdentityRejected
+            }
+        );
+        assert_eq!(
+            classify_worker_exit(exited_with(exitcode::CONFIG)),
+            WorkerExit::Permanent {
+                cause: ipc::WorkerFailure::InvalidConfig { exit_code: 78 }
             }
         );
         assert_eq!(classify_worker_exit(exited_with(exitcode::OSERR)), WorkerExit::Crashed);

@@ -19,6 +19,11 @@ pub enum TunnelAccess {
     },
 }
 
+/// PF's global enablement before the killswitch changed it, restored when the killswitch lifts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct PfWasEnabled(pub bool);
+
 /// RFC-1918 private ranges + link-local + IPv6 ULA/link-local.
 /// Traffic to/from these networks is allowed when lan_lockdown is false.
 /// Mirrors Mullvad's ALLOWED_LAN_NETS.

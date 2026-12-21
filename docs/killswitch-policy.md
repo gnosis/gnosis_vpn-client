@@ -2,8 +2,8 @@
 
 Root owns the killswitch: it decides the firewall policy, persists what must survive a restart, and
 is the only writer of `Status.killswitch`. The worker asks root for tunnel steps; it never lifts the
-killswitch itself. Only the user lifts it: Disconnect, StopClient, stopping the service, or
-uninstall. Crashes, restarts, upgrades and reboots keep it.
+killswitch itself. Only the user lifts it: Disconnect, StopClient, a mode switch, stopping the
+service, or uninstall. Crashes, restarts, upgrades and reboots keep it.
 
 The decisions live in `gnosis_vpn-root/src/killswitch_policy.rs`; the firewall rules in
 `gnosis_vpn-lib/src/killswitch/`.
@@ -72,7 +72,8 @@ struct KillswitchSettings { lockdown: bool, lan_lockdown: bool }
 
 - **Written** on an accepted connect and every lift: temp file in the same dir, `fsync`, `rename`,
   `fsync` of the dir, so it survives power loss.
-- **`secured` cleared** by Disconnect, StopClient, a user stop and uninstall. Settings stay.
+- **`secured` cleared** by Disconnect, StopClient, a mode switch, a user stop and uninstall. Settings
+  stay.
 - **Trusted** only when the file is a regular file owned by root with mode 0600, in a root-owned dir
   that no one else can write.
 - **Missing** means nothing persisted. **Unreadable or untrusted** means Blocked with
@@ -90,6 +91,7 @@ separate and lives in the runtime dir: those effects die at reboot, and so does 
 | Event            | Lockdown off | Lockdown on    | Linux: how root tells              | macOS: how root tells                |
 | ---------------- | ------------ | -------------- | ---------------------------------- | ------------------------------------ |
 | Disconnect       | lift → Off   | lift → Blocked | IPC                                | IPC                                  |
+| Mode switch      | lift → Off   | lift → Blocked | IPC                                | IPC                                  |
 | User stop        | lift → Off   | lift → Blocked | SIGTERM, system running, no marker | SIGTERM, `willshutdown=0`, no marker |
 | Uninstall        | lift → Off   | lift → Off     | SIGTERM + uninstall marker         | SIGTERM + uninstall marker           |
 | Root crash       | keep         | keep           | no handler runs                    | no handler runs                      |
@@ -190,8 +192,9 @@ Root decides by the worker's exit status, never by a message from it.
 
 - Every Blocked here applies the closed rules, also when the worker died before it armed the killswitch.
 - The backoff starts at 1 s, doubles up to 30 s and has no limit. Reaching Connected resets it.
-- Under `WorkerFailed`, owner and target stay. Root keeps no retry of its own: each `StartClient` or
-  Connect respawns the worker, so it recovers once the cause is fixed outside Gnosis VPN. Status
+- Under `WorkerFailed`, owner and target stay. Root keeps no retry of its own: each `StartClient`
+  respawns the worker, so it recovers once the cause is fixed outside Gnosis VPN. Connect needs a
+  running worker and never respawns one. Status
   keeps `WorkerFailed` through failed attempts, each updating the `cause`, until the respawned worker
   arms the killswitch for the persisted target. Disconnect lifts it.
 - Root logs the failure when it starts or its cause changes; identical repeats log at debug.
@@ -209,7 +212,7 @@ carries a typed `cause`, so user interfaces show a plain message without parsing
 | –         | root could not start the worker                           | `start_failed`                 |
 
 A locked encrypted home at boot therefore stays Blocked with `data_unavailable`. After login, the
-next `StartClient` or Connect respawns the worker for the persisted owner.
+next `StartClient` respawns the worker for the persisted owner.
 
 ## Early-boot block
 
@@ -263,7 +266,6 @@ pub enum WorkerFailure {
     IdentityRejected,
     InvalidConfig { exit_code: i32 },
     StartFailed,
-    Other { exit_code: i32 },
 }
 ```
 
