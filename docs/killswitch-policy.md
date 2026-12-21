@@ -66,7 +66,7 @@ struct Secured {
     /// A target only exists in the mode its worker runs.
     mode: Mode,
 }
-struct KillswitchSettings { lockdown: bool, lan_lockdown: bool, allow_tailnet: bool }
+struct KillswitchSettings { lockdown: bool, lan_lockdown: bool }
 ```
 
 - **Written** on an accepted connect and every lift: temp file in the same dir, `fsync`, `rename`,

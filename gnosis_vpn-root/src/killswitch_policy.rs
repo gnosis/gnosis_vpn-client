@@ -53,7 +53,6 @@ pub struct Secured {
 pub struct KillswitchSettings {
     pub lockdown: bool,
     pub lan_lockdown: bool,
-    pub allow_tailnet: bool,
 }
 
 #[derive(Debug, Error)]
@@ -494,6 +493,20 @@ mod tests {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))?;
         let loaded = load_at(dir.path());
         assert!(matches!(loaded, Err(StateError::Untrusted { .. })), "{loaded:?}");
+        Ok(())
+    }
+
+    // Files from other client versions may carry settings this one dropped.
+    #[test]
+    fn unknown_settings_keys_are_ignored() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join(STATE_FILE);
+        std::fs::write(
+            &path,
+            br#"{"secured":null,"settings":{"lockdown":true,"lan_lockdown":false,"retired":true}}"#,
+        )?;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+        assert_eq!(load_at(dir.path())?, Some(idle_in_lockdown()));
         Ok(())
     }
 
