@@ -52,7 +52,7 @@ struct State {
 /// Core init waits until Blokli names the network that keys the identity; status answers from here meanwhile.
 struct PendingStartup {
     config: config::Config,
-    /// Kept so a Disconnect can restart the lookup unarmed.
+    /// Its armed flag, not the lookup's copy, decides whether the core starts armed.
     spawn_params: worker_params::SpawnParams,
     target_dest_id: Option<String>,
     issue: Option<ipc::StartupIssue>,
@@ -311,6 +311,14 @@ fn setup_logging(log_file: Option<&std::path::Path>, startup_log: StartupLog) {
 }
 
 impl PendingStartup {
+    /// The lookup ran on a copy; a Disconnect since then lifted the killswitch only on the pending params.
+    fn core_params(&self, mut found: worker_params::WorkerParams) -> worker_params::WorkerParams {
+        if !self.spawn_params.killswitch_armed() {
+            found.lift_killswitch();
+        }
+        found
+    }
+
     /// Root forwards every socket command once the worker exists; only the config-level ones have an answer yet.
     fn answer(&self, cmd: command::WorkerCommand, id: u64) -> WorkerToRoot {
         let resp = match cmd {
@@ -457,19 +465,11 @@ impl State {
 
     /// Root already cleared its target and lifted the killswitch; the core must not resurrect either.
     fn disconnect_before_core(&mut self, id: u64) -> IncomingResolution {
-        let Some(mut pending) = self.pending_startup.take() else {
+        let Some(pending) = &mut self.pending_startup else {
             return IncomingResolution::SustainLoop;
         };
         pending.target_dest_id = None;
-        if pending.spawn_params.killswitch_armed() {
-            tracing::info!("killswitch lifted before core init - restarting the lookup unarmed");
-            pending.lookup.abort();
-            // A fresh channel drops anything the armed lookup already queued.
-            (self.lookup_sender, self.lookup_receiver) = mpsc::channel(8);
-            pending.spawn_params.lift_killswitch();
-            pending.lookup = self.spawn_network_lookup(&pending.config, pending.spawn_params.clone());
-        }
-        self.pending_startup = Some(pending);
+        pending.spawn_params.lift_killswitch();
         let resp = ipc::Response::Disconnect(ipc::DisconnectResponse::NotConnected);
         IncomingResolution::ToRoot(Box::new(WorkerToRoot::Response {
             resp: Box::new(resp),
@@ -500,9 +500,10 @@ impl State {
                     network = worker_params.network(),
                     "blokli network"
                 );
+                let worker_params = pending.core_params(*worker_params);
                 self.start_core(
                     pending.config,
-                    *worker_params,
+                    worker_params,
                     pending.target_dest_id,
                     worker_to_core_receiver_wrapper,
                     core_to_worker_sender,
@@ -723,6 +724,29 @@ mod tests {
         assert_eq!(pending.target_dest_id, None);
         assert!(!pending.spawn_params.killswitch_armed());
         pending.lookup.abort();
+    }
+
+    #[tokio::test]
+    async fn a_core_built_after_a_disconnect_before_init_starts_unarmed() {
+        let (root_end, _worker_end) = TokioUnixStream::pair().expect("socket pair");
+        let (_, writer) = io::split(root_end);
+        let mut state = State::new(BufWriter::new(writer), StartupLog::Full);
+        let mut startup = pending(None);
+        startup.spawn_params = startup.spawn_params.armed();
+        let looked_up_armed = worker_params::WorkerParams::new(
+            startup.spawn_params.clone(),
+            WanResolver::default(),
+            std::net::Ipv4Addr::LOCALHOST,
+            "rotsee".to_string(),
+        )
+        .expect("valid network");
+        state.pending_startup = Some(startup);
+
+        state.disconnect_before_core(7);
+
+        let pending = state.pending_startup.take().expect("still pending");
+        pending.lookup.abort();
+        assert!(!pending.core_params(looked_up_armed).spawned_armed());
     }
 
     #[tokio::test]
