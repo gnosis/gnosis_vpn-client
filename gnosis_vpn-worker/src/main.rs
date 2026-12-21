@@ -3,7 +3,6 @@
 
 use tokio::io::{self, AsyncBufReadExt, AsyncWriteExt, BufReader, BufWriter, WriteHalf};
 use tokio::net::UnixStream as TokioUnixStream;
-use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
@@ -76,57 +75,6 @@ enum IncomingResolution {
     ShutdownToCore,
     ForceReconnectToCore,
     SustainLoop,
-}
-
-async fn signal_swallower(startup_log: StartupLog) -> Result<CancellationToken, exitcode::ExitCode> {
-    let mut sigint = signal(SignalKind::interrupt()).map_err(|e| {
-        tracing::error!(error = ?e, "error setting up SIGINT handler");
-        exitcode::IOERR
-    })?;
-    let mut sigterm = signal(SignalKind::terminate()).map_err(|e| {
-        tracing::error!(error = ?e, "error setting up SIGTERM handler");
-        exitcode::IOERR
-    })?;
-    let mut sighup = signal(SignalKind::hangup()).map_err(|e| {
-        tracing::error!(error = ?e, "error setting up SIGHUP handler");
-        exitcode::IOERR
-    })?;
-    // systemd sends the service restart signal to the whole cgroup; only root acts on it.
-    let mut sigusr1 = signal(SignalKind::user_defined1()).map_err(|e| {
-        tracing::error!(error = ?e, "error setting up SIGUSR1 handler");
-        exitcode::IOERR
-    })?;
-
-    let cancel = CancellationToken::new();
-    let owned_cancel = cancel.clone();
-    tokio::spawn(async move {
-        loop {
-            tokio::select! {
-                Some(_) = sigint.recv() => {
-                    tracing::debug!("swallowed SIGINT");
-                },
-                Some(_) = sigterm.recv() => {
-                    tracing::debug!("swallowed SIGTERM");
-                },
-                Some(_) = sigusr1.recv() => {
-                    tracing::debug!("swallowed SIGUSR1");
-                },
-                Some(_) = sighup.recv() => {
-                    tracing::debug!("swallowed SIGHUP");
-                }
-                _ = cancel.cancelled() => {
-                    tracing::debug!("signal swallower received cancellation");
-                    break;
-                }
-                else => {
-                    tracing::warn!("signal swallower streams closed");
-                    break;
-                }
-            }
-        }
-    });
-    startup_event!(startup_log, info, "signal handlers set up");
-    Ok(owned_cancel)
 }
 
 async fn incoming_socket(
@@ -246,9 +194,7 @@ async fn daemon(args: cli::Cli) -> Result<(), exitcode::ExitCode> {
         "starting {}",
         env!("CARGO_PKG_NAME")
     );
-
-    // set up signal swallower
-    let cancel_signal_swallower = signal_swallower(startup_log).await?;
+    // No signal handlers: root stops the worker over the socket, and service stop signals reach root only.
 
     // claim the control socket root passed as stdin
     let control_socket = socket::worker::claim_stdin_socket().map_err(|err| {
@@ -270,7 +216,6 @@ async fn daemon(args: cli::Cli) -> Result<(), exitcode::ExitCode> {
 
     // cancel running tasks and run teardown logic
     state.teardown().await;
-    cancel_signal_swallower.cancel();
     cancel_socket_reader.cancel();
 
     match res {

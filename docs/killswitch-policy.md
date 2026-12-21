@@ -105,7 +105,8 @@ ends Off.
 
 - **Linux:** `systemctl is-system-running` reads `running` or `degraded` on a user stop and
   `stopping` during reboot and poweroff; anything else is unknown. SIGUSR1 is the service's
-  restart signal: root keeps, and the worker ignores it, since systemd sends it to the whole cgroup.
+  restart signal: root keeps. Stop and restart signals reach root only; root stops the worker over
+  its socket, and the worker handles no signals.
 - **macOS:** `sysctl kern.willshutdown` reads 1 during shutdown and restart, 0 otherwise. A
   `launchctl kickstart -k` therefore reads as a user stop and lifts.
 - **Unreadable state** keeps on every stop but uninstall.
@@ -131,6 +132,10 @@ later stop into a keep or a reboot into a lift. A purge uninstall deletes `kills
 - `StateDirectory=gnosisvpn` for the persisted state.
 - `RuntimeDirectoryPreserve=yes`, so the teardown record outlives a crashed root until reboot.
 - `RestartKillSignal=SIGUSR1`, so a restart keeps the block.
+- `KillMode=mixed`, so stop signals reach root only. With the default `control-group`, systemd's
+  cgroup sweep kills root's `systemctl is-system-running` child, and the stop reads as unknown and
+  keeps.
+- Log rotation sends SIGHUP with `systemctl kill --kill-who=main`, so it reaches root only.
 
 **Linux early-boot unit**, shipped next to the service (see [Early-boot block](#early-boot-block)):
 
