@@ -48,7 +48,7 @@ pub struct Secured {
     pub mode: ipc::Mode,
 }
 
-/// Changed only over IPC; `allow_tailnet` is persisted but has no IPC field and no effect.
+/// Changed only over IPC.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KillswitchSettings {
     pub lockdown: bool,
@@ -60,7 +60,6 @@ impl KillswitchSettings {
         KillswitchSettings {
             lockdown: lockdown.unwrap_or(self.lockdown),
             lan_lockdown: lan_lockdown.unwrap_or(self.lan_lockdown),
-            ..self
         }
     }
 
@@ -900,7 +899,6 @@ mod tests {
         let current = KillswitchSettings {
             lockdown: false,
             lan_lockdown: true,
-            allow_tailnet: true,
         };
         let changed = current.changed(Some(true), None);
         assert_eq!(
@@ -908,7 +906,6 @@ mod tests {
             KillswitchSettings {
                 lockdown: true,
                 lan_lockdown: true,
-                allow_tailnet: true,
             }
         );
         assert_eq!(current.changed(None, None), current);
