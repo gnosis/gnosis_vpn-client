@@ -493,12 +493,22 @@ pub fn start(
 
 async fn run(
     mut actor: Actor,
-    mut receiver: mpsc::Receiver<Msg>,
+    receiver: mpsc::Receiver<Msg>,
     cancel: CancellationToken,
     reconnect_tx: mpsc::Sender<()>,
 ) {
     tracing::info!("routing actor started");
+    let exit_firewall = serve(&mut actor, receiver, cancel, reconnect_tx).await;
+    actor.teardown(exit_firewall).await;
+}
 
+/// Runs until root stops it; the outcome is the firewall root asked for.
+async fn serve(
+    actor: &mut Actor,
+    mut receiver: mpsc::Receiver<Msg>,
+    cancel: CancellationToken,
+    reconnect_tx: mpsc::Sender<()>,
+) -> ExitFirewall {
     let (network_tx, mut network_rx) = mpsc::unbounded_channel::<NetworkEvent>();
     let mut monitor_cancel: Option<CancellationToken> = None;
 
@@ -591,7 +601,7 @@ async fn run(
     if let Some(c) = monitor_cancel.take() {
         c.cancel();
     }
-    actor.teardown(exit_firewall).await;
+    exit_firewall
 }
 
 fn log_network_event(event: &NetworkEvent) {
