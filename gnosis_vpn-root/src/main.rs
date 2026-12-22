@@ -3542,10 +3542,10 @@ mod tests {
         accepted_connect_without_rules(&mut state);
         let writable_dir = state.state_dir.clone();
         state.state_dir = unwritable_state_dir(dir.path());
-        state.remember_keepalive(Duration::from_secs(900));
+        state.remember_keepalive(Duration::from_secs(900)).await;
         state.state_dir = writable_dir;
 
-        state.remember_keepalive(Duration::from_secs(900));
+        state.remember_keepalive(Duration::from_secs(900)).await;
 
         let saved = killswitch_policy::load_at(dir.path())?.and_then(|persisted| persisted.secured);
         assert_eq!(saved.map(|secured| secured.keepalive), Some(Duration::from_secs(900)));
