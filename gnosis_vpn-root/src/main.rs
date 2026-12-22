@@ -1796,7 +1796,10 @@ impl DaemonState {
     fn set_secured(&mut self, secured: Option<Secured>) {
         self.persisted.secured = secured;
         match killswitch_policy::store_at(&self.state_dir, &self.persisted) {
-            Ok(()) => self.state_not_saved = None,
+            Ok(()) => {
+                self.state_not_saved = None;
+                self.state_unreadable = false;
+            }
             Err(error) => {
                 tracing::error!(%error, "failed to persist killswitch state");
                 self.state_not_saved = Some(error.to_string());
@@ -1852,7 +1855,7 @@ impl DaemonState {
     }
 
     fn decide_stop(&self, stop_signal: StopSignal, system: SystemState, markers: Markers) -> StopOutcome {
-        // Only Disconnect or uninstall may replace a file root could not trust.
+        // Until root writes a fresh file, only uninstall may lift a block over one it could not trust.
         if self.state_unreadable && !markers.uninstall {
             return StopOutcome::Keep;
         }
@@ -2692,6 +2695,29 @@ mod tests {
         state.disable_killswitch().await;
         let outcome = state.decide_stop(StopSignal::Terminate, SystemState::Running, Markers::default());
         assert_eq!(outcome, StopOutcome::LiftToOff, "a Disconnect replaced the file");
+        Ok(())
+    }
+
+    // The saved connect replaced the untrusted file, so a user stop lifts like any other.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_saved_connect_ends_an_unreadable_state() -> anyhow::Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir()?;
+        let (mut state, _applied) = daemon_state(dir.path());
+        state
+            .apply_startup_plan(StartupPlan::Block {
+                reason: ipc::BlockReason::StateUnreadable,
+                resume: None,
+            })
+            .await;
+        state.worker_owner = Some(WorkerOwner::from_uid(dir.path().metadata()?.uid())?);
+        state.worker_mode = Some(ipc::Mode::Normal);
+
+        let _ = state.incoming_worker_response(1, connecting_to("exit-a")).await;
+
+        assert!(state.unsaved_state_error().is_none());
+        let outcome = state.decide_stop(StopSignal::Terminate, SystemState::Running, Markers::default());
+        assert_eq!(outcome, StopOutcome::LiftToOff);
         Ok(())
     }
 
