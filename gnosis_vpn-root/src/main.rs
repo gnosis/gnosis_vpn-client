@@ -2902,6 +2902,69 @@ mod tests {
         Ok(())
     }
 
+    async fn disconnect_without_a_worker(state: &mut DaemonState) -> Result<Reply, oneshot::error::RecvError> {
+        let (resp, reply) = oneshot::channel();
+        let socket_cmd = SocketCmd {
+            request: Request::Disconnect,
+            resp,
+            peer_uid: ALICE,
+        };
+        let _ = state.incoming_socket_command(socket_cmd).await;
+        reply.await
+    }
+
+    // Root lifted the block itself, so "worker offline" would tell the user nothing happened.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_disconnect_that_lifts_an_unreadable_state_without_a_worker_is_done() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (mut state, _applied) = daemon_state(dir.path());
+        state
+            .apply_startup_plan(StartupPlan::Block {
+                reason: ipc::BlockReason::StateUnreadable,
+                resume: None,
+            })
+            .await;
+
+        let reply = disconnect_without_a_worker(&mut state).await?;
+
+        assert!(
+            matches!(
+                reply,
+                Reply::Ok {
+                    response: Response::Disconnect(ipc::DisconnectResponse::NotConnected)
+                }
+            ),
+            "{reply:?}"
+        );
+        assert_eq!(state.policy, ipc::Policy::Off);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_disconnect_that_lifts_a_failed_worker_block_without_a_worker_is_done() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (mut state, _applied) = daemon_state(dir.path());
+        accepted_connect_without_rules(&mut state);
+        state.killswitch_holder = Some(ALICE);
+        state.target_dest_id = Some("exit-a".to_string());
+        state.worker_failed(ipc::WorkerFailure::StartFailed).await;
+        assert!(killswitch_policy::is_worker_failed(&state.policy));
+
+        let reply = disconnect_without_a_worker(&mut state).await?;
+
+        assert!(
+            matches!(
+                reply,
+                Reply::Ok {
+                    response: Response::Disconnect(ipc::DisconnectResponse::NotConnected)
+                }
+            ),
+            "{reply:?}"
+        );
+        assert_eq!(state.policy, ipc::Policy::Off);
+        Ok(())
+    }
+
     /// INFO lines this thread logs while the guard lives.
     #[derive(Clone, Default)]
     struct InfoLines(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
