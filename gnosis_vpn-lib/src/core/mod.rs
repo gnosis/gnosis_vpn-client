@@ -3131,11 +3131,17 @@ impl Core {
             _ => None,
         };
         let unregistering = self.ongoing_disconnections.iter().map(|d| d.destination.key());
+        // An accepted connect sets the target only once root blocked, so until then its exit lives here.
+        let awaiting_root = self.responders.values().filter_map(|responder| match responder {
+            Responder::Connect(pending) => Some(pending.dest.key()),
+            _ => None,
+        });
         self.probes()
             .map(Probe::key)
             .chain(self.target_key())
             .chain(connection)
             .chain(unregistering)
+            .chain(awaiting_root)
             .collect()
     }
 
@@ -8051,6 +8057,40 @@ mod tests {
 
         assert!(core.config.destinations.by_connect_id("exit").is_none());
         assert!(!core.route_healths.contains_key(&dest.key()));
+    }
+
+    // An accepted connect waiting for root's block already names its exit; discovery must not drop it meanwhile.
+    #[tokio::test]
+    async fn discovery_leaves_the_exit_of_a_connect_awaiting_root_alone() {
+        let TestCore {
+            mut core,
+            results,
+            mut from_core,
+            ..
+        } = core_with_routable_exit().await;
+        let mut dest = destination("exit");
+        dest.source = DestinationSource::Discovered;
+        core.config.destinations = destination::Destinations::from_iter([dest.clone()]);
+        let (request_id, reply) = accepted_connect_awaiting_root(&mut core, &results, &mut from_core).await;
+
+        core.merge_discovered_destinations(HashMap::new(), &results);
+        let event = WorkerToCore::ResponseFromRoot(ResponseFromRoot::KillswitchLockdown {
+            request_id,
+            res: Ok(()),
+        });
+        core.on_event(event, &results).await;
+
+        let answer = reply.await.expect("connect answered");
+        assert!(
+            matches!(answer, Response::Connect(ipc::ConnectResponse::WaitingToConnect { .. })),
+            "{answer:?}"
+        );
+        assert_eq!(core.target.as_deref(), Some("exit"));
+        assert!(
+            core.config.destinations.by_connect_id("exit").is_some(),
+            "the accepted target's exit was dropped by discovery"
+        );
+        assert!(core.route_healths.contains_key(&dest.key()));
     }
 
     #[tokio::test]
