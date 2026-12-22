@@ -734,4 +734,112 @@ mod tests {
         assert_eq!(other_port.map_err(|error| error.raw_os_error()), Err(Some(libc::EPERM)));
         assert!(renew.is_ok(), "{renew:?}");
     }
+
+    // The renew exception names IPv4's DHCP ports; an IPv6 datagram between them is no DHCP.
+    // Needs a throwaway user+net namespace with `ip` on PATH: unshare -rn <test binary> --ignored --test-threads=1
+    #[test]
+    #[ignore]
+    fn the_block_drops_ipv6_between_the_dhcpv4_ports() {
+        let _lan = TestLan::add();
+        ip("addr add 2001:db8::2/64 dev gvpn-lan nodad");
+        let mut firewall = Firewall::new().expect("firewall");
+        firewall
+            .apply_policy(&TunnelAccess::Closed, &[], true)
+            .expect("apply policy");
+
+        let sent = std::net::UdpSocket::bind((Ipv6Addr::UNSPECIFIED, DHCPV4_CLIENT_PORT)).and_then(|socket| {
+            socket.send_to(
+                b"dhcp",
+                (Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1), DHCPV4_SERVER_PORT),
+            )
+        });
+        firewall.reset_policy().expect("reset policy");
+
+        assert_eq!(sent.map_err(|error| error.raw_os_error()), Err(Some(libc::EPERM)));
+    }
+
+    /// A veth pair whose far end forwards to the test LAN, so packets this host sends from 198.51.100.1 arrive as forwarded.
+    struct ForwardingHop;
+
+    impl ForwardingHop {
+        fn add() -> ForwardingHop {
+            ip("link add gvpn-va type veth peer name gvpn-vb");
+            let hop = ForwardingHop;
+            ip("addr add 198.51.100.1/24 dev gvpn-va");
+            ip("link set gvpn-va up");
+            ip("link set gvpn-vb up");
+            sysctl("net/ipv4/ip_forward", "1");
+            sysctl("net/ipv4/conf/all/rp_filter", "0");
+            sysctl("net/ipv4/conf/gvpn-vb/rp_filter", "0");
+            sysctl("net/ipv4/conf/gvpn-vb/accept_local", "1");
+            let far_end_mac = link_field("gvpn-vb", |link| link["address"].as_str().map(str::to_string));
+            ip(&format!("neigh add 192.0.2.1 lladdr {far_end_mac} dev gvpn-va"));
+            ip("route add 192.0.2.1 dev gvpn-va table 100");
+            ip("rule add from 198.51.100.1 iif lo lookup 100");
+            hop
+        }
+
+        /// Sends one DHCP-shaped datagram that leaves through the hop and comes back in to be forwarded.
+        fn send_to_lan_server(&self) {
+            let socket = std::net::UdpSocket::bind((Ipv4Addr::new(198, 51, 100, 1), DHCPV4_CLIENT_PORT)).expect("bind");
+            socket
+                .send_to(b"dhcp", (Ipv4Addr::new(192, 0, 2, 1), DHCPV4_SERVER_PORT))
+                .expect("the output chain lets the renew out");
+        }
+    }
+
+    impl Drop for ForwardingHop {
+        fn drop(&mut self) {
+            let _ = std::process::Command::new("ip")
+                .args(["rule", "del", "from", "198.51.100.1", "iif", "lo", "lookup", "100"])
+                .status();
+            let _ = std::process::Command::new("ip")
+                .args(["link", "del", "gvpn-va"])
+                .status();
+        }
+    }
+
+    fn sysctl(key: &str, value: &str) {
+        std::fs::write(format!("/proc/sys/{key}"), value).unwrap_or_else(|error| panic!("{key}: {error}"));
+    }
+
+    fn link_field<T>(link: &str, field: impl Fn(&serde_json::Value) -> Option<T>) -> T {
+        let output = std::process::Command::new("ip")
+            .args(["-j", "-s", "link", "show", link])
+            .output()
+            .expect("ip");
+        let links: serde_json::Value = serde_json::from_slice(&output.stdout).expect("ip json");
+        field(&links[0]).expect("link field")
+    }
+
+    fn lan_tx_packets() -> u64 {
+        link_field("gvpn-lan", |link| link["stats64"]["tx"]["packets"].as_u64())
+    }
+
+    // A VM or container behind this host must not reach any :67 past the block, only the broadcast.
+    // Needs a throwaway user+net namespace with `ip` on PATH: unshare -rn <test binary> --ignored --test-threads=1
+    #[test]
+    #[ignore]
+    fn the_block_drops_a_forwarded_unicast_to_a_dhcp_server_port() {
+        let _lan = TestLan::add();
+        let hop = ForwardingHop::add();
+        let mut firewall = Firewall::new().expect("firewall");
+
+        let before_block = lan_tx_packets();
+        hop.send_to_lan_server();
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let forwarded_unblocked = lan_tx_packets() - before_block;
+
+        firewall
+            .apply_policy(&TunnelAccess::Closed, &[], true)
+            .expect("apply policy");
+        let before = lan_tx_packets();
+        hop.send_to_lan_server();
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let forwarded_blocked = lan_tx_packets() - before;
+        firewall.reset_policy().expect("reset policy");
+
+        assert_eq!(forwarded_unblocked, 1, "the hop forwards without the block");
+        assert_eq!(forwarded_blocked, 0);
+    }
 }
