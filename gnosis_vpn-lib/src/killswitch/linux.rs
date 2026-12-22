@@ -228,13 +228,20 @@ impl<'a> PolicyBatch<'a> {
 
     fn add_dhcp_client_rules(&mut self) {
         // Outgoing DHCPv4 request: src port 68, any dst port 67; a renew goes unicast to the server, and port 68 needs root.
-        for chain in &[&self.out_chain, &self.forward_chain] {
-            let mut rule = Rule::new(chain);
-            check_port(&mut rule, Protocol::Udp, End::Src, DHCPV4_CLIENT_PORT);
-            check_port(&mut rule, Protocol::Udp, End::Dst, DHCPV4_SERVER_PORT);
-            rule.add_expr(&Verdict::Accept);
-            self.batch.add(&rule, MsgType::Add);
-        }
+        let mut renew_rule = Rule::new(&self.out_chain);
+        renew_rule.add_expr(&nft_expr!(meta nfproto));
+        renew_rule.add_expr(&nft_expr!(cmp == libc::NFPROTO_IPV4 as u8));
+        check_port(&mut renew_rule, Protocol::Udp, End::Src, DHCPV4_CLIENT_PORT);
+        check_port(&mut renew_rule, Protocol::Udp, End::Dst, DHCPV4_SERVER_PORT);
+        renew_rule.add_expr(&Verdict::Accept);
+        self.batch.add(&renew_rule, MsgType::Add);
+        // Forwarded DHCPv4 request: broadcast only, since port 68 proves nothing about a guest behind this host.
+        let mut forward_rule = Rule::new(&self.forward_chain);
+        check_port(&mut forward_rule, Protocol::Udp, End::Src, DHCPV4_CLIENT_PORT);
+        check_ip(&mut forward_rule, End::Dst, IpAddr::V4(Ipv4Addr::BROADCAST));
+        check_port(&mut forward_rule, Protocol::Udp, End::Dst, DHCPV4_SERVER_PORT);
+        forward_rule.add_expr(&Verdict::Accept);
+        self.batch.add(&forward_rule, MsgType::Add);
         // Incoming DHCPv4 response: src port 67, dst port 68
         for chain in &[&self.in_chain, &self.forward_chain] {
             let mut rule = Rule::new(chain);
