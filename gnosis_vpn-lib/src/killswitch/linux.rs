@@ -10,7 +10,7 @@
 //! - The worker's sockets, by the mark its cgroup's BPF program sets; replies by conntrack mark
 
 use std::ffi::CString;
-use std::net::{IpAddr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use ipnetwork::{IpNetwork, Ipv6Network};
 
@@ -263,13 +263,20 @@ impl<'a> PolicyBatch<'a> {
 
     fn add_dhcp_client_rules(&mut self) {
         // Outgoing DHCPv4 request: src port 68, any dst port 67; a renew goes unicast to the server, and port 68 needs root.
-        for chain in &[&self.out_chain, &self.forward_chain] {
-            let mut rule = Rule::new(chain);
-            check_port(&mut rule, Protocol::Udp, End::Src, DHCPV4_CLIENT_PORT);
-            check_port(&mut rule, Protocol::Udp, End::Dst, DHCPV4_SERVER_PORT);
-            rule.add_expr(&Verdict::Accept);
-            self.batch.add(&rule, MsgType::Add);
-        }
+        let mut renew_rule = Rule::new(&self.out_chain);
+        renew_rule.add_expr(&nft_expr!(meta nfproto));
+        renew_rule.add_expr(&nft_expr!(cmp == libc::NFPROTO_IPV4 as u8));
+        check_port(&mut renew_rule, Protocol::Udp, End::Src, DHCPV4_CLIENT_PORT);
+        check_port(&mut renew_rule, Protocol::Udp, End::Dst, DHCPV4_SERVER_PORT);
+        renew_rule.add_expr(&Verdict::Accept);
+        self.batch.add(&renew_rule, MsgType::Add);
+        // Forwarded DHCPv4 request: broadcast only, since port 68 proves nothing about a guest behind this host.
+        let mut forward_rule = Rule::new(&self.forward_chain);
+        check_port(&mut forward_rule, Protocol::Udp, End::Src, DHCPV4_CLIENT_PORT);
+        check_ip(&mut forward_rule, End::Dst, IpAddr::V4(Ipv4Addr::BROADCAST));
+        check_port(&mut forward_rule, Protocol::Udp, End::Dst, DHCPV4_SERVER_PORT);
+        forward_rule.add_expr(&Verdict::Accept);
+        self.batch.add(&forward_rule, MsgType::Add);
         // Incoming DHCPv4 response: src port 67, dst port 68
         for chain in &[&self.in_chain, &self.forward_chain] {
             let mut rule = Rule::new(chain);
@@ -934,5 +941,117 @@ mod tests {
 
         assert_eq!(other_port.map_err(|error| error.raw_os_error()), Err(Some(libc::EPERM)));
         assert!(renew.is_ok(), "{renew:?}");
+    }
+
+    // The renew exception names IPv4's DHCP ports; an IPv6 datagram between them is no DHCP.
+    // Needs CAP_NET_ADMIN: unshare -rn <test binary> --ignored --test-threads=1 netns_
+    #[test]
+    #[ignore]
+    fn netns_ipv6_between_the_dhcpv4_ports_is_dropped() {
+        let _net = route_test_net();
+        ip(&["addr", "add", "2001:db8::2/64", "dev", TEST_NET_IFACE, "nodad"]);
+        let mut firewall = Firewall::new().expect("firewall");
+        firewall
+            .apply_policy(&TunnelAccess::Closed, true, None)
+            .expect("apply policy");
+
+        let sent = std::net::UdpSocket::bind((Ipv6Addr::UNSPECIFIED, DHCPV4_CLIENT_PORT)).and_then(|socket| {
+            socket.send_to(
+                b"dhcp",
+                (Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1), DHCPV4_SERVER_PORT),
+            )
+        });
+        firewall.reset_policy().expect("reset policy");
+
+        assert_eq!(sent.map_err(|error| error.raw_os_error()), Err(Some(libc::EPERM)));
+    }
+
+    const HOP_SOURCE: &str = "203.0.113.1";
+
+    /// A veth pair whose far end forwards to the test net, so packets this host sends from 203.0.113.1 arrive as forwarded.
+    struct ForwardingHop;
+
+    impl ForwardingHop {
+        fn add() -> ForwardingHop {
+            ip(&["link", "add", "gvpn-va", "type", "veth", "peer", "name", "gvpn-vb"]);
+            let hop = ForwardingHop;
+            ip(&["addr", "add", "203.0.113.1/24", "dev", "gvpn-va"]);
+            ip(&["link", "set", "gvpn-va", "up"]);
+            ip(&["link", "set", "gvpn-vb", "up"]);
+            sysctl("net/ipv4/ip_forward", "1");
+            sysctl("net/ipv4/conf/all/rp_filter", "0");
+            sysctl("net/ipv4/conf/gvpn-vb/rp_filter", "0");
+            sysctl("net/ipv4/conf/gvpn-vb/accept_local", "1");
+            let far_end_mac = link_field("gvpn-vb", |link| link["address"].as_str().map(str::to_string));
+            let public_host = PUBLIC_HOST.to_string();
+            ip(&["neigh", "add", &public_host, "lladdr", &far_end_mac, "dev", "gvpn-va"]);
+            ip(&["route", "add", &public_host, "dev", "gvpn-va", "table", "100"]);
+            ip(&["rule", "add", "from", HOP_SOURCE, "iif", "lo", "lookup", "100"]);
+            hop
+        }
+
+        /// Sends one DHCP-shaped datagram that leaves through the hop and comes back in to be forwarded.
+        fn send_to_dhcp_server(&self) {
+            let source: Ipv4Addr = HOP_SOURCE.parse().expect("hop source");
+            let socket = std::net::UdpSocket::bind((source, DHCPV4_CLIENT_PORT)).expect("bind");
+            socket
+                .send_to(b"dhcp", (PUBLIC_HOST, DHCPV4_SERVER_PORT))
+                .expect("the output chain lets the renew out");
+        }
+    }
+
+    impl Drop for ForwardingHop {
+        fn drop(&mut self) {
+            let _ = std::process::Command::new("ip")
+                .args(["rule", "del", "from", HOP_SOURCE, "iif", "lo", "lookup", "100"])
+                .status();
+            let _ = std::process::Command::new("ip")
+                .args(["link", "del", "gvpn-va"])
+                .status();
+        }
+    }
+
+    fn sysctl(key: &str, value: &str) {
+        std::fs::write(format!("/proc/sys/{key}"), value).unwrap_or_else(|error| panic!("{key}: {error}"));
+    }
+
+    fn link_field<T>(link: &str, field: impl Fn(&serde_json::Value) -> Option<T>) -> T {
+        let output = std::process::Command::new("ip")
+            .args(["-j", "-s", "link", "show", link])
+            .output()
+            .expect("ip");
+        let links: serde_json::Value = serde_json::from_slice(&output.stdout).expect("ip json");
+        field(&links[0]).expect("link field")
+    }
+
+    fn test_net_tx_packets() -> u64 {
+        link_field(TEST_NET_IFACE, |link| link["stats64"]["tx"]["packets"].as_u64())
+    }
+
+    // A VM or container behind this host must not reach any :67 past the block, only the broadcast.
+    // Needs CAP_NET_ADMIN: unshare -rn <test binary> --ignored --test-threads=1 netns_
+    #[test]
+    #[ignore]
+    fn netns_a_forwarded_unicast_to_a_dhcp_server_port_is_dropped() {
+        let _net = route_test_net();
+        let hop = ForwardingHop::add();
+        let mut firewall = Firewall::new().expect("firewall");
+
+        let before_block = test_net_tx_packets();
+        hop.send_to_dhcp_server();
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let forwarded_unblocked = test_net_tx_packets() - before_block;
+
+        firewall
+            .apply_policy(&TunnelAccess::Closed, true, None)
+            .expect("apply policy");
+        let before = test_net_tx_packets();
+        hop.send_to_dhcp_server();
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let forwarded_blocked = test_net_tx_packets() - before;
+        firewall.reset_policy().expect("reset policy");
+
+        assert_eq!(forwarded_unblocked, 1, "the hop forwards without the block");
+        assert_eq!(forwarded_blocked, 0);
     }
 }

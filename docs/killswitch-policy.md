@@ -1,5 +1,11 @@
 # Killswitch policy
 
+**Rule.** The killswitch is hot from the Connect click until Disconnect; with lockdown on, it is hot
+the whole time. While hot, LAN lockdown off lets local-network traffic through, and LAN lockdown on
+lets only DHCP and NDP reach the LAN. A user service stop lifts it when lockdown is off and uninstall
+lifts it; crashes, restarts, upgrades and reboots keep it. Nothing may leave outside the tunnel from
+the moment the user asks for it.
+
 Root owns the killswitch: it decides the firewall policy, persists what must survive a restart, and
 is the only writer of `Status.killswitch`. The worker asks root for tunnel steps; it never lifts the
 killswitch itself. Only the user lifts it: Disconnect, StopClient, a mode switch, stopping the
@@ -10,18 +16,21 @@ The decisions live in `gnosis_vpn-root/src/killswitch_policy.rs`; the firewall r
 
 ## Policy states
 
-| Policy     | Firewall rules                                | Entered when                          |
-| ---------- | --------------------------------------------- | ------------------------------------- |
-| Off        | table / anchor removed                        | nothing secured, lockdown off         |
-| Blocked    | worker identity, `Closed`                     | secured without a tunnel, or lockdown |
-| Connecting | worker identity, `Closed`, then `GatewayOnly` | the worker's `KillswitchLockdown`     |
-| Connected  | worker identity, `Open`                       | the worker asks for `Open`            |
+| Policy     | Firewall rules                                | Entered when                                           |
+| ---------- | --------------------------------------------- | ------------------------------------------------------ |
+| Off        | table / anchor removed                        | nothing secured, lockdown off                          |
+| Blocked    | worker identity, `Closed`                     | secured without a tunnel, or lockdown                  |
+| Connecting | worker identity, `Closed`, then `GatewayOnly` | connect accepted, or the worker's `KillswitchLockdown` |
+| Connected  | worker identity, `Open`                       | the worker asks for `Open`                             |
 
 - `TunnelAccess` (`Closed`, `GatewayOnly`, `Open`) is the rule set; `Policy` is what `Status`
   shows and what decides who may change state. Blocked and the first Connecting step emit the same
   `Closed` rules.
 - The worker passes by identity in every state, so a reconnect needs no extra hole (see
   [Worker egress identity](#worker-egress-identity)).
+- Root applies `Closed` when it accepts the worker's Connect reply, before the reply reaches the
+  user; the worker's `KillswitchLockdown` steps then take over. A refused or withdrawn connect
+  applies nothing.
 - **Secured** means a connect was accepted and no Disconnect followed. It is persisted and keeps the
   block across restarts.
 - There is no Disconnecting state: teardown runs before the lift.
@@ -42,7 +51,7 @@ stateDiagram-v2
 
 | Transition             | Trigger                                                            | Who                       |
 | ---------------------- | ------------------------------------------------------------------ | ------------------------- |
-| Off → Connecting       | connect accepted, then `KillswitchLockdown`                        | worker asks, root applies |
+| Off → Connecting       | connect accepted: root applies `Closed`                            | root alone                |
 | Connecting ↔ Connected | `GatewayOnly` / `Open`; a reconnect steps back                     | worker asks, root applies |
 | any → Blocked          | root start while secured or in lockdown; worker exit while secured | root alone                |
 | Blocked → Connecting   | the respawned worker's `KillswitchLockdown`                        | worker asks, root applies |
@@ -80,9 +89,9 @@ struct KillswitchSettings { lockdown: bool, lan_lockdown: bool, allow_tailnet: b
 - **Trusted** only when the file is a regular file owned by root with mode 0600, in a root-owned dir
   that no one else can write.
 - **Missing** means nothing persisted. **Unreadable or untrusted** means Blocked with
-  `StateUnreadable` and no worker. Disconnect lifts and rewrites the file; every other stop except
-  uninstall keeps the block. Until then `SetKillswitch` is refused with `StateUnreadable`, since
-  rewriting the file would end the block at the next start.
+  `StateUnreadable` and no worker. Until root writes the file again, by a Disconnect or a saved
+  Connect, every stop except uninstall keeps the block and `SetKillswitch` is refused with
+  `StateUnreadable`, since rewriting the file would end the block at the next start.
 - **Settings** live only in this file and change only over `SetKillswitch`. The config key
   `connection.lan_lockdown` is not read; a leftover is reported as an unsupported key.
 
@@ -117,7 +126,7 @@ ends Off.
   its socket, and the worker handles no signals.
 - **macOS:** `sysctl kern.willshutdown` reads 1 during shutdown and restart, 0 otherwise. A
   `launchctl kickstart -k` therefore reads as a user stop and lifts.
-- **Unreadable state** keeps on every stop but uninstall.
+- **Unreadable state** keeps on every stop but uninstall, until root writes the file again.
 
 ## Installer requirements
 
