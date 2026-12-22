@@ -2337,7 +2337,7 @@ impl DaemonState {
         let _ = self.keep_alive_instruction_sender.send(instruction).await;
     }
 
-    /// True when this Disconnect lowered a block or an armed policy.
+    /// True when this Disconnect changed the policy; under lockdown it may keep the block as it was.
     async fn handle_disconnect_cmd(&mut self, cmd: &WorkerCommand) -> bool {
         if !matches!(cmd, WorkerCommand::Disconnect) {
             return false;
@@ -2345,7 +2345,7 @@ impl DaemonState {
         tracing::debug!("clearing target destination from disconnect command");
         let policy_before = self.policy.clone();
         self.disconnect_now().await;
-        let lifted = policy_before != ipc::Policy::Off;
+        let lifted = policy_before != self.policy;
         if lifted {
             tracing::info!(?policy_before, policy_after = ?self.policy, "disconnect lifted the killswitch");
         }
@@ -3303,6 +3303,34 @@ mod tests {
             "{reply:?}"
         );
         assert_eq!(state.policy, ipc::Policy::Off);
+        Ok(())
+    }
+
+    // The lockdown block stays as it was, so nothing was lifted for root to report.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_disconnect_that_keeps_the_lockdown_block_without_a_worker_is_not_a_lift() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (mut state, _applied) = daemon_state(dir.path());
+        state.persisted.settings.lockdown = true;
+        state.block(ipc::BlockReason::Lockdown).await;
+
+        let reply = disconnect_without_a_worker(&mut state).await?;
+
+        assert!(
+            matches!(
+                reply,
+                Reply::Err {
+                    error: ServiceError::WorkerOffline
+                }
+            ),
+            "{reply:?}"
+        );
+        assert_eq!(
+            state.policy,
+            ipc::Policy::Blocked {
+                reason: ipc::BlockReason::Lockdown
+            }
+        );
         Ok(())
     }
 
