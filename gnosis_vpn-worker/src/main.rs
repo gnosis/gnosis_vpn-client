@@ -590,6 +590,7 @@ impl State {
         let (worker_to_core_sender, worker_to_core_receiver) = mpsc::channel::<WorkerToCore>(32);
         let (core_to_worker_sender, mut core_to_worker_receiver) = mpsc::channel::<CoreToWorker>(32);
         let mut worker_to_core_receiver_wrapper = Some(worker_to_core_receiver);
+        let mut core_replies = tokio::task::JoinSet::new();
         loop {
             tokio::select! {
                 Some(lookup) = self.lookup_receiver.recv() => {
@@ -611,22 +612,8 @@ impl State {
                         let (cmd, id) = *roundtrip;
                         let (resp_sender, resp_recv) = oneshot::channel();
                         let _ = worker_to_core_sender.send(WorkerToCore::WorkerCommand { cmd, resp: resp_sender }).await;
-                        let res_recv = resp_recv.await;
-                        match res_recv {
-                            Ok(resp) => {
-                                send_to_root(
-                                    Box::new(WorkerToRoot::Response {
-                                        id,
-                                        resp: Box::new(resp),
-                                    }),
-                                    &mut self.root_socket_writer,
-                                )
-                                .await?;
-                            }
-                            Err(err) => {
-                                tracing::warn!(error = ?err, "core-to-worker receiver unexpectedly closed while awaiting response for command from root");
-                            }
-                        }
+                        // A connect replies only after a round trip to root, which this loop must keep serving.
+                        core_replies.spawn(async move { (id, resp_recv.await) });
                     }
                     IncomingResolution::ToRoot(msg) => send_to_root(msg, &mut self.root_socket_writer).await?,
                     IncomingResolution::Shutdown(code) => {
@@ -644,6 +631,18 @@ impl State {
                     }
                     IncomingResolution::SustainLoop => {}
                     }
+                }
+                Some(joined) = core_replies.join_next() => {
+                    let Ok((id, reply)) = joined else {
+                        tracing::error!("core reply task failed");
+                        continue;
+                    };
+                    let Ok(resp) = reply else {
+                        tracing::warn!(id, "core dropped the response for a command from root");
+                        continue;
+                    };
+                    let response = WorkerToRoot::Response { id, resp: Box::new(resp) };
+                    send_to_root(Box::new(response), &mut self.root_socket_writer).await?;
                 }
                 Some(event) = core_to_worker_receiver.recv() => match event {
                     CoreToWorker::RequestToRoot(req) => {
