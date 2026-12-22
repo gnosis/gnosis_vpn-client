@@ -1310,7 +1310,7 @@ impl DaemonState {
             }
             RootCommand::StartClient(keepalive) => match (self.shutdown_ongoing, &self.worker_child) {
                 (Shutdown::None, Some(_)) => {
-                    self.remember_keepalive(keepalive);
+                    self.remember_keepalive(keepalive).await;
                     let _ = self
                         .keep_alive_instruction_sender
                         .send(KeepAliveInstruction::SetDuration(keepalive))
@@ -1463,7 +1463,7 @@ impl DaemonState {
                             mode: self.mode,
                             keepalive: self.keepalive,
                         };
-                        self.set_secured(Some(secured));
+                        self.set_secured(Some(secured)).await;
                     }
                     self.target_dest_id = Some(target);
                 }
@@ -1535,10 +1535,11 @@ impl DaemonState {
     /// Lifting: what Disconnect and StopClient do; lockdown lowers only to Blocked.
     async fn disable_killswitch(&mut self) {
         self.lifted_through_id = self.pending_response_counter;
-        self.state_unreadable = false;
+        // A Disconnect ends the unreadable state even when the write below fails.
+        self.end_unreadable_state().await;
         self.killswitch_holder = None;
         self.respawn_at = None;
-        self.set_secured(None);
+        self.set_secured(None).await;
         match killswitch_policy::policy_after_lift(&self.persisted.settings) {
             ipc::Policy::Blocked { reason } => self.block(reason).await,
             _ => self.lift_to_off().await,
@@ -1855,18 +1856,32 @@ impl DaemonState {
     }
 
     /// Always writes, so a lift also replaces an unreadable file.
-    fn set_secured(&mut self, secured: Option<Secured>) {
+    async fn set_secured(&mut self, secured: Option<Secured>) {
         self.persisted.secured = secured;
         match killswitch_policy::store_at(&self.state_dir, &self.persisted) {
             Ok(()) => {
                 self.state_not_saved = None;
-                self.state_unreadable = false;
+                self.end_unreadable_state().await;
             }
             Err(error) => {
                 tracing::error!(%error, "failed to persist killswitch state");
                 self.state_not_saved = Some(error.to_string());
             }
         }
+    }
+
+    /// Startup locked the LAN for the untrusted file; from here the persisted settings decide.
+    async fn end_unreadable_state(&mut self) {
+        if !self.state_unreadable {
+            return;
+        }
+        self.state_unreadable = false;
+        let _ = self
+            .routing_actor_sender
+            .send(routing_actor::Msg::SetLanLockdown {
+                lan_lockdown: self.persisted.settings.lan_lockdown,
+            })
+            .await;
     }
 
     /// A command that changes what a restart resumes must not be acknowledged while the disk lags behind.
@@ -1935,16 +1950,16 @@ impl DaemonState {
             StopOutcome::Keep => {
                 // Retries an earlier failed write, so the next root resumes what this one held.
                 if self.state_not_saved.is_some() {
-                    self.set_secured(self.persisted.secured.clone());
+                    self.set_secured(self.persisted.secured.clone()).await;
                 }
                 ExitFirewall::Keep
             }
             StopOutcome::LiftToOff => {
-                self.set_secured(None);
+                self.set_secured(None).await;
                 ExitFirewall::Reset
             }
             StopOutcome::LiftToBlocked => {
-                self.set_secured(None);
+                self.set_secured(None).await;
                 self.block(ipc::BlockReason::Lockdown).await;
                 ExitFirewall::Keep
             }
@@ -2271,7 +2286,7 @@ impl DaemonState {
 
     /// Ignite runs the countdown, so a carried target must suspend it again right away.
     async fn ignite_idle_countdown(&mut self, keepalive: Duration) {
-        self.remember_keepalive(keepalive);
+        self.remember_keepalive(keepalive).await;
         let _ = self
             .keep_alive_instruction_sender
             .send(KeepAliveInstruction::Ignite(keepalive))
@@ -2281,7 +2296,7 @@ impl DaemonState {
     }
 
     /// A secured target saves the new duration, so a resume after a restart idles out the same.
-    fn remember_keepalive(&mut self, keepalive: Duration) {
+    async fn remember_keepalive(&mut self, keepalive: Duration) {
         self.keepalive = keepalive;
         let Some(secured) = &self.persisted.secured else {
             return;
@@ -2293,7 +2308,7 @@ impl DaemonState {
             keepalive,
             ..secured.clone()
         };
-        self.set_secured(Some(updated));
+        self.set_secured(Some(updated)).await;
     }
 
     /// A target or a user probe holds the idle countdown; Suspend/Resume go out only on change.
@@ -2899,12 +2914,14 @@ mod tests {
         );
         std::fs::write(&state.config_path, config)?;
         state.mode = ipc::Mode::Bootstrap;
-        state.set_secured(Some(Secured {
-            owner_uid: ALICE,
-            target: ipc::DestinationId::from("exit-a".to_string()),
-            mode: ipc::Mode::Bootstrap,
-            keepalive: Duration::from_secs(60),
-        }));
+        state
+            .set_secured(Some(Secured {
+                owner_uid: ALICE,
+                target: ipc::DestinationId::from("exit-a".to_string()),
+                mode: ipc::Mode::Bootstrap,
+                keepalive: Duration::from_secs(60),
+            }))
+            .await;
         state.policy = ipc::Policy::Connected;
         state.target_dest_id = Some("exit-a".to_string());
 
@@ -3240,7 +3257,7 @@ mod tests {
         let (mut state, _applied) = daemon_state(dir.path());
         accepted_connect_without_rules(&mut state);
 
-        state.remember_keepalive(Duration::from_secs(900));
+        state.remember_keepalive(Duration::from_secs(900)).await;
 
         let saved = killswitch_policy::load_at(dir.path())?.and_then(|persisted| persisted.secured);
         assert_eq!(saved.map(|secured| secured.keepalive), Some(Duration::from_secs(900)));
