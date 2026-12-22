@@ -2533,6 +2533,29 @@ mod tests {
         Ok(())
     }
 
+    // The saved connect replaced the untrusted file, so a user stop lifts like any other.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_saved_connect_ends_an_unreadable_state() -> anyhow::Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir()?;
+        let (mut state, _applied) = daemon_state(dir.path());
+        state
+            .apply_startup_plan(StartupPlan::Block {
+                reason: ipc::BlockReason::StateUnreadable,
+                resume: None,
+            })
+            .await;
+        state.worker_owner = Some(WorkerOwner::from_uid(dir.path().metadata()?.uid())?);
+        state.worker_mode = Some(ipc::Mode::Normal);
+
+        let _ = state.incoming_worker_response(1, connecting_to("exit-a")).await;
+
+        assert!(state.unsaved_state_error().is_none());
+        let outcome = state.decide_stop(StopSignal::Terminate, SystemState::Running, Markers::default());
+        assert_eq!(outcome, StopOutcome::LiftToOff);
+        Ok(())
+    }
+
     // No worker asked for these rules, so the stop must not read as a connect in progress.
     #[tokio::test(flavor = "current_thread")]
     async fn a_lockdown_stop_blocks_for_lockdown() -> anyhow::Result<()> {
