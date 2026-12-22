@@ -1186,11 +1186,16 @@ impl DaemonState {
                 }
             }
             CommandRoute::Root(root_cmd) => {
-                let changes_intent = matches!(
-                    root_cmd,
-                    RootCommand::StopClient | RootCommand::SetMode(_) | RootCommand::SetKillswitch { .. }
-                );
+                let is_stop = matches!(root_cmd, RootCommand::StopClient);
                 let reply = self.incoming_root_command(root_cmd, peer_uid).await?;
+                let switched_mode = matches!(
+                    reply,
+                    Reply::Ok {
+                        response: Response::SetMode(ipc::SetModeResponse::Switching)
+                    }
+                );
+                // SetKillswitch is left out: it saves the whole state and its reply already reports a failed write.
+                let changes_intent = is_stop || switched_mode;
                 let reply = match (reply, self.unsaved_state_error()) {
                     (Reply::Ok { .. }, Some(error)) if changes_intent => Reply::Err { error },
                     (reply, _) => reply,
@@ -1497,7 +1502,11 @@ impl DaemonState {
             }
             self.sync_idle_hold().await;
         }
-        let changes_intent = matches!(resp, Response::Connect(_) | Response::Disconnect(_));
+        let accepted_connect = matches!(
+            resp,
+            Response::Connect(ipc::ConnectResponse::Connecting { .. } | ipc::ConnectResponse::WaitingToConnect { .. })
+        );
+        let changes_intent = accepted_connect || matches!(resp, Response::Disconnect(_));
         let reply = match self.unsaved_state_error() {
             Some(error) if changes_intent => Reply::Err { error },
             _ => Reply::Ok { response: resp },
@@ -2324,7 +2333,10 @@ impl DaemonState {
         let Some(secured) = &self.persisted.secured else {
             return;
         };
-        if secured.keepalive == keepalive {
+        let unchanged = secured.keepalive == keepalive;
+        // After a failed save memory is ahead of the disk, so a repeat must still write.
+        let saved = self.state_not_saved.is_none();
+        if unchanged && saved {
             return;
         }
         let updated = Secured {
@@ -3311,6 +3323,57 @@ mod tests {
         Ok(())
     }
 
+    // A refused connect changed nothing a restart resumes, so an earlier failed write must not hide the refusal.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_refused_connect_passes_an_unsaved_state_through() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (mut state, _applied) = daemon_state(dir.path());
+        state.state_not_saved = Some("earlier write failed".to_string());
+        let (resp, reply) = oneshot::channel();
+        state.pending_response_counter = 1;
+        state.pending_responses.insert(1, resp);
+        let refused = Response::Connect(ipc::ConnectResponse::DestinationNotFound);
+
+        let _ = state.incoming_worker_response(1, refused).await;
+
+        let reply = reply.await.expect("reply");
+        assert!(
+            matches!(
+                reply,
+                Reply::Ok {
+                    response: Response::Connect(ipc::ConnectResponse::DestinationNotFound)
+                }
+            ),
+            "{reply:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_unchanged_mode_passes_an_unsaved_state_through() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (mut state, _applied) = daemon_state(dir.path());
+        state.state_not_saved = Some("earlier write failed".to_string());
+        let (resp, reply) = oneshot::channel();
+        let socket_cmd = SocketCmd {
+            request: Request::SetMode { mode: state.mode },
+            resp,
+            peer_uid: 0,
+        };
+
+        let _ = state.incoming_socket_command(socket_cmd).await;
+
+        let reply = reply.await.expect("reply");
+        assert!(
+            matches!(
+                reply,
+                Reply::Ok {
+                    response: Response::SetMode(ipc::SetModeResponse::Unchanged)
+                }
+            ),
+            "{reply:?}"
+        );
+    }
+
     async fn disconnect_without_a_worker(state: &mut DaemonState) -> Result<Reply, oneshot::error::RecvError> {
         let (resp, reply) = oneshot::channel();
         let socket_cmd = SocketCmd {
@@ -3466,6 +3529,23 @@ mod tests {
         accepted_connect_without_rules(&mut state);
 
         state.remember_keepalive(Duration::from_secs(900)).await;
+
+        let saved = killswitch_policy::load_at(dir.path())?.and_then(|persisted| persisted.secured);
+        assert_eq!(saved.map(|secured| secured.keepalive), Some(Duration::from_secs(900)));
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_repeated_keepalive_after_a_failed_save_is_saved() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (mut state, _applied) = daemon_state(dir.path());
+        accepted_connect_without_rules(&mut state);
+        let writable_dir = state.state_dir.clone();
+        state.state_dir = unwritable_state_dir(dir.path());
+        state.remember_keepalive(Duration::from_secs(900));
+        state.state_dir = writable_dir;
+
+        state.remember_keepalive(Duration::from_secs(900));
 
         let saved = killswitch_policy::load_at(dir.path())?.and_then(|persisted| persisted.secured);
         assert_eq!(saved.map(|secured| secured.keepalive), Some(Duration::from_secs(900)));
