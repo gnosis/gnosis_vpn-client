@@ -1182,7 +1182,10 @@ impl DaemonState {
                 }
             }
             CommandRoute::Root(root_cmd) => {
-                let changes_intent = matches!(root_cmd, RootCommand::StopClient | RootCommand::SetMode(_));
+                let changes_intent = matches!(
+                    root_cmd,
+                    RootCommand::StopClient | RootCommand::SetMode(_) | RootCommand::SetKillswitch { .. }
+                );
                 let response = self.incoming_root_command(root_cmd, peer_uid).await?;
                 let reply = match self.unsaved_state_error() {
                     Some(error) if changes_intent => Reply::Err { error },
@@ -1601,10 +1604,12 @@ impl DaemonState {
         };
         if let Err(error) = killswitch_policy::store_at(&self.state_dir, &changed) {
             tracing::error!(%error, "failed to persist killswitch settings - keeping the previous ones");
+            self.state_not_saved = Some(error.to_string());
             return ipc::SetKillswitchResponse::Applied {
                 settings: current.reported(),
             };
         }
+        self.state_not_saved = None;
         self.persisted = changed;
         tracing::info!(
             lockdown = settings.lockdown,
@@ -3168,6 +3173,37 @@ mod tests {
                 error: ServiceError::StateNotSaved { .. }
             })
         ));
+    }
+
+    // A setting the disk did not take is not in force, so the caller must not see success.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_killswitch_setting_that_could_not_be_saved_is_reported() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (mut state, _applied) = daemon_state(dir.path());
+        state.state_dir = unwritable_state_dir(dir.path());
+        let (resp, reply) = oneshot::channel();
+
+        let socket_cmd = SocketCmd {
+            request: Request::SetKillswitch {
+                lockdown: Some(true),
+                lan_lockdown: None,
+            },
+            resp,
+            peer_uid: 0,
+        };
+        let _ = state.incoming_socket_command(socket_cmd).await;
+
+        let reply = reply.await;
+        assert!(
+            matches!(
+                reply,
+                Ok(Reply::Err {
+                    error: ServiceError::StateNotSaved { .. }
+                })
+            ),
+            "{reply:?}"
+        );
+        assert!(!state.persisted.settings.lockdown);
     }
 
     // An acknowledged connect that the disk did not take would not survive a restart.

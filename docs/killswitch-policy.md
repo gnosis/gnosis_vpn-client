@@ -100,6 +100,7 @@ struct KillswitchSettings { lockdown: bool, lan_lockdown: bool }
   Replacing it hands the persisted `lan_lockdown` to the firewall in place of the startup's LAN block.
 - **Settings** live only in this file and change only over `SetKillswitch`. The config key
   `connection.lan_lockdown` is not read; a leftover is reported as an unsupported key.
+  A change the disk does not take stays out of force and is answered `StateNotSaved`.
 
 The teardown record of the routing side effects (bypass routes, blackholes, DNS, pf enablement) is
 separate and lives in the runtime dir: those effects die at reboot, and so does the record.
