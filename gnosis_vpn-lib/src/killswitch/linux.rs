@@ -706,32 +706,45 @@ mod tests {
         assert_dropped(magic_dns, "MagicDNS passed without allow_tailnet");
     }
 
-    /// Routes `net` into a dummy link, so a send reaches the output hook.
-    fn route_into_dummy(iface: &str, net: &str) {
-        let steps: [&[&str]; 3] = [
-            &["link", "add", iface, "type", "dummy"],
-            &["link", "set", iface, "up"],
-            &["route", "replace", net, "dev", iface],
-        ];
-        for args in steps {
-            // Another test in the same namespace may have added the link already.
+    /// Routes `net` into a dummy link, so a send reaches the output hook; dropping it deletes the link.
+    struct DummyNet {
+        iface: String,
+    }
+
+    fn route_into_dummy(iface: &str, net: &str) -> DummyNet {
+        ip(&["link", "add", iface, "type", "dummy"]);
+        let dummy = DummyNet {
+            iface: iface.to_string(),
+        };
+        ip(&["link", "set", iface, "up"]);
+        ip(&["route", "replace", net, "dev", iface]);
+        dummy
+    }
+
+    // Later tests in the same namespace, root's routing tests among them, must not route through this link.
+    impl Drop for DummyNet {
+        fn drop(&mut self) {
             let _ = std::process::Command::new("ip")
-                .args(args)
-                .stderr(std::process::Stdio::null())
+                .args(["link", "del", self.iface.as_str()])
                 .status();
         }
     }
 
-    fn route_test_net() {
-        route_into_dummy(TEST_NET_IFACE, "198.51.100.0/24");
+    fn ip(args: &[&str]) {
+        let status = std::process::Command::new("ip").args(args).status().expect("ip");
+        assert!(status.success(), "ip {args:?}");
     }
 
-    fn route_lan_net() {
-        route_into_dummy(LAN_IFACE, "192.168.77.0/24");
+    fn route_test_net() -> DummyNet {
+        route_into_dummy(TEST_NET_IFACE, "198.51.100.0/24")
     }
 
-    fn route_tunnel_net() {
-        route_into_dummy("wg0_gnosisvpn", "203.0.113.0/24");
+    fn route_lan_net() -> DummyNet {
+        route_into_dummy(LAN_IFACE, "192.168.77.0/24")
+    }
+
+    fn route_tunnel_net() -> DummyNet {
+        route_into_dummy("wg0_gnosisvpn", "203.0.113.0/24")
     }
 
     fn send_udp(to: Ipv4Addr, mark: Option<u32>) -> std::io::Result<usize> {
@@ -756,7 +769,7 @@ mod tests {
     #[test]
     #[ignore]
     fn netns_lan_lockdown_drops_unmarked_lan_traffic() {
-        route_lan_net();
+        let _net = route_lan_net();
         let mut firewall = Firewall::new().expect("firewall");
         for tunnel in [TunnelAccess::Closed, open_tunnel()] {
             firewall.apply_policy(&tunnel, true, None).expect("apply policy");
@@ -770,7 +783,7 @@ mod tests {
     #[test]
     #[ignore]
     fn netns_marked_worker_reaches_the_lan_under_lan_lockdown() {
-        route_lan_net();
+        let _net = route_lan_net();
         let mut firewall = Firewall::new().expect("firewall");
         firewall
             .apply_policy(&TunnelAccess::Closed, true, None)
@@ -784,7 +797,7 @@ mod tests {
     #[test]
     #[ignore]
     fn netns_lan_traffic_passes_without_lan_lockdown() {
-        route_lan_net();
+        let _net = route_lan_net();
         let mut firewall = Firewall::new().expect("firewall");
         firewall
             .apply_policy(&TunnelAccess::Closed, false, None)
@@ -798,7 +811,7 @@ mod tests {
     #[test]
     #[ignore]
     fn netns_dns_to_a_lan_resolver_is_dropped_with_lan_allowed() {
-        route_lan_net();
+        let _net = route_lan_net();
         let mut firewall = Firewall::new().expect("firewall");
         firewall
             .apply_policy(&TunnelAccess::Closed, false, None)
@@ -816,7 +829,7 @@ mod tests {
     #[test]
     #[ignore]
     fn netns_dns_through_the_open_tunnel_passes() {
-        route_tunnel_net();
+        let _net = route_tunnel_net();
         let mut firewall = Firewall::new().expect("firewall");
         firewall.apply_policy(&open_tunnel(), true, None).expect("apply policy");
         let sent = send_udp_to_port(TUNNEL_HOST, 53, None);
@@ -828,7 +841,7 @@ mod tests {
     #[test]
     #[ignore]
     fn netns_unmarked_traffic_is_dropped() {
-        route_test_net();
+        let _net = route_test_net();
         let mut firewall = Firewall::new().expect("firewall");
         firewall
             .apply_policy(&TunnelAccess::Closed, true, None)
@@ -845,7 +858,7 @@ mod tests {
     #[test]
     #[ignore]
     fn netns_marked_worker_traffic_passes_to_any_address() {
-        route_test_net();
+        let _net = route_test_net();
         let mut firewall = Firewall::new().expect("firewall");
         firewall
             .apply_policy(&TunnelAccess::Closed, true, None)
@@ -878,7 +891,7 @@ mod tests {
     #[test]
     #[ignore]
     fn netns_a_failed_first_apply_leaves_an_adopted_table_in_place() {
-        route_test_net();
+        let _net = route_test_net();
         let mut previous_root = Firewall::new().expect("firewall");
         previous_root
             .apply_policy(&TunnelAccess::Closed, true, None)
@@ -908,7 +921,7 @@ mod tests {
     #[test]
     #[ignore]
     fn netns_unicast_dhcp_renew_reaches_the_server() {
-        route_test_net();
+        let _net = route_test_net();
         let mut firewall = Firewall::new().expect("firewall");
         firewall
             .apply_policy(&TunnelAccess::Closed, true, None)

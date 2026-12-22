@@ -137,6 +137,8 @@ struct DaemonState {
     worker_gid: u32,
     /// Why the last killswitch write failed; every later write stores the whole state again.
     state_not_saved: Option<String>,
+    /// The state file failed to load at startup; only a lift or uninstall may replace it.
+    state_unreadable: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -693,6 +695,7 @@ async fn daemon(args: cli::Cli) -> Result<(), exitcode::ExitCode> {
         #[cfg(target_os = "macos")]
         worker_gid,
         state_not_saved: None,
+        state_unreadable: false,
     };
     state.apply_startup_plan(startup_plan).await;
     let res = state
@@ -1532,6 +1535,7 @@ impl DaemonState {
     /// Lifting: what Disconnect and StopClient do; lockdown lowers only to Blocked.
     async fn disable_killswitch(&mut self) {
         self.lifted_through_id = self.pending_response_counter;
+        self.state_unreadable = false;
         self.killswitch_holder = None;
         self.respawn_at = None;
         self.set_secured(None);
@@ -1573,16 +1577,17 @@ impl DaemonState {
 
     /// Persisted before it takes effect: a setting the next start would not see is not in force.
     async fn set_killswitch(&mut self, change: killswitch_policy::SettingsChange) -> ipc::SetKillswitchResponse {
+        // Rewriting an untrusted file would end the block at the next start; only Disconnect may replace it.
+        if self.state_unreadable {
+            tracing::warn!("refusing a killswitch settings change while the persisted state is unreadable");
+            return ipc::SetKillswitchResponse::StateUnreadable;
+        }
         let current = self.persisted.settings;
-        let settings = match killswitch_policy::settings_decision(&self.policy, current, change) {
+        let settings = match killswitch_policy::settings_decision(current, change) {
             SettingsDecision::Keep => {
                 return ipc::SetKillswitchResponse::Applied {
                     settings: current.reported(),
                 };
-            }
-            SettingsDecision::Refuse => {
-                tracing::warn!("refusing a killswitch settings change while the persisted state is unreadable");
-                return ipc::SetKillswitchResponse::StateUnreadable;
             }
             SettingsDecision::Store(settings) => settings,
         };
@@ -1898,6 +1903,8 @@ impl DaemonState {
             resume = resume.is_some(),
             "keeping the killswitch from the previous run"
         );
+        // Set before the block, so a block that fails to apply still keeps the file on stop.
+        self.state_unreadable = reason == ipc::BlockReason::StateUnreadable;
         self.block(reason).await;
         let Some(secured) = resume else {
             return;
@@ -1928,12 +1935,8 @@ impl DaemonState {
     }
 
     fn decide_stop(&self, stop_signal: StopSignal, system: SystemState, markers: Markers) -> StopOutcome {
-        let state_unreadable = self.policy
-            == ipc::Policy::Blocked {
-                reason: ipc::BlockReason::StateUnreadable,
-            };
         // Only Disconnect or uninstall may replace a file root could not trust.
-        if state_unreadable && !markers.uninstall {
+        if self.state_unreadable && !markers.uninstall {
             return StopOutcome::Keep;
         }
         killswitch_policy::stop_outcome(stop_signal, system, markers, &self.persisted)
@@ -2587,6 +2590,7 @@ mod tests {
             #[cfg(target_os = "macos")]
             worker_gid: 0,
             state_not_saved: None,
+            state_unreadable: false,
         };
         (state, applied_rx)
     }
@@ -2746,6 +2750,43 @@ mod tests {
             "no respawn once the backoff passed: {:?}",
             state.policy
         );
+        Ok(())
+    }
+
+    // The block never applied, so Status stays Off, yet the unreadable file must survive settings changes and the stop.
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_unreadable_state_is_kept_when_its_startup_block_fails() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (mut state, _applied) = daemon_state(dir.path());
+        let (failing_sender, mut failing_actor) = mpsc::channel(32);
+        tokio::spawn(async move {
+            while let Some(msg) = failing_actor.recv().await {
+                if let routing_actor::Msg::ApplyPolicy { reply, .. } = msg {
+                    let _ = reply.send(Err("nft failed".to_string()));
+                }
+            }
+        });
+        state.routing_actor_sender = failing_sender;
+
+        state
+            .apply_startup_plan(StartupPlan::Block {
+                reason: ipc::BlockReason::StateUnreadable,
+                resume: None,
+            })
+            .await;
+
+        assert_eq!(state.policy, ipc::Policy::Off);
+        let outcome = state.decide_stop(StopSignal::Terminate, SystemState::Running, Markers::default());
+        assert_eq!(outcome, StopOutcome::Keep);
+        let lockdown = killswitch_policy::SettingsChange {
+            lockdown: Some(true),
+            ..killswitch_policy::SettingsChange::default()
+        };
+        let change = state.set_killswitch(lockdown).await;
+        assert_eq!(change, ipc::SetKillswitchResponse::StateUnreadable);
+        state.disable_killswitch().await;
+        let outcome = state.decide_stop(StopSignal::Terminate, SystemState::Running, Markers::default());
+        assert_eq!(outcome, StopOutcome::LiftToOff, "a Disconnect replaced the file");
         Ok(())
     }
 
