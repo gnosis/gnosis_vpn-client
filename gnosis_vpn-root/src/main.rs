@@ -2819,6 +2819,50 @@ mod tests {
         Ok(())
     }
 
+    // Startup locked the LAN for the untrusted file; the replacement's settings must reach the firewall.
+    #[tokio::test(flavor = "current_thread")]
+    async fn replacing_an_unreadable_state_syncs_lan_lockdown() -> anyhow::Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        for replace_with_connect in [false, true] {
+            let dir = tempfile::tempdir()?;
+            let (mut state, _applied) = daemon_state(dir.path());
+            let (recording_sender, mut recording_actor) = mpsc::channel(32);
+            let (lan_tx, mut lan_rx) = mpsc::unbounded_channel();
+            tokio::spawn(async move {
+                while let Some(msg) = recording_actor.recv().await {
+                    match msg {
+                        routing_actor::Msg::ApplyPolicy { reply, .. } => {
+                            let _ = reply.send(Ok(()));
+                        }
+                        routing_actor::Msg::SetLanLockdown { lan_lockdown } => {
+                            let _ = lan_tx.send(lan_lockdown);
+                        }
+                        _ => {}
+                    }
+                }
+            });
+            state.routing_actor_sender = recording_sender;
+            state
+                .apply_startup_plan(StartupPlan::Block {
+                    reason: ipc::BlockReason::StateUnreadable,
+                    resume: None,
+                })
+                .await;
+
+            if replace_with_connect {
+                state.worker_owner = Some(WorkerOwner::from_uid(dir.path().metadata()?.uid())?);
+                state.worker_mode = Some(ipc::Mode::Normal);
+                let _ = state.incoming_worker_response(1, connecting_to("exit-a")).await;
+            } else {
+                state.disable_killswitch().await;
+            }
+
+            tokio::task::yield_now().await;
+            assert_eq!(lan_rx.try_recv().ok(), Some(false), "connect: {replace_with_connect}");
+        }
+        Ok(())
+    }
+
     // No worker asked for these rules, so the stop must not read as a connect in progress.
     #[tokio::test(flavor = "current_thread")]
     async fn a_lockdown_stop_blocks_for_lockdown() -> anyhow::Result<()> {
