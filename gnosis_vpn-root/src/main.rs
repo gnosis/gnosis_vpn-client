@@ -2155,7 +2155,10 @@ impl DaemonState {
         let Some(secured) = &self.persisted.secured else {
             return;
         };
-        if secured.keepalive == keepalive {
+        let unchanged = secured.keepalive == keepalive;
+        // After a failed save memory is ahead of the disk, so a repeat must still write.
+        let saved = self.state_not_saved.is_none();
+        if unchanged && saved {
             return;
         }
         let updated = Secured {
@@ -3105,6 +3108,23 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let (mut state, _applied) = daemon_state(dir.path());
         accepted_connect_without_rules(&mut state);
+
+        state.remember_keepalive(Duration::from_secs(900));
+
+        let saved = killswitch_policy::load_at(dir.path())?.and_then(|persisted| persisted.secured);
+        assert_eq!(saved.map(|secured| secured.keepalive), Some(Duration::from_secs(900)));
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_repeated_keepalive_after_a_failed_save_is_saved() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (mut state, _applied) = daemon_state(dir.path());
+        accepted_connect_without_rules(&mut state);
+        let writable_dir = state.state_dir.clone();
+        state.state_dir = unwritable_state_dir(dir.path());
+        state.remember_keepalive(Duration::from_secs(900));
+        state.state_dir = writable_dir;
 
         state.remember_keepalive(Duration::from_secs(900));
 
