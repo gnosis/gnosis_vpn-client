@@ -541,6 +541,16 @@ impl Core {
             let _ = resp.send(Response::Connect(ipc::ConnectResponse::KillswitchFailed { reason }));
             return;
         }
+        self.accept_connect(resp, dest, reply, results_sender).await;
+    }
+
+    async fn accept_connect(
+        &mut self,
+        resp: oneshot::Sender<Response>,
+        dest: Destination,
+        reply: ipc::ConnectResponse,
+        results_sender: &mpsc::Sender<Results>,
+    ) {
         self.log_quality_at_connect(&dest);
         self.reset_connect_attempt(results_sender).await;
         let _ = resp.send(Response::Connect(reply));
@@ -800,10 +810,16 @@ impl Core {
                                                 route_health,
                                             },
                                         };
-                                        let pending = PendingConnect { resp, dest, reply };
-                                        let tunnel = crate::killswitch::TunnelAccess::Closed;
-                                        self.request_lockdown(tunnel, Responder::Connect(Box::new(pending)))
-                                            .await;
+                                        // Connect arms, Disconnect disarms: a target means root already holds the block.
+                                        let is_armed = self.target.is_some();
+                                        if is_armed {
+                                            self.accept_connect(resp, dest, reply, results_sender).await;
+                                        } else {
+                                            let pending = PendingConnect { resp, dest, reply };
+                                            let tunnel = crate::killswitch::TunnelAccess::Closed;
+                                            self.request_lockdown(tunnel, Responder::Connect(Box::new(pending)))
+                                                .await;
+                                        }
                                     }
                                 } else {
                                     tracing::warn!(key = %dest.key(), "no route health found for destination - this should not happen");
@@ -7419,6 +7435,88 @@ mod tests {
             "{reply:?}"
         );
         assert_eq!(core.target.as_deref(), Some("exit"));
+    }
+
+    /// Connects to `other` from `phase`, with `exit` as the target that armed the block.
+    async fn switch_reply(phase: Phase) -> (Response, Vec<CoreToWorker>, Option<String>) {
+        let TestCore {
+            mut core,
+            results,
+            mut from_core,
+            ..
+        } = core_with_routable_exit().await;
+        let other = other_exit("other");
+        let mut rh = tracker(&other);
+        rh.set_routable(true);
+        core.route_healths.insert(other.key(), rh);
+        core.config.destinations = destination::Destinations::from_iter([destination("exit"), other]);
+        core.target = Some("exit".to_string());
+        core.phase = phase;
+
+        let (resp, mut reply) = oneshot::channel();
+        let cmd = WorkerCommand::Connect {
+            destination: "other".into(),
+        };
+        core.on_event(WorkerToCore::WorkerCommand { cmd, resp }, &results).await;
+
+        let reply = reply.try_recv().expect("a switch replies without waiting for root");
+        let mut sent = Vec::new();
+        while let Ok(msg) = from_core.try_recv() {
+            sent.push(msg);
+        }
+        core.cancel_on_shutdown.cancel();
+        (reply, sent, core.target)
+    }
+
+    fn asks_for_the_block(sent: &[CoreToWorker]) -> bool {
+        sent.iter().any(|msg| {
+            matches!(
+                msg,
+                CoreToWorker::RequestToRoot(RequestToRoot::KillswitchLockdown { .. })
+            )
+        })
+    }
+
+    // Connect arms, Disconnect disarms: a switch stays within the armed state.
+    #[tokio::test]
+    async fn a_switch_while_connected_keeps_the_block_without_asking_root() {
+        let phase = Phase::Connected(attempt("exit", UpPhase::ConnectionEstablished));
+
+        let (reply, sent, target) = switch_reply(phase).await;
+
+        assert!(
+            matches!(reply, Response::Connect(ipc::ConnectResponse::WaitingToConnect { .. })),
+            "{reply:?}"
+        );
+        assert!(!asks_for_the_block(&sent), "{sent:?}");
+        assert_eq!(target.as_deref(), Some("other"));
+    }
+
+    #[tokio::test]
+    async fn a_switch_while_connecting_keeps_the_block_without_asking_root() {
+        let phase = Phase::Connecting(attempt("exit", UpPhase::AwaitingPayment));
+
+        let (reply, sent, target) = switch_reply(phase).await;
+
+        assert!(
+            matches!(reply, Response::Connect(ipc::ConnectResponse::WaitingToConnect { .. })),
+            "{reply:?}"
+        );
+        assert!(!asks_for_the_block(&sent), "{sent:?}");
+        assert_eq!(target.as_deref(), Some("other"));
+    }
+
+    // Between connections (a switch's teardown, a reconnect gap) the target still holds the block.
+    #[tokio::test]
+    async fn a_switch_between_connections_keeps_the_block_without_asking_root() {
+        let (reply, sent, target) = switch_reply(Phase::HoprRunning).await;
+
+        assert!(
+            matches!(reply, Response::Connect(ipc::ConnectResponse::WaitingToConnect { .. })),
+            "{reply:?}"
+        );
+        assert!(!asks_for_the_block(&sent), "{sent:?}");
+        assert_eq!(target.as_deref(), Some("other"));
     }
 
     #[tokio::test]
