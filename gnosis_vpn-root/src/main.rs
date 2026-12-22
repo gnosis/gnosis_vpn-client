@@ -1078,7 +1078,7 @@ impl DaemonState {
         }
         match CommandRoute::from(request) {
             CommandRoute::Worker(w_cmd) => {
-                self.handle_disconnect_cmd(&w_cmd).await;
+                let lifted = self.handle_disconnect_cmd(&w_cmd).await;
                 if matches!(self.shutdown_ongoing, Shutdown::None)
                     && let Some(ref mut child) = self.worker_child
                 {
@@ -1110,11 +1110,15 @@ impl DaemonState {
                         .await;
                     Ok(())
                 } else {
-                    let reply = match self.offline_response(&w_cmd) {
-                        Some(response) => Reply::Ok { response },
-                        None => Reply::Err {
-                            error: self.worker_gone_error(),
-                        },
+                    let reply = if lifted {
+                        self.lifted_without_worker_reply()
+                    } else {
+                        match self.offline_response(&w_cmd) {
+                            Some(response) => Reply::Ok { response },
+                            None => Reply::Err {
+                                error: self.worker_gone_error(),
+                            },
+                        }
                     };
                     let _ = resp.send(reply).map_err(|error| {
                         tracing::error!(?error, "socket command response channel closed");
@@ -1186,6 +1190,16 @@ impl DaemonState {
             WorkerCommand::Status => Some(self.status_response_offline()),
             WorkerCommand::Destinations => Some(Response::Destinations(self.configured_destination_ids())),
             _ => None,
+        }
+    }
+
+    /// Root's half of the Disconnect was all there was to do: no tunnel was up for a worker to end.
+    fn lifted_without_worker_reply(&self) -> Reply {
+        match self.unsaved_state_error() {
+            Some(error) => Reply::Err { error },
+            None => Reply::Ok {
+                response: Response::Disconnect(ipc::DisconnectResponse::NotConnected),
+            },
         }
     }
 
@@ -2159,12 +2173,19 @@ impl DaemonState {
         let _ = self.keep_alive_instruction_sender.send(instruction).await;
     }
 
-    async fn handle_disconnect_cmd(&mut self, cmd: &WorkerCommand) {
+    /// True when this Disconnect lowered a block or an armed policy.
+    async fn handle_disconnect_cmd(&mut self, cmd: &WorkerCommand) -> bool {
         if !matches!(cmd, WorkerCommand::Disconnect) {
-            return;
+            return false;
         }
         tracing::debug!("clearing target destination from disconnect command");
+        let policy_before = self.policy.clone();
         self.disconnect_now().await;
+        let lifted = policy_before != ipc::Policy::Off;
+        if lifted {
+            tracing::info!(?policy_before, policy_after = ?self.policy, "disconnect lifted the killswitch");
+        }
+        lifted
     }
 
     /// Disconnect's root half; idempotent, so callers need not know whether anything is connected.
