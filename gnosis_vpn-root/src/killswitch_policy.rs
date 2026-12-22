@@ -102,6 +102,12 @@ pub enum StateError {
         #[source]
         source: std::io::Error,
     },
+    #[error("cannot write {path}: {source}")]
+    Write {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
     #[error("cannot parse {path}: {source}")]
     Parse {
         path: PathBuf,
@@ -119,7 +125,7 @@ pub fn state_dir() -> PathBuf {
 /// Survives power loss: temp file, fsync, rename, fsync of the dir.
 pub fn store_at(dir: &Path, state: &PersistedKillswitch) -> Result<(), StateError> {
     let path = dir.join(STATE_FILE);
-    let io_error = |source| StateError::Io {
+    let io_error = |source| StateError::Write {
         path: path.clone(),
         source,
     };
@@ -504,6 +510,17 @@ mod tests {
         let state = connected_in_lockdown();
         store_at(dir.path(), &state)?;
         assert_eq!(load_at(dir.path())?, Some(state));
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_save_says_it_cannot_write() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        // A file where the state dir should be fails even for root.
+        let blocker = dir.path().join("blocker");
+        std::fs::write(&blocker, "x")?;
+        let error = store_at(&blocker.join("state"), &connected()).expect_err("save must fail");
+        assert!(error.to_string().starts_with("cannot write "), "{error}");
         Ok(())
     }
 

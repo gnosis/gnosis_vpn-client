@@ -1139,7 +1139,7 @@ impl DaemonState {
         }
         match CommandRoute::from(request) {
             CommandRoute::Worker(w_cmd) => {
-                self.handle_disconnect_cmd(&w_cmd).await;
+                let lifted = self.handle_disconnect_cmd(&w_cmd).await;
                 if matches!(self.shutdown_ongoing, Shutdown::None)
                     && let Some(ref mut child) = self.worker_child
                 {
@@ -1171,11 +1171,15 @@ impl DaemonState {
                         .await;
                     Ok(())
                 } else {
-                    let reply = match self.offline_response(&w_cmd) {
-                        Some(response) => Reply::Ok { response },
-                        None => Reply::Err {
-                            error: self.worker_gone_error(),
-                        },
+                    let reply = if lifted {
+                        self.lifted_without_worker_reply()
+                    } else {
+                        match self.offline_response(&w_cmd) {
+                            Some(response) => Reply::Ok { response },
+                            None => Reply::Err {
+                                error: self.worker_gone_error(),
+                            },
+                        }
                     };
                     let _ = resp.send(reply).map_err(|error| {
                         tracing::error!(?error, "socket command response channel closed");
@@ -1188,10 +1192,10 @@ impl DaemonState {
                     root_cmd,
                     RootCommand::StopClient | RootCommand::SetMode(_) | RootCommand::SetKillswitch { .. }
                 );
-                let response = self.incoming_root_command(root_cmd, peer_uid).await?;
-                let reply = match self.unsaved_state_error() {
-                    Some(error) if changes_intent => Reply::Err { error },
-                    _ => Reply::Ok { response },
+                let reply = self.incoming_root_command(root_cmd, peer_uid).await?;
+                let reply = match (reply, self.unsaved_state_error()) {
+                    (Reply::Ok { .. }, Some(error)) if changes_intent => Reply::Err { error },
+                    (reply, _) => reply,
                 };
                 let _ = resp.send(reply).map_err(|error| {
                     tracing::error!(?error, "socket command response channel closed");
@@ -1253,6 +1257,16 @@ impl DaemonState {
         }
     }
 
+    /// Root's half of the Disconnect was all there was to do: no tunnel was up for a worker to end.
+    fn lifted_without_worker_reply(&self) -> Reply {
+        match self.unsaved_state_error() {
+            Some(error) => Reply::Err { error },
+            None => Reply::Ok {
+                response: Response::Disconnect(ipc::DisconnectResponse::NotConnected),
+            },
+        }
+    }
+
     /// What root answers once the worker is gone and it has no config-level answer.
     fn worker_gone_error(&self) -> ServiceError {
         match self.shutdown_ongoing {
@@ -1288,8 +1302,8 @@ impl DaemonState {
         Response::Status(Box::new(status))
     }
 
-    async fn incoming_root_command(&mut self, cmd: RootCommand, peer_uid: u32) -> Result<Response, exitcode::ExitCode> {
-        match cmd {
+    async fn incoming_root_command(&mut self, cmd: RootCommand, peer_uid: u32) -> Result<Reply, exitcode::ExitCode> {
+        let response = match cmd {
             RootCommand::Ping => Ok(Response::Pong),
             RootCommand::Info => {
                 let package_version = fs::read_to_string("/etc/gnosisvpn/version.txt")
@@ -1327,9 +1341,10 @@ impl DaemonState {
                         Ok(owner) => owner,
                         Err(error) => {
                             tracing::warn!(%error, peer_uid, "cannot start a worker for this caller");
-                            return Ok(Response::StartClient(ipc::StartClientResponse::SpawnFailed {
+                            let response = Response::StartClient(ipc::StartClientResponse::SpawnFailed {
                                 reason: error.to_string(),
-                            }));
+                            });
+                            return Ok(Reply::Ok { response });
                         }
                     };
                     // Clients repeat StartClient while a permanent failure lasts.
@@ -1341,7 +1356,8 @@ impl DaemonState {
                     self.worker_owner = Some(owner);
                     if let Err(reason) = self.setup_worker().await {
                         self.worker_failed(ipc::WorkerFailure::StartFailed).await;
-                        return Ok(Response::StartClient(ipc::StartClientResponse::SpawnFailed { reason }));
+                        let response = Response::StartClient(ipc::StartClientResponse::SpawnFailed { reason });
+                        return Ok(Reply::Ok { response });
                     }
                     self.ignite_idle_countdown(keepalive).await;
                     Ok(Response::StartClient(ipc::StartClientResponse::Started))
@@ -1412,7 +1428,13 @@ impl DaemonState {
                     lan_lockdown,
                     allow_tailnet,
                 };
-                Ok(Response::SetKillswitch(self.set_killswitch(change).await))
+                let reply = match self.set_killswitch(change).await {
+                    Ok(change) => Reply::Ok {
+                        response: Response::SetKillswitch(change),
+                    },
+                    Err(error) => Reply::Err { error },
+                };
+                return Ok(reply);
             }
 
             RootCommand::TrafficInterfaces => Ok(Response::TrafficInterfaces(self.traffic.interfaces())),
@@ -1425,7 +1447,8 @@ impl DaemonState {
             }
             RootCommand::TrafficRead(request) => Ok(Response::TrafficRead(self.traffic.read(request))),
             RootCommand::TrafficStop(request) => Ok(Response::TrafficStop(self.traffic.stop(request))),
-        }
+        }?;
+        Ok(Reply::Ok { response })
     }
 
     async fn incoming_worker_line(&mut self, line: String) -> Result<(), exitcode::ExitCode> {
@@ -1592,25 +1615,30 @@ impl DaemonState {
     }
 
     /// Persisted before it takes effect: a setting the next start would not see is not in force.
-    async fn set_killswitch(&mut self, change: killswitch_policy::SettingsChange) -> ipc::SetKillswitchResponse {
+    async fn set_killswitch(
+        &mut self,
+        change: killswitch_policy::SettingsChange,
+    ) -> Result<ipc::SetKillswitchResponse, ServiceError> {
         // Rewriting an untrusted file would end the block at the next start; only a Disconnect or a saved Connect may replace it.
         if self.state_unreadable {
             tracing::warn!("refusing a killswitch settings change while the persisted state is unreadable");
-            return ipc::SetKillswitchResponse::StateUnreadable;
+            return Ok(ipc::SetKillswitchResponse::StateUnreadable);
         }
         let current = self.persisted.settings;
         let settings = killswitch_policy::changed_settings(current, change);
         if settings == current {
-            return ipc::SetKillswitchResponse::Applied { settings };
+            return Ok(ipc::SetKillswitchResponse::Applied { settings });
         }
         let changed = PersistedKillswitch {
             settings,
             ..self.persisted.clone()
         };
+        // Nothing changed, so only this reply reports the failure; state_not_saved means in force but unsaved.
         if let Err(error) = killswitch_policy::store_at(&self.state_dir, &changed) {
             tracing::error!(%error, "failed to persist killswitch settings - keeping the previous ones");
-            self.state_not_saved = Some(error.to_string());
-            return ipc::SetKillswitchResponse::Applied { settings: current };
+            return Err(ServiceError::StateNotSaved {
+                reason: error.to_string(),
+            });
         }
         let tailnet_changed = settings.allow_tailnet != self.persisted.settings.allow_tailnet;
         self.state_not_saved = None;
@@ -1647,7 +1675,7 @@ impl DaemonState {
             LockdownEffect::Lift => self.lift_to_off().await,
             LockdownEffect::Keep => {}
         }
-        ipc::SetKillswitchResponse::Applied { settings }
+        Ok(ipc::SetKillswitchResponse::Applied { settings })
     }
 
     async fn incoming_worker_request(&mut self, request: RequestToRoot) -> Result<(), exitcode::ExitCode> {
@@ -2357,12 +2385,19 @@ impl DaemonState {
         let _ = self.keep_alive_instruction_sender.send(instruction).await;
     }
 
-    async fn handle_disconnect_cmd(&mut self, cmd: &WorkerCommand) {
+    /// True when this Disconnect changed the policy; under lockdown it may keep the block as it was.
+    async fn handle_disconnect_cmd(&mut self, cmd: &WorkerCommand) -> bool {
         if !matches!(cmd, WorkerCommand::Disconnect) {
-            return;
+            return false;
         }
         tracing::debug!("clearing target destination from disconnect command");
+        let policy_before = self.policy.clone();
         self.disconnect_now().await;
+        let lifted = policy_before != self.policy;
+        if lifted {
+            tracing::info!(?policy_before, policy_after = ?self.policy, "disconnect lifted the killswitch");
+        }
+        lifted
     }
 
     /// Disconnect's root half; idempotent, so callers need not know whether anything is connected.
@@ -2832,7 +2867,7 @@ mod tests {
             lockdown: Some(true),
             ..killswitch_policy::SettingsChange::default()
         };
-        let change = state.set_killswitch(lockdown).await;
+        let change = state.set_killswitch(lockdown).await?;
         assert_eq!(change, ipc::SetKillswitchResponse::StateUnreadable);
         state.disable_killswitch().await;
         let outcome = state.decide_stop(StopSignal::Terminate, SystemState::Running, Markers::default());
@@ -2859,14 +2894,14 @@ mod tests {
             lan_lockdown: Some(true),
             ..killswitch_policy::SettingsChange::default()
         };
-        let refused = state.set_killswitch(lan_lockdown).await;
+        let refused = state.set_killswitch(lan_lockdown).await?;
         let _ = state.incoming_worker_response(1, connecting_to("exit-a")).await;
 
         assert!(state.unsaved_state_error().is_none());
         let outcome = state.decide_stop(StopSignal::Terminate, SystemState::Running, Markers::default());
         assert_eq!(outcome, StopOutcome::LiftToOff);
         assert_eq!(refused, ipc::SetKillswitchResponse::StateUnreadable);
-        let change = state.set_killswitch(lan_lockdown).await;
+        let change = state.set_killswitch(lan_lockdown).await?;
         assert!(
             matches!(change, ipc::SetKillswitchResponse::Applied { .. }),
             "{change:?}"
@@ -3267,6 +3302,43 @@ mod tests {
         assert!(!state.persisted.settings.lockdown);
     }
 
+    // The failed setting never took effect, so once the disk is back nothing is left unsaved.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_failed_setting_does_not_fail_later_commands() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (mut state, _applied) = daemon_state(dir.path());
+        state.state_dir = unwritable_state_dir(dir.path());
+        let lockdown = killswitch_policy::SettingsChange {
+            lockdown: Some(true),
+            ..killswitch_policy::SettingsChange::default()
+        };
+        let _ = state.set_killswitch(lockdown).await;
+        state.state_dir = dir.path().to_path_buf();
+        let (resp, reply) = oneshot::channel();
+
+        let socket_cmd = SocketCmd {
+            request: Request::SetKillswitch {
+                lockdown: Some(false),
+                lan_lockdown: None,
+                allow_tailnet: None,
+            },
+            resp,
+            peer_uid: 0,
+        };
+        let _ = state.incoming_socket_command(socket_cmd).await;
+
+        let reply = reply.await;
+        assert!(
+            matches!(
+                reply,
+                Ok(Reply::Ok {
+                    response: Response::SetKillswitch(ipc::SetKillswitchResponse::Applied { .. })
+                })
+            ),
+            "{reply:?}"
+        );
+    }
+
     // An acknowledged connect that the disk did not take would not survive a restart.
     #[tokio::test(flavor = "current_thread")]
     async fn a_connect_that_could_not_be_saved_is_reported() -> anyhow::Result<()> {
@@ -3288,6 +3360,97 @@ mod tests {
                 error: ServiceError::StateNotSaved { .. }
             })
         ));
+        Ok(())
+    }
+
+    async fn disconnect_without_a_worker(state: &mut DaemonState) -> Result<Reply, oneshot::error::RecvError> {
+        let (resp, reply) = oneshot::channel();
+        let socket_cmd = SocketCmd {
+            request: Request::Disconnect,
+            resp,
+            peer_uid: ALICE,
+        };
+        let _ = state.incoming_socket_command(socket_cmd).await;
+        reply.await
+    }
+
+    // Root lifted the block itself, so "worker offline" would tell the user nothing happened.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_disconnect_that_lifts_an_unreadable_state_without_a_worker_is_done() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (mut state, _applied) = daemon_state(dir.path());
+        state
+            .apply_startup_plan(StartupPlan::Block {
+                reason: ipc::BlockReason::StateUnreadable,
+                resume: None,
+            })
+            .await;
+
+        let reply = disconnect_without_a_worker(&mut state).await?;
+
+        assert!(
+            matches!(
+                reply,
+                Reply::Ok {
+                    response: Response::Disconnect(ipc::DisconnectResponse::NotConnected)
+                }
+            ),
+            "{reply:?}"
+        );
+        assert_eq!(state.policy, ipc::Policy::Off);
+        Ok(())
+    }
+
+    // The lockdown block stays as it was, so nothing was lifted for root to report.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_disconnect_that_keeps_the_lockdown_block_without_a_worker_is_not_a_lift() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (mut state, _applied) = daemon_state(dir.path());
+        state.persisted.settings.lockdown = true;
+        state.block(ipc::BlockReason::Lockdown).await;
+
+        let reply = disconnect_without_a_worker(&mut state).await?;
+
+        assert!(
+            matches!(
+                reply,
+                Reply::Err {
+                    error: ServiceError::WorkerOffline
+                }
+            ),
+            "{reply:?}"
+        );
+        assert_eq!(
+            state.policy,
+            ipc::Policy::Blocked {
+                reason: ipc::BlockReason::Lockdown
+            }
+        );
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_disconnect_that_lifts_a_failed_worker_block_without_a_worker_is_done() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (mut state, _applied) = daemon_state(dir.path());
+        accepted_connect_without_rules(&mut state);
+        state.killswitch_holder = Some(ALICE);
+        state.target_dest_id = Some("exit-a".to_string());
+        state.worker_failed(ipc::WorkerFailure::StartFailed).await;
+        assert!(killswitch_policy::is_worker_failed(&state.policy));
+
+        let reply = disconnect_without_a_worker(&mut state).await?;
+
+        assert!(
+            matches!(
+                reply,
+                Reply::Ok {
+                    response: Response::Disconnect(ipc::DisconnectResponse::NotConnected)
+                }
+            ),
+            "{reply:?}"
+        );
+        assert_eq!(state.policy, ipc::Policy::Off);
         Ok(())
     }
 
