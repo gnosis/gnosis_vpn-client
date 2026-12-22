@@ -28,7 +28,10 @@ The decisions live in `gnosis_vpn-root/src/killswitch_policy.rs`; the firewall r
   `Closed` rules.
 - While Connecting, the worker's peer and Blokli addresses pass outside the tunnel. On an accepted
   connect from Off the worker asks for `Closed` and replies only once root applied it; if root
-  cannot, the reply is `KillswitchFailed` and nothing is targeted. A switch to another exit keeps
+  cannot, the reply is `KillswitchFailed` and nothing is targeted. On macOS a refused apply can
+  leave PF enabled with empty `gnosis_vpn_ks` anchor references; they filter nothing, and the next
+  lift (Disconnect, stop, or a later connect's lift) removes them and restores PF's previous
+  enablement. A switch to another exit keeps
   the armed state and replies at once. The connection's own `KillswitchLockdown` steps then
   re-assert it on every attempt. Root refuses a request a lift overtook, unless a target or a later
   Connect stands, so a Disconnect racing the accept ends Off.
