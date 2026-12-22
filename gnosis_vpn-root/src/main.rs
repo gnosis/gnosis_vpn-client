@@ -1190,10 +1190,10 @@ impl DaemonState {
                     root_cmd,
                     RootCommand::StopClient | RootCommand::SetMode(_) | RootCommand::SetKillswitch { .. }
                 );
-                let response = self.incoming_root_command(root_cmd, peer_uid).await?;
-                let reply = match self.unsaved_state_error() {
-                    Some(error) if changes_intent => Reply::Err { error },
-                    _ => Reply::Ok { response },
+                let reply = self.incoming_root_command(root_cmd, peer_uid).await?;
+                let reply = match (reply, self.unsaved_state_error()) {
+                    (Reply::Ok { .. }, Some(error)) if changes_intent => Reply::Err { error },
+                    (reply, _) => reply,
                 };
                 let _ = resp.send(reply).map_err(|error| {
                     tracing::error!(?error, "socket command response channel closed");
@@ -1300,8 +1300,8 @@ impl DaemonState {
         Response::Status(Box::new(status))
     }
 
-    async fn incoming_root_command(&mut self, cmd: RootCommand, peer_uid: u32) -> Result<Response, exitcode::ExitCode> {
-        match cmd {
+    async fn incoming_root_command(&mut self, cmd: RootCommand, peer_uid: u32) -> Result<Reply, exitcode::ExitCode> {
+        let response = match cmd {
             RootCommand::Ping => Ok(Response::Pong),
             RootCommand::Info => {
                 let package_version = fs::read_to_string("/etc/gnosisvpn/version.txt")
@@ -1339,9 +1339,10 @@ impl DaemonState {
                         Ok(owner) => owner,
                         Err(error) => {
                             tracing::warn!(%error, peer_uid, "cannot start a worker for this caller");
-                            return Ok(Response::StartClient(ipc::StartClientResponse::SpawnFailed {
+                            let response = Response::StartClient(ipc::StartClientResponse::SpawnFailed {
                                 reason: error.to_string(),
-                            }));
+                            });
+                            return Ok(Reply::Ok { response });
                         }
                     };
                     // Clients repeat StartClient while a permanent failure lasts.
@@ -1353,7 +1354,8 @@ impl DaemonState {
                     self.worker_owner = Some(owner);
                     if let Err(reason) = self.setup_worker().await {
                         self.worker_failed(ipc::WorkerFailure::StartFailed).await;
-                        return Ok(Response::StartClient(ipc::StartClientResponse::SpawnFailed { reason }));
+                        let response = Response::StartClient(ipc::StartClientResponse::SpawnFailed { reason });
+                        return Ok(Reply::Ok { response });
                     }
                     self.ignite_idle_countdown(keepalive).await;
                     Ok(Response::StartClient(ipc::StartClientResponse::Started))
@@ -1414,9 +1416,15 @@ impl DaemonState {
             },
 
             RootCommand::SetMode(mode) => Ok(Response::SetMode(self.set_mode(mode).await)),
-            RootCommand::SetKillswitch { lockdown, lan_lockdown } => Ok(Response::SetKillswitch(
-                self.set_killswitch(lockdown, lan_lockdown).await,
-            )),
+            RootCommand::SetKillswitch { lockdown, lan_lockdown } => {
+                let reply = match self.set_killswitch(lockdown, lan_lockdown).await {
+                    Ok(change) => Reply::Ok {
+                        response: Response::SetKillswitch(change),
+                    },
+                    Err(error) => Reply::Err { error },
+                };
+                return Ok(reply);
+            }
 
             RootCommand::TrafficInterfaces => Ok(Response::TrafficInterfaces(self.traffic.interfaces())),
             RootCommand::TrafficStart(request) => {
@@ -1428,7 +1436,8 @@ impl DaemonState {
             }
             RootCommand::TrafficRead(request) => Ok(Response::TrafficRead(self.traffic.read(request))),
             RootCommand::TrafficStop(request) => Ok(Response::TrafficStop(self.traffic.stop(request))),
-        }
+        }?;
+        Ok(Reply::Ok { response })
     }
 
     async fn incoming_worker_line(&mut self, line: String) -> Result<(), exitcode::ExitCode> {
@@ -1598,25 +1607,27 @@ impl DaemonState {
         &mut self,
         lockdown: Option<bool>,
         lan_lockdown: Option<bool>,
-    ) -> ipc::SetKillswitchResponse {
+    ) -> Result<ipc::SetKillswitchResponse, ServiceError> {
         // Rewriting an untrusted file would end the block at the next start; only a Disconnect or a saved Connect may replace it.
         if self.state_unreadable {
             tracing::warn!("refusing a killswitch settings change while the persisted state is unreadable");
-            return ipc::SetKillswitchResponse::StateUnreadable;
+            return Ok(ipc::SetKillswitchResponse::StateUnreadable);
         }
         let current = self.persisted.settings;
         let settings = killswitch_policy::changed_settings(current, lockdown, lan_lockdown);
         if settings == current {
-            return ipc::SetKillswitchResponse::Applied { settings };
+            return Ok(ipc::SetKillswitchResponse::Applied { settings });
         }
         let changed = PersistedKillswitch {
             settings,
             ..self.persisted.clone()
         };
+        // Nothing changed, so only this reply reports the failure; state_not_saved means in force but unsaved.
         if let Err(error) = killswitch_policy::store_at(&self.state_dir, &changed) {
             tracing::error!(%error, "failed to persist killswitch settings - keeping the previous ones");
-            self.state_not_saved = Some(error.to_string());
-            return ipc::SetKillswitchResponse::Applied { settings: current };
+            return Err(ServiceError::StateNotSaved {
+                reason: error.to_string(),
+            });
         }
         self.state_not_saved = None;
         self.persisted = changed;
@@ -1636,7 +1647,7 @@ impl DaemonState {
             LockdownEffect::Lift => self.lift_to_off().await,
             LockdownEffect::Keep => {}
         }
-        ipc::SetKillswitchResponse::Applied { settings }
+        Ok(ipc::SetKillswitchResponse::Applied { settings })
     }
 
     async fn incoming_worker_request(&mut self, request: RequestToRoot) -> Result<(), exitcode::ExitCode> {
@@ -2814,7 +2825,7 @@ mod tests {
         assert_eq!(state.policy, ipc::Policy::Off);
         let outcome = state.decide_stop(StopSignal::Terminate, SystemState::Running, Markers::default());
         assert_eq!(outcome, StopOutcome::Keep);
-        let change = state.set_killswitch(Some(true), None).await;
+        let change = state.set_killswitch(Some(true), None).await?;
         assert_eq!(change, ipc::SetKillswitchResponse::StateUnreadable);
         state.disable_killswitch().await;
         let outcome = state.decide_stop(StopSignal::Terminate, SystemState::Running, Markers::default());
@@ -2837,14 +2848,14 @@ mod tests {
         state.worker_owner = Some(WorkerOwner::from_uid(dir.path().metadata()?.uid())?);
         state.worker_mode = Some(ipc::Mode::Normal);
 
-        let refused = state.set_killswitch(None, Some(true)).await;
+        let refused = state.set_killswitch(None, Some(true)).await?;
         let _ = state.incoming_worker_response(1, connecting_to("exit-a")).await;
 
         assert!(state.unsaved_state_error().is_none());
         let outcome = state.decide_stop(StopSignal::Terminate, SystemState::Running, Markers::default());
         assert_eq!(outcome, StopOutcome::LiftToOff);
         assert_eq!(refused, ipc::SetKillswitchResponse::StateUnreadable);
-        let change = state.set_killswitch(None, Some(true)).await;
+        let change = state.set_killswitch(None, Some(true)).await?;
         assert!(
             matches!(change, ipc::SetKillswitchResponse::Applied { .. }),
             "{change:?}"
@@ -3242,6 +3253,38 @@ mod tests {
             "{reply:?}"
         );
         assert!(!state.persisted.settings.lockdown);
+    }
+
+    // The failed setting never took effect, so once the disk is back nothing is left unsaved.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_failed_setting_does_not_fail_later_commands() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (mut state, _applied) = daemon_state(dir.path());
+        state.state_dir = unwritable_state_dir(dir.path());
+        let _ = state.set_killswitch(Some(true), None).await;
+        state.state_dir = dir.path().to_path_buf();
+        let (resp, reply) = oneshot::channel();
+
+        let socket_cmd = SocketCmd {
+            request: Request::SetKillswitch {
+                lockdown: Some(false),
+                lan_lockdown: None,
+            },
+            resp,
+            peer_uid: 0,
+        };
+        let _ = state.incoming_socket_command(socket_cmd).await;
+
+        let reply = reply.await;
+        assert!(
+            matches!(
+                reply,
+                Ok(Reply::Ok {
+                    response: Response::SetKillswitch(ipc::SetKillswitchResponse::Applied { .. })
+                })
+            ),
+            "{reply:?}"
+        );
     }
 
     // An acknowledged connect that the disk did not take would not survive a restart.
