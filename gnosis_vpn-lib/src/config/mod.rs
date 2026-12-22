@@ -95,6 +95,7 @@ impl Config {
             mode: self.mode,
             bootstrap_available: self.bootstrap.is_some(),
             other_vpns: vec![],
+            killswitch: gnosis_vpn_ipc::KillswitchStatus::default(),
         }
     }
 }

@@ -1,0 +1,268 @@
+# Killswitch policy
+
+**Rule.** The killswitch is hot from the Connect click until Disconnect; with lockdown on, it is hot
+the whole time. While hot, LAN lockdown off lets local-network traffic through, and LAN lockdown on
+lets only DHCP and NDP reach the LAN. A user service stop lifts it when lockdown is off and uninstall
+lifts it; crashes, restarts, upgrades and reboots keep it. Nothing may leave outside the tunnel from
+the moment the user asks for it.
+
+Root owns the killswitch: it decides the firewall policy, persists what must survive a restart, and
+is the only writer of `Status.killswitch`. The worker asks root for tunnel steps; it never lifts the
+killswitch itself. Only the user lifts it: Disconnect, StopClient, a mode switch, stopping the
+service, or uninstall. Crashes, restarts, upgrades and reboots keep it.
+
+The decisions live in `gnosis_vpn-root/src/killswitch_policy.rs`; the firewall rules in
+`gnosis_vpn-lib/src/killswitch/`.
+
+## Policy states
+
+| Policy     | Firewall rules                                    | Entered when                          |
+| ---------- | ------------------------------------------------- | ------------------------------------- |
+| Off        | table / anchor removed                            | nothing secured, lockdown off         |
+| Blocked    | `Closed`                                          | secured without a tunnel, or lockdown |
+| Connecting | `Closed`, then `GatewayOnly`, plus peer addresses | the worker's `KillswitchLockdown`     |
+| Connected  | `Open`                                            | the worker asks for `Open`            |
+
+- `TunnelAccess` (`Closed`, `GatewayOnly`, `Open`) is the rule set; `Policy` is what `Status`
+  shows and what decides who may change state. Blocked and the first Connecting step emit the same
+  `Closed` rules.
+- While Connecting, the worker's peer and Blokli addresses pass outside the tunnel. On an accepted
+  connect from Off the worker asks for `Closed` and replies only once root applied it; if root
+  cannot, the reply is `KillswitchFailed` and nothing is targeted. On macOS a refused apply can
+  leave PF enabled with empty `gnosis_vpn_ks` anchor references; they filter nothing, and the next
+  lift (Disconnect, stop, or a later connect's lift) removes them and restores PF's previous
+  enablement. A switch to another exit keeps
+  the armed state and replies at once. The connection's own `KillswitchLockdown` steps then
+  re-assert it on every attempt. Root refuses a request a lift overtook, unless a target or a later
+  Connect stands, so a Disconnect racing the accept ends Off.
+- **Secured** means a connect was accepted and no Disconnect followed. It is persisted and keeps the
+  block across restarts.
+- There is no Disconnecting state: teardown runs before the lift.
+
+```mermaid
+stateDiagram-v2
+    Off --> Connecting: connect accepted
+    Connecting --> Connected: worker asks Open
+    Connected --> Connecting: reconnect
+    Connecting --> Blocked: worker exits
+    Connected --> Blocked: worker exits
+    Blocked --> Connecting: respawned worker asks Closed
+    Connected --> Off: Disconnect, lockdown off
+    Connected --> Blocked: Disconnect, lockdown on
+```
+
+| Transition             | Trigger                                                                           | Who                       |
+| ---------------------- | --------------------------------------------------------------------------------- | ------------------------- |
+| Off → Connecting       | connect accepted: the worker asks `Closed`, root applies, then the worker replies | worker asks, root applies |
+| Connecting ↔ Connected | `GatewayOnly` / `Open`; a reconnect steps back                                    | worker asks, root applies |
+| any → Blocked          | root start while secured or in lockdown; worker exit while secured                | root alone                |
+| Blocked → Connecting   | the respawned worker's `KillswitchLockdown`                                       | worker asks, root applies |
+| any → Off              | a lifting event (see [lift matrix](#lift-matrix)), lockdown off                   | root alone                |
+
+A failed reconnect stays Blocked and shows in `Status`. The client never disconnects on its own.
+
+## Persisted state
+
+| OS    | Path                                 | Owner, mode                |
+| ----- | ------------------------------------ | -------------------------- |
+| Linux | `/var/lib/gnosisvpn/killswitch.json` | root, 0600; dir 0755       |
+| macOS | `/var/db/gnosisvpn/killswitch.json`  | root:wheel, 0600; dir 0700 |
+
+```rust
+struct PersistedKillswitch {
+    /// Some from an accepted connect until a lifting event.
+    secured: Option<Secured>,
+    settings: KillswitchSettings,
+}
+struct Secured {
+    owner_uid: u32,
+    target: DestinationId,
+    /// A target only exists in the mode its worker runs.
+    mode: Mode,
+    /// The owner's last StartClient duration.
+    keepalive: Duration,
+}
+struct KillswitchSettings { lockdown: bool, lan_lockdown: bool }
+```
+
+- **Written** on an accepted connect, a new keepalive while secured and every lift: temp file in
+  the same dir, `fsync`, `rename`, `fsync` of the dir, so it survives power loss.
+- **`secured` cleared** by Disconnect, StopClient, a mode switch, a user stop and uninstall. Settings
+  stay.
+- **Trusted** only when the file is a regular file owned by root with mode 0600, in a root-owned dir
+  that no one else can write.
+- **Missing** means nothing persisted. **Unreadable or untrusted** means Blocked with
+  `StateUnreadable` and no worker. Until root writes the file again, by a Disconnect or a saved
+  Connect, every stop except uninstall keeps the block.
+
+The teardown record of the routing side effects (bypass routes, blackholes, DNS, pf enablement) is
+separate and lives in the runtime dir: those effects die at reboot, and so does the record.
+
+## Lift matrix
+
+**Keep:** the rules stay, `secured` stays, the next root reconnects to the persisted target.
+**Lift:** teardown, `secured` cleared, then Off, or Blocked when lockdown is on.
+
+| Event            | Lockdown off | Lockdown on    | Linux: how root tells              | macOS: how root tells                |
+| ---------------- | ------------ | -------------- | ---------------------------------- | ------------------------------------ |
+| Disconnect       | lift → Off   | lift → Blocked | IPC                                | IPC                                  |
+| Mode switch      | lift → Off   | lift → Blocked | IPC, or a config without bootstrap | IPC, or a config without bootstrap   |
+| User stop        | lift → Off   | lift → Blocked | SIGTERM, system running, no marker | SIGTERM, `willshutdown=0`, no marker |
+| Uninstall        | lift → Off   | lift → Off     | SIGTERM + uninstall marker         | SIGTERM + uninstall marker           |
+| Root crash       | keep         | keep           | no handler runs                    | no handler runs                      |
+| Worker crash     | keep         | keep           | worker exit status                 | worker exit status                   |
+| Service restart  | keep         | keep           | SIGUSR1                            | –                                    |
+| Upgrade          | keep         | keep           | SIGTERM + upgrade marker           | SIGTERM + upgrade marker             |
+| Reboot, poweroff | keep         | keep           | SIGTERM, system stopping           | SIGTERM, `willshutdown=1`            |
+
+Root classifies the stop at the first stop signal, before any teardown. Lifting needs positive
+evidence: a failed or slow (over 2 s) lookup keeps. The uninstall marker wins over every other
+input, the upgrade marker over the system state. With nothing secured and lockdown off, every stop
+ends Off.
+
+- **Linux:** `systemctl is-system-running` reads `running` or `degraded` on a user stop and
+  `stopping` during reboot and poweroff; anything else is unknown. SIGUSR1 is the service's
+  restart signal: root keeps. Stop and restart signals reach root only; root stops the worker over
+  its socket, and the worker handles no signals.
+- **macOS:** `sysctl kern.willshutdown` reads 1 during shutdown and restart, 0 otherwise. A
+  `launchctl kickstart -k` therefore reads as a user stop and lifts.
+- **Unreadable state** keeps on every stop but uninstall, until root writes the file again.
+
+## Installer requirements
+
+**Markers.** Packages stop the service with `stop` + `start`, never `restart`, so only a marker tells
+an upgrade from a user stop.
+
+| Item         | Upgrade marker                                  | Uninstall marker                             |
+| ------------ | ----------------------------------------------- | -------------------------------------------- |
+| File         | `upgrade-pending`                               | `uninstall-pending`                          |
+| Dir          | `/var/lib/gnosisvpn`, macOS `/var/db/gnosisvpn` | same                                         |
+| Linux writer | deb prerm `upgrade`; rpm `%pre`                 | deb prerm `remove`; rpm `%preun` when `$1=0` |
+| macOS writer | pkg `preinstall`                                | uninstall script                             |
+| When         | before the package stops the service            | before the uninstaller stops the service     |
+
+Root reads the markers at SIGTERM and deletes both at every start, so a stale marker never turns a
+later stop into a keep or a reboot into a lift. A purge uninstall deletes `killswitch.json`.
+
+**Linux unit** `gnosisvpn.service`:
+
+- `StateDirectory=gnosisvpn` for the persisted state.
+- `RuntimeDirectoryPreserve=yes`, so the teardown record outlives a crashed root until reboot.
+- `RestartKillSignal=SIGUSR1`, so a restart keeps the block.
+- `KillMode=mixed`, so stop signals reach root only. With the default `control-group`, systemd's
+  cgroup sweep kills root's `systemctl is-system-running` child, and the stop reads as unknown and
+  keeps.
+- Log rotation sends SIGHUP with `systemctl kill --kill-who=main`, so it reaches root only.
+
+**Linux early-boot unit**, shipped next to the service (see [Early-boot block](#early-boot-block)):
+
+```ini
+[Unit]
+Description=Gnosis VPN early boot network blocker
+DefaultDependencies=no
+Before=network-pre.target gnosisvpn.service
+Wants=network-pre.target
+After=local-fs.target nftables.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/gnosis_vpn-root --early-boot-block
+
+[Install]
+WantedBy=gnosisvpn.service
+```
+
+`After=nftables.service` matters: a `flush ruleset` in the distribution's nftables config would wipe
+the table otherwise.
+
+## Startup
+
+1. Take the daemon lock, delete both installer markers, read `killswitch.json`.
+2. Secured, lockdown or unreadable: keep the firewall the previous root left. Otherwise reset it.
+3. Sweep routing leftovers (bypass routes, blackholes, DNS). They belong to a dead tunnel; the
+   reconnect rebuilds them.
+4. Secured, lockdown or unreadable: apply Blocked at once, LAN included. Blocked needs only the
+   state file and the firewall, no config and no network interface.
+5. Read the config, open the socket, start the routing actor.
+6. Secured, lockdown or unreadable: apply Blocked again with the configured LAN rules.
+7. Secured: restore owner, mode and target, start the idle countdown with the saved keepalive as
+   StartClient does, then spawn the owner's worker, which reconnects to the target.
+
+The worker dies with root on both OSes, so step 7 runs after every root crash.
+
+## Worker exits
+
+Root decides by the worker's exit status, never by a message from it.
+
+| Exit                       | Secured                                  | Not secured     |
+| -------------------------- | ---------------------------------------- | --------------- |
+| clean, no stop requested   | respawn at once                          | respawn at once |
+| permanent code (see below) | Blocked, `WorkerFailed`                  | forget owner    |
+| any other code or a signal | Blocked, respawn after a backoff         | forget owner    |
+| spawn failed               | Blocked, `WorkerFailed { start_failed }` | forget owner    |
+| requested stop             | forget owner                             | forget owner    |
+
+- Every Blocked here applies the closed rules, also when the worker died before it armed the killswitch.
+- The backoff starts at 1 s, doubles up to 30 s and has no limit. Reaching Connected resets it.
+- Under `WorkerFailed`, owner and target stay. Root keeps no retry of its own: each `StartClient`
+  respawns the worker, so it recovers once the cause is fixed outside Gnosis VPN. Connect needs a
+  running worker and never respawns one. Status
+  keeps `WorkerFailed` through failed attempts, each updating the `cause`, until the respawned worker
+  arms the killswitch for the persisted target. Disconnect lifts it.
+- Root logs the failure when it starts or its cause changes; identical repeats log at debug.
+  A worker respawned under `WorkerFailed` logs its startup and failure at debug until its core starts,
+  and root logs one line when it recovers.
+
+Permanent exit codes are the sysexits a respawn cannot fix until the user acts. `WorkerFailed` carries a typed `cause`,
+so user interfaces show a plain message without parsing text; the detail goes to root's log.
+
+| Exit code | Meaning                                   | `cause`                        |
+| --------- | ----------------------------------------- | ------------------------------ |
+| 73        | user data unavailable, e.g. a locked home | `data_unavailable`             |
+| 77        | identity or its file permissions rejected | `identity_rejected`            |
+| 64, 78    | usage or configuration rejected           | `invalid_config { exit_code }` |
+| –         | root could not start the worker           | `start_failed`                 |
+
+A locked encrypted home at boot therefore stays Blocked with `data_unavailable`. After login, the
+next `StartClient` respawns the worker for the persisted owner.
+
+## Early-boot block
+
+`gnosisvpn.service` starts after `network-online.target`, too late to block anything before the
+network comes up.
+
+- **Linux:** the early-boot unit runs `gnosis_vpn-root --early-boot-block` before
+  `network-pre.target`. With a secured, lockdown or unreadable state it applies Blocked and exits;
+  otherwise it touches nothing, so users who never connected see no boot-time block. The LAN rules
+  follow the config's `lan_lockdown`; an unreadable config blocks the LAN too. The unit orders
+  before `network-pre.target` but cannot make networking wait for its success: if nft fails at boot,
+  root's own startup block fails the same way.
+- **macOS:** launchd has no equivalent of `network-pre.target`. The firewall a previous root left
+  stays across a service restart; after a reboot, root applies Blocked as the first step of its
+  startup.
+
+## IPC and Status
+
+`PROTOCOL_VERSION` is 12.
+
+```rust
+// Status
+pub killswitch: KillswitchStatus,
+pub struct KillswitchStatus { pub policy: Policy }
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Policy { Off, Blocked { reason: BlockReason }, Connecting, Connected }
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum BlockReason { Lockdown, Reconnecting, WorkerFailed { cause: WorkerFailure }, StateUnreadable }
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum WorkerFailure {
+    DataUnavailable,
+    IdentityRejected,
+    InvalidConfig { exit_code: i32 },
+    StartFailed,
+}
+```
+
+- Root writes `Status.killswitch` on every Status it forwards from the worker and on every Status it
+  answers itself while no worker runs.
+- `Reconnecting`: a connect is in force and no worker serves it yet.

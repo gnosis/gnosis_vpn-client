@@ -46,7 +46,7 @@ fn a_request_travels_in_a_versioned_envelope() {
     };
     round_trips(
         &envelope,
-        json!({"protocol": 11, "request": {"type": "connect", "destination": "berlin"}}),
+        json!({"protocol": 12, "request": {"type": "connect", "destination": "berlin"}}),
     );
 }
 
@@ -114,6 +114,17 @@ fn a_connect_refused_for_another_vpn_names_its_interfaces() {
     round_trips(
         &response,
         json!({"type": "connect", "data": {"type": "other_vpn_active", "interfaces": ["tailscale0"]}}),
+    );
+}
+
+#[test]
+fn a_connect_refused_for_a_failed_killswitch_names_the_reason() {
+    let response = Response::Connect(ConnectResponse::KillswitchFailed {
+        reason: "nft refused".to_string(),
+    });
+    round_trips(
+        &response,
+        json!({"type": "connect", "data": {"type": "killswitch_failed", "reason": "nft refused"}}),
     );
 }
 
@@ -282,7 +293,8 @@ fn status_carries_the_pix_price() {
     let json = json!({"run_mode": {"type": "not_running"}, "destinations": [], "target": null,
         "connection": {"type": "disconnected"}, "disconnecting": [], "probes": [], "pix_chunk_bytes": null,
         "pix_price_per_byte": "9", "recent": [], "mode": {"type": "normal"},
-        "bootstrap_available": false, "other_vpns": ["tailscale0"]});
+        "bootstrap_available": false, "other_vpns": ["tailscale0"],
+        "killswitch": {"policy": {"type": "off"}}});
     let parsed: Status = serde_json::from_value(json.clone()).expect("parse");
     assert_eq!(parsed.pix_price_per_byte, Balance::from_wei(9));
     assert_eq!(serde_json::to_value(&parsed).expect("serialize"), json);
@@ -594,6 +606,16 @@ fn ownership_refusals_are_service_errors() {
 }
 
 #[test]
+fn an_unsaved_killswitch_state_names_its_reason() {
+    round_trips(
+        &ServiceError::StateNotSaved {
+            reason: "disk full".into(),
+        },
+        json!({"type": "state_not_saved", "reason": "disk full"}),
+    );
+}
+
+#[test]
 fn a_failed_spawn_names_its_reason() {
     round_trips(
         &Response::StartClient(StartClientResponse::SpawnFailed {
@@ -728,5 +750,48 @@ fn connect_issue_prints_kind_count_reason_and_cause() {
     assert_eq!(
         issue(ConnectIssueKind::ExitUnreachable, "no route to peer").to_string(),
         "exit unreachable (2x): no route to peer"
+    );
+}
+
+#[test]
+fn the_killswitch_policy_is_a_tagged_state() {
+    round_trips(&Policy::Off, json!({"type": "off"}));
+    round_trips(&Policy::Connected, json!({"type": "connected"}));
+    round_trips(
+        &Policy::Blocked {
+            reason: BlockReason::Reconnecting,
+        },
+        json!({"type": "blocked", "reason": {"type": "reconnecting"}}),
+    );
+    round_trips(
+        &KillswitchStatus {
+            policy: Policy::Blocked {
+                reason: BlockReason::WorkerFailed {
+                    cause: WorkerFailure::DataUnavailable,
+                },
+            },
+        },
+        json!({"policy": {"type": "blocked", "reason": {"type": "worker_failed", "cause": {"type": "data_unavailable"}}}}),
+    );
+}
+
+#[test]
+fn a_worker_failure_is_a_tagged_cause() {
+    round_trips(&WorkerFailure::DataUnavailable, json!({"type": "data_unavailable"}));
+    round_trips(
+        &WorkerFailure::InvalidConfig { exit_code: 78 },
+        json!({"type": "invalid_config", "exit_code": 78}),
+    );
+}
+
+#[test]
+fn a_worker_failure_reads_as_a_plain_sentence() {
+    assert_eq!(
+        WorkerFailure::DataUnavailable.to_string(),
+        "Gnosis VPN cannot access your data, e.g. while your home directory is locked"
+    );
+    assert_eq!(
+        WorkerFailure::InvalidConfig { exit_code: 78 }.to_string(),
+        "Gnosis VPN rejected its configuration (exit code 78)"
     );
 }

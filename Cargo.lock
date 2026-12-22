@@ -4433,6 +4433,7 @@ version = "1.5.2"
 dependencies = [
  "anyhow",
  "async-trait",
+ "backon",
  "cfg-if",
  "clap",
  "exitcode",
@@ -4449,11 +4450,13 @@ dependencies = [
  "semver 1.0.28",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror 2.0.21",
  "tikv-jemallocator",
  "tokio",
  "tokio-util",
  "tracing",
+ "tracing-subscriber",
  "url",
 ]
 

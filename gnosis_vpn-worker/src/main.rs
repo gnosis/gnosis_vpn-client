@@ -3,7 +3,6 @@
 
 use tokio::io::{self, AsyncBufReadExt, AsyncWriteExt, BufReader, BufWriter, WriteHalf};
 use tokio::net::UnixStream as TokioUnixStream;
-use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
@@ -16,6 +15,7 @@ use gnosis_vpn_ipc as ipc;
 use gnosis_vpn_lib::core::{self, Core, startup_issue};
 use gnosis_vpn_lib::event::{CoreToWorker, ResponseFromRoot, RootToWorker, WorkerToCore, WorkerToRoot};
 use gnosis_vpn_lib::hopr::hopr_lib;
+use gnosis_vpn_lib::logging::StartupLog;
 use gnosis_vpn_lib::{command, config, logging, socket, worker_params};
 
 mod cli;
@@ -25,6 +25,16 @@ mod cli;
 #[global_allocator]
 static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
+/// Logs at `$level`, or at debug while a quiet retry has not got past its startup failure points.
+macro_rules! startup_event {
+    ($startup_log:expr, $level:ident, $($arg:tt)+) => {
+        match $startup_log {
+            StartupLog::Full => tracing::$level!($($arg)+),
+            StartupLog::QuietRetry => tracing::debug!($($arg)+),
+        }
+    };
+}
+
 struct State {
     core_task: JoinSet<()>,
     core_cancel: CancellationToken,
@@ -32,6 +42,8 @@ struct State {
     pending_startup: Option<PendingStartup>,
     lookup_sender: mpsc::Sender<NetworkLookup>,
     lookup_receiver: mpsc::Receiver<NetworkLookup>,
+    /// Back to `Full` once the core starts: past that point a failure is new to root.
+    startup_log: StartupLog,
 }
 
 /// Core init waits until Blokli names the network that keys the identity; status answers from here meanwhile.
@@ -52,6 +64,27 @@ enum NetworkLookup {
     Found(Box<worker_params::WorkerParams>),
 }
 
+/// The worker-core channels: the loop keeps its ends, `start_core` hands the core's on.
+struct CoreLink {
+    to_core: mpsc::Sender<WorkerToCore>,
+    core_inbox: Option<mpsc::Receiver<WorkerToCore>>,
+    core_outbox: mpsc::Sender<CoreToWorker>,
+    from_core: mpsc::Receiver<CoreToWorker>,
+}
+
+impl CoreLink {
+    fn new() -> Self {
+        let (to_core, core_inbox) = mpsc::channel(32);
+        let (core_outbox, from_core) = mpsc::channel(32);
+        Self {
+            to_core,
+            core_inbox: Some(core_inbox),
+            core_outbox,
+            from_core,
+        }
+    }
+}
+
 enum IncomingResolution {
     ResponseToCore(Box<ResponseFromRoot>),
     RoundtripViaCore(Box<(command::WorkerCommand, u64)>),
@@ -62,51 +95,9 @@ enum IncomingResolution {
     SustainLoop,
 }
 
-async fn signal_swallower() -> Result<CancellationToken, exitcode::ExitCode> {
-    let mut sigint = signal(SignalKind::interrupt()).map_err(|e| {
-        tracing::error!(error = ?e, "error setting up SIGINT handler");
-        exitcode::IOERR
-    })?;
-    let mut sigterm = signal(SignalKind::terminate()).map_err(|e| {
-        tracing::error!(error = ?e, "error setting up SIGTERM handler");
-        exitcode::IOERR
-    })?;
-    let mut sighup = signal(SignalKind::hangup()).map_err(|e| {
-        tracing::error!(error = ?e, "error setting up SIGHUP handler");
-        exitcode::IOERR
-    })?;
-
-    let cancel = CancellationToken::new();
-    let owned_cancel = cancel.clone();
-    tokio::spawn(async move {
-        loop {
-            tokio::select! {
-                Some(_) = sigint.recv() => {
-                    tracing::debug!("swallowed SIGINT");
-                },
-                Some(_) = sigterm.recv() => {
-                    tracing::debug!("swallowed SIGTERM");
-                },
-                Some(_) = sighup.recv() => {
-                    tracing::debug!("swallowed SIGHUP");
-                }
-                _ = cancel.cancelled() => {
-                    tracing::debug!("signal swallower received cancellation");
-                    break;
-                }
-                else => {
-                    tracing::warn!("signal swallower streams closed");
-                    break;
-                }
-            }
-        }
-    });
-    tracing::info!("signal handlers set up");
-    Ok(owned_cancel)
-}
-
 async fn incoming_socket(
     child_socket: UnixStream,
+    startup_log: StartupLog,
 ) -> Result<
     (
         CancellationToken,
@@ -170,7 +161,7 @@ async fn incoming_socket(
             }
         }
     });
-    tracing::info!("socket reader set up");
+    startup_event!(startup_log, info, "socket reader set up");
     Ok((owned_cancel, receiver, writer_half))
 }
 
@@ -190,7 +181,7 @@ const TUN_FD_SOCKET_TIMEOUT: Duration = Duration::from_secs(10);
 /// received socket stays in blocking mode on purpose: the runner receives TUN
 /// device fds from a `spawn_blocking` task, and the underlying `recvmsg` is a
 /// blocking call.
-fn setup_tun_fd_socket(control_socket: &UnixStream) -> Result<(), exitcode::ExitCode> {
+fn setup_tun_fd_socket(control_socket: &UnixStream, startup_log: StartupLog) -> Result<(), exitcode::ExitCode> {
     control_socket
         .set_read_timeout(Some(TUN_FD_SOCKET_TIMEOUT))
         .map_err(|err| {
@@ -207,21 +198,21 @@ fn setup_tun_fd_socket(control_socket: &UnixStream) -> Result<(), exitcode::Exit
     })?;
     let tun_fd_socket = tun_fd_socket?;
     socket::worker::set_tun_fd_socket(UnixStream::from(tun_fd_socket));
-    tracing::info!("TUN fd passing socket set up");
+    startup_event!(startup_log, info, "TUN fd passing socket set up");
     Ok(())
 }
 
 async fn daemon(args: cli::Cli) -> Result<(), exitcode::ExitCode> {
-    // Set up logging
-    setup_logging(args.log_file.as_deref());
-    tracing::info!(
+    let startup_log = args.startup_log;
+    setup_logging(args.log_file.as_deref(), startup_log);
+    startup_event!(
+        startup_log,
+        info,
         version = env!("CARGO_PKG_VERSION"),
         "starting {}",
         env!("CARGO_PKG_NAME")
     );
-
-    // set up signal swallower
-    let cancel_signal_swallower = signal_swallower().await?;
+    // No signal handlers: root stops the worker over the socket, and service stop signals reach root only.
 
     // claim the control socket root passed as stdin
     let control_socket = socket::worker::claim_stdin_socket().map_err(|err| {
@@ -231,21 +222,24 @@ async fn daemon(args: cli::Cli) -> Result<(), exitcode::ExitCode> {
 
     // receive the dedicated TUN-fd passing socket sent by root ahead of any
     // JSON traffic; must happen before the control socket is handed to tokio
-    setup_tun_fd_socket(&control_socket)?;
+    setup_tun_fd_socket(&control_socket, startup_log)?;
 
     // setup socket communication with root process
-    let (cancel_socket_reader, socket_receiver, writer_half) = incoming_socket(control_socket).await?;
+    let (cancel_socket_reader, socket_receiver, writer_half) = incoming_socket(control_socket, startup_log).await?;
     let writer = BufWriter::new(writer_half);
 
     // enter main loop
-    let mut state = State::new(writer);
-    let res = state.daemon_loop(socket_receiver).await;
+    let mut state = State::new(writer, startup_log);
+    let res = state.daemon_loop(socket_receiver, CoreLink::new()).await;
 
     // cancel running tasks and run teardown logic
     state.teardown().await;
-    cancel_signal_swallower.cancel();
     cancel_socket_reader.cancel();
 
+    match res {
+        Ok(()) | Err(exitcode::OK) => {}
+        Err(code) => startup_event!(state.startup_log, warn, exit_code = code, "abnormal exit"),
+    }
     res
 }
 
@@ -292,20 +286,27 @@ async fn main_inner() {
     match daemon(args).await {
         Ok(_) => (),
         Err(exitcode::OK) => (),
-        Err(code) => {
-            tracing::warn!(exit_code = code, "abnormal exit");
-            process::exit(code);
-        }
+        Err(code) => process::exit(code),
     }
 }
 
-/// Root passes `<logs>/worker.log`; an unwritable log dir degrades to stdout, which root relays.
-fn setup_logging(log_file: Option<&std::path::Path>) {
+/// Root passes `<logs>/worker.log`; an unwritable log dir degrades to the inherited stdout.
+fn setup_logging(log_file: Option<&std::path::Path>, startup_log: StartupLog) {
     let Some(log_path) = log_file else {
         logging::setup_stdout();
         return;
     };
-    logging::setup_file_or_stdout(log_path, logging::make_rolling_fmt_layer(log_path));
+    let layer = logging::make_rolling_fmt_layer(log_path);
+    match (layer, startup_log) {
+        // The first attempt already printed the fallback notice.
+        (Err(error), StartupLog::QuietRetry) => {
+            logging::setup_stdout();
+            tracing::debug!(%error, log_file = %log_path.display(), "log file not writable, logging to stdout only");
+        }
+        (layer, _) => {
+            logging::setup_file_or_stdout(log_path, layer);
+        }
+    }
 }
 
 impl PendingStartup {
@@ -344,7 +345,7 @@ impl PendingStartup {
 }
 
 impl State {
-    pub fn new(root_socket_writer: BufWriter<WriteHalf<TokioUnixStream>>) -> Self {
+    pub fn new(root_socket_writer: BufWriter<WriteHalf<TokioUnixStream>>, startup_log: StartupLog) -> Self {
         let (lookup_sender, lookup_receiver) = mpsc::channel(8);
         Self {
             core_task: JoinSet::new(),
@@ -353,6 +354,7 @@ impl State {
             pending_startup: None,
             lookup_sender,
             lookup_receiver,
+            startup_log,
         }
     }
 
@@ -481,7 +483,12 @@ impl State {
                 let Some(pending) = self.pending_startup.take() else {
                     return IncomingResolution::SustainLoop;
                 };
-                tracing::info!(network = worker_params.network(), "blokli network");
+                startup_event!(
+                    self.startup_log,
+                    info,
+                    network = worker_params.network(),
+                    "blokli network"
+                );
                 self.start_core(
                     pending.config,
                     *worker_params,
@@ -504,7 +511,7 @@ impl State {
     ) -> IncomingResolution {
         // The per-network tree must exist before init writes the pass file into it.
         if let Err(err) = worker_params.ensure_dirs() {
-            tracing::error!(error = %err, network = worker_params.network(), "failed to create per-user state directories");
+            startup_event!(self.startup_log, error, error = %err, network = worker_params.network(), "failed to create per-user state directories");
             return IncomingResolution::Shutdown(exitcode::CANTCREAT);
         }
         let (sender, mut core_to_worker_receiver) = mpsc::channel(32);
@@ -534,6 +541,7 @@ impl State {
                         }
                     }
                 });
+                self.startup_log = StartupLog::Full;
                 tracing::info!("core logic initialized and started");
                 IncomingResolution::SustainLoop
             }
@@ -543,7 +551,7 @@ impl State {
             }
             // Identity trouble is an init failure root recovers from; anything else still takes it down.
             (Err(err @ core::Error::HoprParams(_)), _) => {
-                tracing::error!(error = %err, "failed to load or generate the HOPR identity");
+                startup_event!(self.startup_log, error, error = %err, "failed to load or generate the HOPR identity");
                 IncomingResolution::Shutdown(exitcode::CANTCREAT)
             }
             (Err(err), _) => {
@@ -556,11 +564,16 @@ impl State {
     async fn daemon_loop(
         &mut self,
         mut socket_receiver: mpsc::Receiver<RootToWorker>,
+        core_link: CoreLink,
     ) -> Result<(), exitcode::ExitCode> {
-        tracing::info!("entering worker main loop");
-        let (worker_to_core_sender, worker_to_core_receiver) = mpsc::channel::<WorkerToCore>(32);
-        let (core_to_worker_sender, mut core_to_worker_receiver) = mpsc::channel::<CoreToWorker>(32);
-        let mut worker_to_core_receiver_wrapper = Some(worker_to_core_receiver);
+        startup_event!(self.startup_log, info, "entering worker main loop");
+        let CoreLink {
+            to_core: worker_to_core_sender,
+            core_inbox: mut worker_to_core_receiver_wrapper,
+            core_outbox: core_to_worker_sender,
+            from_core: mut core_to_worker_receiver,
+        } = core_link;
+        let mut core_replies = tokio::task::JoinSet::new();
         loop {
             tokio::select! {
                 Some(lookup) = self.lookup_receiver.recv() => {
@@ -582,22 +595,8 @@ impl State {
                         let (cmd, id) = *roundtrip;
                         let (resp_sender, resp_recv) = oneshot::channel();
                         let _ = worker_to_core_sender.send(WorkerToCore::WorkerCommand { cmd, resp: resp_sender }).await;
-                        let res_recv = resp_recv.await;
-                        match res_recv {
-                            Ok(resp) => {
-                                send_to_root(
-                                    Box::new(WorkerToRoot::Response {
-                                        id,
-                                        resp: Box::new(resp),
-                                    }),
-                                    &mut self.root_socket_writer,
-                                )
-                                .await?;
-                            }
-                            Err(err) => {
-                                tracing::warn!(error = ?err, "core-to-worker receiver unexpectedly closed while awaiting response for command from root");
-                            }
-                        }
+                        // A connect replies only after a round trip to root, which this loop must keep serving.
+                        core_replies.spawn(async move { (id, resp_recv.await) });
                     }
                     IncomingResolution::ToRoot(msg) => send_to_root(msg, &mut self.root_socket_writer).await?,
                     IncomingResolution::Shutdown(code) => {
@@ -612,6 +611,18 @@ impl State {
                     }
                     IncomingResolution::SustainLoop => {}
                     }
+                }
+                Some(joined) = core_replies.join_next() => {
+                    let Ok((id, reply)) = joined else {
+                        tracing::error!("core reply task failed");
+                        continue;
+                    };
+                    let Ok(resp) = reply else {
+                        tracing::warn!(id, "core dropped the response for a command from root");
+                        continue;
+                    };
+                    let response = WorkerToRoot::Response { id, resp: Box::new(resp) };
+                    send_to_root(Box::new(response), &mut self.root_socket_writer).await?;
                 }
                 Some(event) = core_to_worker_receiver.recv() => match event {
                     CoreToWorker::RequestToRoot(req) => {
@@ -643,6 +654,8 @@ impl State {
 #[cfg(test)]
 mod tests {
     use std::io::Write;
+
+    use gnosis_vpn_lib::event::RequestToRoot;
 
     use super::*;
 
@@ -685,7 +698,7 @@ mod tests {
     async fn disconnect_before_core_init_drops_the_target_and_the_pin() {
         let (root_end, _worker_end) = TokioUnixStream::pair().expect("socket pair");
         let (_, writer) = io::split(root_end);
-        let mut state = State::new(BufWriter::new(writer));
+        let mut state = State::new(BufWriter::new(writer), StartupLog::Full);
         let mut startup = pending(None);
         startup.target_dest_id = Some("exit-1".to_string());
         startup.spawn_params = worker_params::SpawnParams::new(
@@ -726,6 +739,82 @@ mod tests {
         ));
     }
 
+    fn lockdown_request(request_id: u64) -> CoreToWorker {
+        CoreToWorker::RequestToRoot(RequestToRoot::KillswitchLockdown {
+            request_id,
+            peer_ips: Vec::new(),
+            peer_hosts: Default::default(),
+            blokli_ip: std::net::Ipv4Addr::LOCALHOST,
+            tunnel: gnosis_vpn_lib::killswitch::TunnelAccess::Closed,
+        })
+    }
+
+    // The core replies to a connect only after root applied the block, through this same loop.
+    #[tokio::test]
+    async fn a_connect_waiting_for_root_keeps_the_loop_serving_root() {
+        let (worker_end, root_end) = TokioUnixStream::pair().expect("socket pair");
+        let (_, writer) = io::split(worker_end);
+        let mut from_worker = BufReader::new(root_end).lines();
+        let mut state = State::new(BufWriter::new(writer), StartupLog::Full);
+        let mut core_link = CoreLink::new();
+        let mut core_inbox = core_link.core_inbox.take().expect("core inbox");
+        let core_outbox = core_link.core_outbox.clone();
+        let (to_worker, socket_receiver) = mpsc::channel(8);
+
+        let core = async {
+            let Some(WorkerToCore::WorkerCommand { resp, .. }) = core_inbox.recv().await else {
+                panic!("the connect reaches the core");
+            };
+            core_outbox.send(lockdown_request(3)).await.expect("worker listens");
+            let root_answer = core_inbox.recv().await;
+            assert!(
+                matches!(
+                    root_answer,
+                    Some(WorkerToCore::ResponseFromRoot(ResponseFromRoot::KillswitchLockdown {
+                        request_id: 3,
+                        res: Ok(())
+                    }))
+                ),
+                "{root_answer:?}"
+            );
+            let reply = ipc::ConnectResponse::DestinationNotFound;
+            resp.send(ipc::Response::Connect(reply))
+                .expect("worker awaits the reply");
+        };
+        let root = async {
+            let cmd = command::WorkerCommand::Connect {
+                destination: "exit".into(),
+            };
+            let connect = RootToWorker::WorkerCommand { cmd, id: 7 };
+            to_worker.send(connect).await.expect("worker listens");
+            let line = from_worker.next_line().await.expect("readable").expect("a line");
+            let request = serde_json::from_str::<WorkerToRoot>(&line).expect("valid message");
+            assert!(
+                matches!(
+                    request,
+                    WorkerToRoot::RequestToRoot(RequestToRoot::KillswitchLockdown { request_id: 3, .. })
+                ),
+                "{request:?}"
+            );
+            let res = Ok(());
+            let applied = RootToWorker::ResponseFromRoot(ResponseFromRoot::KillswitchLockdown { request_id: 3, res });
+            to_worker.send(applied).await.expect("worker listens");
+            let line = from_worker.next_line().await.expect("readable").expect("a line");
+            let reply = serde_json::from_str::<WorkerToRoot>(&line).expect("valid message");
+            assert!(matches!(reply, WorkerToRoot::Response { id: 7, .. }), "{reply:?}");
+        };
+        let round_trip = async {
+            tokio::select! {
+                res = state.daemon_loop(socket_receiver, core_link) => panic!("the loop ended early: {res:?}"),
+                _ = async { tokio::join!(core, root) } => {}
+            }
+        };
+
+        tokio::time::timeout(Duration::from_secs(5), round_trip)
+            .await
+            .expect("the loop stopped serving root while the connect waited");
+    }
+
     #[test]
     fn tun_fd_socket_timeout_is_cleared_when_receiving_the_fd_fails() {
         let (mut root_socket, worker_socket) = UnixStream::pair().unwrap();
@@ -735,7 +824,7 @@ mod tests {
         root_socket.write_all(&[0]).unwrap();
         drop(root_socket);
 
-        assert!(setup_tun_fd_socket(&worker_socket).is_err());
+        assert!(setup_tun_fd_socket(&worker_socket, StartupLog::Full).is_err());
         assert_eq!(worker_socket.read_timeout().unwrap(), None);
     }
 }

@@ -13,7 +13,7 @@ use crate::values::{
 };
 
 /// Bumped on every incompatible wire change; the service refuses requests of any other version.
-pub const PROTOCOL_VERSION: u32 = 11;
+pub const PROTOCOL_VERSION: u32 = 12;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Envelope {
@@ -96,6 +96,9 @@ pub enum ServiceError {
     /// Root runs the service, it never owns a worker.
     #[error("run `start-client` as a regular user - root cannot own the worker client")]
     RootCannotOwnWorker,
+    /// Root could not write its killswitch state, so a restart may not resume what was asked.
+    #[error("the killswitch state could not be saved: {reason}")]
+    StateNotSaved { reason: String },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -151,6 +154,56 @@ pub struct Status {
     pub bootstrap_available: bool,
     /// Another VPN's up tunnels, checked only before a first connect; Connect is refused while any is listed.
     pub other_vpns: Vec<String>,
+    /// Root is its only writer; a worker's own value is overwritten.
+    pub killswitch: KillswitchStatus,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KillswitchStatus {
+    pub policy: Policy,
+}
+
+/// The firewall policy root holds.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Policy {
+    #[default]
+    Off,
+    /// Nothing but the worker gets out.
+    Blocked {
+        reason: BlockReason,
+    },
+    /// The tunnel is being built; only its gateway passes.
+    Connecting,
+    Connected,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum BlockReason {
+    Lockdown,
+    /// A connect is still in force while no worker serves it yet.
+    Reconnecting,
+    /// The worker cannot run for its owner; only Disconnect or a StartClient retry helps.
+    WorkerFailed {
+        cause: WorkerFailure,
+    },
+    /// Root's persisted killswitch state cannot be trusted; Disconnect lifts and rewrites it.
+    StateUnreadable,
+}
+
+/// Why the worker cannot run; respawns fail the same way until the cause is fixed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum WorkerFailure {
+    /// The user's data cannot be read or written, e.g. a locked encrypted home.
+    DataUnavailable,
+    /// The identity or its file permissions failed the worker's check.
+    IdentityRejected,
+    /// The worker refused its configuration or arguments.
+    InvalidConfig { exit_code: i32 },
+    /// Root could not start the worker process.
+    StartFailed,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -756,6 +809,10 @@ pub enum ConnectResponse {
     /// Our killswitch would cut these tunnels, so the first connect waits until they are down.
     OtherVpnActive {
         interfaces: Vec<String>,
+    },
+    /// Root could not apply the block, so the connect was not accepted.
+    KillswitchFailed {
+        reason: String,
     },
 }
 

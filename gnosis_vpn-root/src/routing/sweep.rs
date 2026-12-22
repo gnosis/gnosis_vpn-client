@@ -13,14 +13,16 @@
 //! interface, DNS mechanism, blackhole status, and bypass routes in a small state
 //! file which clean teardown deletes; if the file is still present at the next
 //! daemon start, the recorded side effects are removed best-effort. The killswitch
-//! is reset unconditionally by name at every start, since its default-drop lockdown
-//! would otherwise leave the host with no connectivity after a crash.
+//! is reset by name at start unless root keeps it (docs/killswitch-policy.md).
 
 use serde::{Deserialize, Serialize};
 
 use std::path::PathBuf;
 
-use gnosis_vpn_lib::{dirs, killswitch};
+use gnosis_vpn_lib::dirs;
+use gnosis_vpn_lib::killswitch::{self, PfWasEnabled};
+
+use crate::routing_actor::ExitFirewall;
 
 use super::{dns, ipv6_blackhole};
 
@@ -48,7 +50,7 @@ pub struct TeardownState {
     pub killswitch_active: bool,
     /// Whether PF was enabled before the macOS killswitch first changed it.
     #[serde(default)]
-    pub pf_was_enabled: Option<bool>,
+    pub pf_was_enabled: Option<PfWasEnabled>,
 }
 
 impl TeardownState {
@@ -73,7 +75,7 @@ pub fn record(state: &TeardownState) {
 
 /// Persist killswitch recovery without overwriting routing recovery owned by the
 /// static router.
-pub fn record_killswitch(pf_was_enabled: Option<bool>) {
+pub fn record_killswitch(pf_was_enabled: Option<PfWasEnabled>) {
     record_killswitch_at(&candidate_paths(), pf_was_enabled);
 }
 
@@ -87,20 +89,24 @@ pub fn clear_killswitch() {
 /// once its last fd closes (root's and the worker's dup, the worker exiting on
 /// control-socket EOF); only the interface-independent side effects - the IPv6
 /// blackhole routes, the DNS diversion, the WAN-scoped bypass routes, and the
-/// killswitch - survive and are removed here, best-effort.
-pub async fn startup_sweep() {
+/// killswitch - survive and are removed here, best-effort. Returns the recorded
+/// firewall recovery state when the killswitch is kept.
+pub async fn startup_sweep(leftover_killswitch: ExitFirewall) -> Option<PfWasEnabled> {
     let paths = candidate_paths();
     let mut state = load_leftover_at(&paths).unwrap_or_default();
-    // The killswitch default-drop firewall survives an unclean exit independently of
-    // the state file (and can outlive a lost state file), so reset it unconditionally
-    // by name first - otherwise a crashed root leaves the host firewalled off with no
-    // connectivity until the next successful connect.
-    if reset_leftover_killswitch(state.pf_was_enabled) {
-        state.killswitch_active = false;
-        state.pf_was_enabled = None;
-    } else {
-        state.killswitch_active = true;
-    }
+    let kept_recovery_state = match leftover_killswitch {
+        ExitFirewall::Keep => state.pf_was_enabled,
+        // Reset by name: it can outlive a lost state file.
+        ExitFirewall::Reset => {
+            if reset_leftover_killswitch(state.pf_was_enabled) {
+                state.killswitch_active = false;
+                state.pf_was_enabled = None;
+            } else {
+                state.killswitch_active = true;
+            }
+            None
+        }
+    };
 
     // The /etc backup outlives the state file and a reboot, so it is swept by its own presence.
     #[cfg(target_os = "linux")]
@@ -108,7 +114,7 @@ pub async fn startup_sweep() {
 
     if state.is_empty() {
         clear_at(&paths);
-        return;
+        return kept_recovery_state;
     }
     tracing::info!(
         interface = ?state.interface_name,
@@ -134,11 +140,12 @@ pub async fn startup_sweep() {
         record_at(&paths, &state);
     }
     tracing::info!("crash-recovery sweep complete");
+    kept_recovery_state
 }
 
 /// Reset the killswitch firewall by its fixed anchor/table name. Idempotent and safe
-/// to call when nothing is installed, so it runs unconditionally at every start.
-fn reset_leftover_killswitch(pf_was_enabled: Option<bool>) -> bool {
+/// to call when nothing is installed.
+fn reset_leftover_killswitch(pf_was_enabled: Option<PfWasEnabled>) -> bool {
     match killswitch::Firewall::new() {
         Ok(mut firewall) => {
             if let Err(e) = firewall.reset_policy_with_state(pf_was_enabled) {
@@ -254,7 +261,7 @@ fn clear_routing_at(paths: &[PathBuf]) {
     });
 }
 
-fn record_killswitch_at(paths: &[PathBuf], pf_was_enabled: Option<bool>) {
+fn record_killswitch_at(paths: &[PathBuf], pf_was_enabled: Option<PfWasEnabled>) {
     mutate_at(paths, |state| {
         state.killswitch_active = true;
         state.pf_was_enabled = pf_was_enabled;
@@ -340,7 +347,7 @@ mod tests {
             blackholes_added: true,
             bypass_routes: vec![("35.213.7.172".to_string(), "en0".to_string())],
             killswitch_active: true,
-            pf_was_enabled: Some(false),
+            pf_was_enabled: Some(PfWasEnabled(false)),
         }
     }
 
@@ -507,14 +514,14 @@ mod tests {
         let state = sample_state();
         record_at(&paths, &state);
 
-        record_killswitch_at(&paths, Some(true));
+        record_killswitch_at(&paths, Some(PfWasEnabled(true)));
 
         let merged = load_leftover_at(&paths).expect("merged recovery state");
         assert_eq!(merged.interface_name, state.interface_name);
         assert_eq!(merged.dns_mechanism_applied, state.dns_mechanism_applied);
         assert_eq!(merged.bypass_routes, state.bypass_routes);
         assert!(merged.killswitch_active);
-        assert_eq!(merged.pf_was_enabled, Some(true));
+        assert_eq!(merged.pf_was_enabled, Some(PfWasEnabled(true)));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -532,7 +539,7 @@ mod tests {
         assert!(!remaining.blackholes_added);
         assert!(remaining.bypass_routes.is_empty());
         assert!(remaining.killswitch_active);
-        assert_eq!(remaining.pf_was_enabled, Some(false));
+        assert_eq!(remaining.pf_was_enabled, Some(PfWasEnabled(false)));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

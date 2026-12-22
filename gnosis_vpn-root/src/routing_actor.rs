@@ -18,7 +18,7 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::os::fd::OwnedFd;
 use std::time::{Duration, Instant};
 
-use gnosis_vpn_lib::killswitch::{Firewall, TunnelAccess};
+use gnosis_vpn_lib::killswitch::{Firewall, PfWasEnabled, TunnelAccess};
 use gnosis_vpn_lib::shell_command_ext::Logs;
 use gnosis_vpn_lib::wireguard;
 use tokio::sync::{mpsc, oneshot};
@@ -57,6 +57,17 @@ pub enum Msg {
     UpdatePeerIps {
         peer_ips: Vec<Ipv4Addr>,
     },
+    /// Tear down routing and stop; the firewall stays up when root keeps the block.
+    Stop {
+        firewall: ExitFirewall,
+    },
+}
+
+/// A killswitch that outlives a root: kept for the next one, or reset by name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExitFirewall {
+    Keep,
+    Reset,
 }
 
 /// Returned by `Actor::handle` to tell `run` whether to start or stop the device monitor.
@@ -120,9 +131,14 @@ fn can_reuse(last_setup: Option<&SetupRequest>, request: &SetupRequest, wan_chan
 }
 
 impl Actor {
-    fn new() -> Result<Self, String> {
+    fn new(kept_recovery_state: Option<PfWasEnabled>, leftover: ExitFirewall) -> Result<Self, String> {
+        let mut firewall = Firewall::new().map_err(|e| e.to_string())?;
+        firewall.adopt_recovery_state(kept_recovery_state);
+        if leftover == ExitFirewall::Keep {
+            firewall.adopt_kept_policy();
+        }
         Ok(Actor {
-            firewall: Firewall::new().map_err(|e| e.to_string())?,
+            firewall,
             router: None,
             applied_policy: None,
             peer_ip_last_seen: std::collections::HashMap::new(),
@@ -185,6 +201,8 @@ impl Actor {
                 self.update_peer_ips(peer_ips).await;
                 None
             }
+            // `run` intercepts it.
+            Msg::Stop { .. } => None,
         }
     }
 
@@ -452,8 +470,12 @@ impl Actor {
         }
     }
 
-    async fn teardown(&mut self) {
+    async fn teardown(&mut self, firewall: ExitFirewall) {
         self.teardown_routing().await;
+        if firewall == ExitFirewall::Keep {
+            tracing::info!("keeping the killswitch past this root");
+            return;
+        }
         if let Err(error) = self.firewall.reset_policy() {
             tracing::warn!(?error, "failed to reset killswitch policy on shutdown");
         } else {
@@ -465,8 +487,10 @@ impl Actor {
 pub fn start(
     cancel: CancellationToken,
     reconnect_tx: mpsc::Sender<()>,
+    kept_recovery_state: Option<PfWasEnabled>,
+    leftover: ExitFirewall,
 ) -> Result<(mpsc::Sender<Msg>, tokio::task::JoinHandle<()>), String> {
-    let actor = Actor::new()?;
+    let actor = Actor::new(kept_recovery_state, leftover)?;
     let (sender, receiver) = mpsc::channel(32);
     let handle = tokio::spawn(run(actor, receiver, cancel, reconnect_tx));
     Ok((sender, handle))
@@ -474,12 +498,22 @@ pub fn start(
 
 async fn run(
     mut actor: Actor,
-    mut receiver: mpsc::Receiver<Msg>,
+    receiver: mpsc::Receiver<Msg>,
     cancel: CancellationToken,
     reconnect_tx: mpsc::Sender<()>,
 ) {
     tracing::info!("routing actor started");
+    let exit_firewall = serve(&mut actor, receiver, cancel, reconnect_tx).await;
+    actor.teardown(exit_firewall).await;
+}
 
+/// Runs until root stops it; the outcome is the firewall root asked for.
+async fn serve(
+    actor: &mut Actor,
+    mut receiver: mpsc::Receiver<Msg>,
+    cancel: CancellationToken,
+    reconnect_tx: mpsc::Sender<()>,
+) -> ExitFirewall {
     let (network_tx, mut network_rx) = mpsc::unbounded_channel::<NetworkEvent>();
     let mut monitor_cancel: Option<CancellationToken> = None;
 
@@ -489,15 +523,20 @@ async fn run(
     let mut debounce_started: Option<time::Instant> = None;
     let mut removed_link: Option<String> = None;
     let mut burst_affects_firewall = false;
+    // Without a Stop root ended unexpectedly; lifting needs positive evidence.
+    let mut exit_firewall = ExitFirewall::Keep;
 
     loop {
         tokio::select! {
-            _ = cancel.cancelled() => {
-                tracing::info!("routing actor stopping");
-                break;
-            }
+            // Root sends Stop right before it cancels; a queued Stop must decide the exit firewall.
+            biased;
             msg = receiver.recv() => {
                 match msg {
+                    Some(Msg::Stop { firewall }) => {
+                        tracing::info!(?firewall, "routing actor stopping");
+                        exit_firewall = firewall;
+                        break;
+                    }
                     Some(msg) => {
                         match actor.handle(msg).await {
                             Some(MonitorAction::Start) => {
@@ -529,6 +568,10 @@ async fn run(
                         break;
                     }
                 }
+            }
+            _ = cancel.cancelled() => {
+                tracing::info!("routing actor stopping");
+                break;
             }
             event = network_rx.recv() => {
                 if let Some(event) = event {
@@ -565,7 +608,7 @@ async fn run(
     if let Some(c) = monitor_cancel.take() {
         c.cancel();
     }
-    actor.teardown().await;
+    exit_firewall
 }
 
 fn log_network_event(event: &NetworkEvent) {
@@ -635,6 +678,30 @@ mod tests {
         assert!(!can_reuse(Some(&live), &request("10.128.0.9/32"), false));
         assert!(!can_reuse(Some(&live), &request("10.128.0.5/32"), true));
         assert!(!can_reuse(None, &request("10.128.0.5/32"), false));
+    }
+
+    // Root sends Stop and cancels right after; the Stop must win every time.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_queued_stop_decides_the_exit_firewall_even_when_cancelled() {
+        for _ in 0..64 {
+            let mut actor = Actor::new(None, ExitFirewall::Reset).expect("actor");
+            let (sender, receiver) = mpsc::channel(1);
+            let (reconnect_tx, _reconnect_rx) = mpsc::channel(1);
+            let cancel = CancellationToken::new();
+            sender
+                .send(Msg::Stop {
+                    firewall: ExitFirewall::Reset,
+                })
+                .await
+                .expect("send");
+            cancel.cancel();
+
+            assert_eq!(
+                serve(&mut actor, receiver, cancel, reconnect_tx).await,
+                ExitFirewall::Reset
+            );
+        }
     }
 
     #[test]

@@ -1,0 +1,944 @@
+//! Killswitch crash survival (docs/killswitch-policy.md): persisted state, stop classification, startup and worker exits.
+
+use backon::{BackoffBuilder, ExponentialBackoff, ExponentialBuilder};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+use tokio::process::Command;
+
+use std::io::Write;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::process::ExitStatusExt;
+use std::path::{Path, PathBuf};
+use std::process::ExitStatus;
+use std::time::Duration;
+
+use gnosis_vpn_ipc as ipc;
+use gnosis_vpn_lib::logging::StartupLog;
+
+use crate::Shutdown;
+
+#[cfg(target_os = "linux")]
+const STATE_DIR: &str = "/var/lib/gnosisvpn";
+#[cfg(target_os = "macos")]
+const STATE_DIR: &str = "/var/db/gnosisvpn";
+
+const STATE_FILE: &str = "killswitch.json";
+// The installer writes these by name; keep them in step with its package scripts.
+const UPGRADE_MARKER: &str = "upgrade-pending";
+const UNINSTALL_MARKER: &str = "uninstall-pending";
+
+const SYSTEM_STATE_TIMEOUT: Duration = Duration::from_secs(2);
+
+pub const RESPAWN_MAX_DELAY: Duration = Duration::from_secs(30);
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistedKillswitch {
+    /// Some from an accepted connect until a lifting event.
+    pub secured: Option<Secured>,
+    pub settings: KillswitchSettings,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Secured {
+    pub owner_uid: u32,
+    pub target: ipc::DestinationId,
+    /// A target only exists in the mode its worker runs.
+    pub mode: ipc::Mode,
+    /// The owner's last StartClient duration; a resumed worker idles out after it like before.
+    pub keepalive: Duration,
+}
+
+/// User settings that shape the block; persisted with the secured target.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KillswitchSettings {
+    pub lockdown: bool,
+    pub lan_lockdown: bool,
+}
+
+#[derive(Debug, Error)]
+pub enum StateError {
+    #[error("cannot read {path}: {source}")]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("cannot write {path}: {source}")]
+    Write {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("cannot parse {path}: {source}")]
+    Parse {
+        path: PathBuf,
+        #[source]
+        source: serde_json::Error,
+    },
+    #[error("{path} is not owner-only in an owner-only dir")]
+    Untrusted { path: PathBuf },
+}
+
+pub fn state_dir() -> PathBuf {
+    PathBuf::from(STATE_DIR)
+}
+
+/// Survives power loss: temp file, fsync, rename, fsync of the dir.
+pub fn store_at(dir: &Path, state: &PersistedKillswitch) -> Result<(), StateError> {
+    let path = dir.join(STATE_FILE);
+    let io_error = |source| StateError::Write {
+        path: path.clone(),
+        source,
+    };
+    let payload = serde_json::to_vec(state).map_err(|source| StateError::Parse {
+        path: path.clone(),
+        source,
+    })?;
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+        .map_err(io_error)?;
+    let temporary = dir.join(format!(".{STATE_FILE}.{}.tmp", std::process::id()));
+    // Unlinks a leftover or a planted link itself, never its target; a fresh file is then never followed.
+    let _ = std::fs::remove_file(&temporary);
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .mode(0o600)
+        .open(&temporary)
+        .map_err(io_error)?;
+    file.set_permissions(std::fs::Permissions::from_mode(0o600))
+        .map_err(io_error)?;
+    file.write_all(&payload).map_err(io_error)?;
+    file.sync_all().map_err(io_error)?;
+    std::fs::rename(&temporary, &path).map_err(io_error)?;
+    std::fs::File::open(dir)
+        .and_then(|dir| dir.sync_all())
+        .map_err(io_error)
+}
+
+/// Only a file this process's user owns, mode 0600, in a dir no one else can write is trusted.
+pub fn load_at(dir: &Path) -> Result<Option<PersistedKillswitch>, StateError> {
+    let path = dir.join(STATE_FILE);
+    let file_meta = match std::fs::symlink_metadata(&path) {
+        Ok(meta) => meta,
+        Err(source) if source.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(source) => return Err(StateError::Io { path, source }),
+    };
+    let dir_meta = std::fs::symlink_metadata(dir).map_err(|source| StateError::Io {
+        path: dir.to_path_buf(),
+        source,
+    })?;
+    let euid = rustix::process::geteuid().as_raw();
+    let file_is_private = file_meta.is_file() && file_meta.uid() == euid && file_meta.mode() & 0o777 == 0o600;
+    let dir_is_private = dir_meta.is_dir() && dir_meta.uid() == euid && dir_meta.mode() & 0o022 == 0;
+    if !file_is_private || !dir_is_private {
+        return Err(StateError::Untrusted { path });
+    }
+    let bytes = std::fs::read(&path).map_err(|source| StateError::Io {
+        path: path.clone(),
+        source,
+    })?;
+    serde_json::from_slice(&bytes)
+        .map(Some)
+        .map_err(|source| StateError::Parse { path, source })
+}
+
+/// Installer markers present at SIGTERM.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Markers {
+    pub upgrade: bool,
+    pub uninstall: bool,
+}
+
+pub fn read_markers_at(dir: &Path) -> Markers {
+    Markers {
+        upgrade: dir.join(UPGRADE_MARKER).exists(),
+        uninstall: dir.join(UNINSTALL_MARKER).exists(),
+    }
+}
+
+/// A stale marker must never turn a later stop into a keep or a reboot into a lift.
+pub fn consume_markers_at(dir: &Path) {
+    for name in [UPGRADE_MARKER, UNINSTALL_MARKER] {
+        let path = dir.join(name);
+        match std::fs::remove_file(&path) {
+            Ok(()) => tracing::info!(path = %path.display(), "consumed installer marker"),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => tracing::error!(%error, path = %path.display(), "failed to remove installer marker"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StopSignal {
+    /// SIGTERM or SIGINT.
+    Terminate,
+    /// SIGUSR1, systemd's `RestartKillSignal`.
+    Restart,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SystemState {
+    Running,
+    Stopping,
+    /// The lookup failed or gave an unexpected answer.
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StopOutcome {
+    Keep,
+    LiftToOff,
+    LiftToBlocked,
+}
+
+/// Lifting needs positive evidence of a user stop; the uninstall marker overrides everything.
+pub fn stop_outcome(
+    signal: StopSignal,
+    system: SystemState,
+    markers: Markers,
+    persisted: &PersistedKillswitch,
+) -> StopOutcome {
+    if markers.uninstall {
+        return StopOutcome::LiftToOff;
+    }
+    let lockdown = persisted.settings.lockdown;
+    let nothing_to_keep = persisted.secured.is_none() && !lockdown;
+    if nothing_to_keep {
+        return StopOutcome::LiftToOff;
+    }
+    let is_user_stop = signal == StopSignal::Terminate && system == SystemState::Running && !markers.upgrade;
+    if !is_user_stop {
+        return StopOutcome::Keep;
+    }
+    if lockdown {
+        StopOutcome::LiftToBlocked
+    } else {
+        StopOutcome::LiftToOff
+    }
+}
+
+/// Parses `systemctl is-system-running`.
+#[cfg(target_os = "linux")]
+pub fn system_state_from_systemctl(stdout: &str) -> SystemState {
+    match stdout.trim() {
+        // A failed unit leaves the system degraded; a user stop there must still lift.
+        "running" | "degraded" => SystemState::Running,
+        "stopping" => SystemState::Stopping,
+        _ => SystemState::Unknown,
+    }
+}
+
+/// Parses `kern.willshutdown`; None when the sysctl failed.
+#[cfg(target_os = "macos")]
+pub fn system_state_from_willshutdown(value: Option<i32>) -> SystemState {
+    match value {
+        Some(0) => SystemState::Running,
+        Some(1) => SystemState::Stopping,
+        _ => SystemState::Unknown,
+    }
+}
+
+/// Bounded, so a hung lookup reads as unknown and keeps the block.
+pub async fn query_system_state() -> SystemState {
+    #[cfg(target_os = "linux")]
+    let mut command = Command::new("systemctl");
+    #[cfg(target_os = "linux")]
+    command.arg("is-system-running");
+    #[cfg(target_os = "macos")]
+    let mut command = Command::new("/usr/sbin/sysctl");
+    #[cfg(target_os = "macos")]
+    command.args(["-n", "kern.willshutdown"]);
+    // systemctl exits non-zero for every state but running, so only the output counts.
+    let stdout = match tokio::time::timeout(SYSTEM_STATE_TIMEOUT, command.output()).await {
+        Ok(Ok(output)) => String::from_utf8_lossy(&output.stdout).into_owned(),
+        Ok(Err(error)) => {
+            tracing::warn!(%error, "system state lookup failed");
+            return SystemState::Unknown;
+        }
+        Err(_) => {
+            tracing::warn!("system state lookup timed out");
+            return SystemState::Unknown;
+        }
+    };
+    parse_system_state(&stdout)
+}
+
+#[cfg(target_os = "linux")]
+fn parse_system_state(stdout: &str) -> SystemState {
+    system_state_from_systemctl(stdout)
+}
+
+#[cfg(target_os = "macos")]
+fn parse_system_state(stdout: &str) -> SystemState {
+    system_state_from_willshutdown(stdout.trim().parse().ok())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StartupPlan {
+    /// Nothing to keep: reset leftovers as before.
+    Reset,
+    /// Blocked before anything else; `resume` respawns the owner's worker with its target.
+    Block {
+        reason: ipc::BlockReason,
+        resume: Option<Secured>,
+    },
+}
+
+impl StartupPlan {
+    /// The early-boot unit and root's own start block exactly then, so users who never connected see no boot-time block.
+    pub fn keeps_block(&self) -> bool {
+        matches!(self, StartupPlan::Block { .. })
+    }
+}
+
+pub fn startup_plan(persisted: &Result<Option<PersistedKillswitch>, StateError>) -> StartupPlan {
+    let persisted = match persisted {
+        Ok(Some(persisted)) => persisted,
+        Ok(None) => return StartupPlan::Reset,
+        Err(_) => {
+            return StartupPlan::Block {
+                reason: ipc::BlockReason::StateUnreadable,
+                resume: None,
+            };
+        }
+    };
+    if let Some(secured) = &persisted.secured {
+        return StartupPlan::Block {
+            reason: ipc::BlockReason::Reconnecting,
+            resume: Some(secured.clone()),
+        };
+    }
+    if persisted.settings.lockdown {
+        return StartupPlan::Block {
+            reason: ipc::BlockReason::Lockdown,
+            resume: None,
+        };
+    }
+    StartupPlan::Reset
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorkerExit {
+    Clean,
+    /// A sysexits code a respawn cannot fix.
+    Permanent {
+        cause: ipc::WorkerFailure,
+    },
+    /// Any other exit code or a signal.
+    Crashed,
+}
+
+pub fn classify_worker_exit(status: ExitStatus) -> WorkerExit {
+    if status.success() {
+        return WorkerExit::Clean;
+    }
+    let Some(code) = status.code() else {
+        tracing::debug!(signal = status.signal(), "worker was killed by a signal");
+        return WorkerExit::Crashed;
+    };
+    match permanent_cause(code) {
+        Some(cause) => WorkerExit::Permanent { cause },
+        None => WorkerExit::Crashed,
+    }
+}
+
+/// The worker's sysexits codes for causes a respawn cannot fix.
+fn permanent_cause(code: i32) -> Option<ipc::WorkerFailure> {
+    match code {
+        exitcode::CANTCREAT => Some(ipc::WorkerFailure::DataUnavailable),
+        exitcode::NOPERM => Some(ipc::WorkerFailure::IdentityRejected),
+        exitcode::USAGE | exitcode::CONFIG => Some(ipc::WorkerFailure::InvalidConfig { exit_code: code }),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorkerExitAction {
+    Respawn,
+    RespawnAfterBackoff,
+    /// Owner and target stay; `Status` shows the worker failed.
+    StayBlocked {
+        cause: ipc::WorkerFailure,
+    },
+    Forget,
+    ExitService,
+}
+
+pub fn worker_exit_action(shutdown: Shutdown, exit: WorkerExit, persisted: &PersistedKillswitch) -> WorkerExitAction {
+    let secured = persisted.secured.is_some();
+    match (shutdown, exit) {
+        (Shutdown::None, WorkerExit::Clean) => WorkerExitAction::Respawn,
+        (Shutdown::None, WorkerExit::Crashed) if secured => WorkerExitAction::RespawnAfterBackoff,
+        (Shutdown::None, WorkerExit::Permanent { cause }) if secured => WorkerExitAction::StayBlocked { cause },
+        // A failed per-user init (CANTCREAT) or the owner killing its own worker; neither may take root down for everyone.
+        (Shutdown::None, _) => WorkerExitAction::Forget,
+        (Shutdown::Worker, _) => WorkerExitAction::Forget,
+        (Shutdown::Service, _) => WorkerExitAction::ExitService,
+        (Shutdown::RestartWorker, _) => WorkerExitAction::Respawn,
+    }
+}
+
+/// StartClient retries the worker here; Connect never respawns it.
+pub fn is_worker_failed(policy: &ipc::Policy) -> bool {
+    matches!(
+        policy,
+        ipc::Policy::Blocked {
+            reason: ipc::BlockReason::WorkerFailed { .. }
+        }
+    )
+}
+
+/// The failure stays in Status until the respawned worker arms the killswitch, so repeated StartClient attempts don't flip it.
+pub fn block_on_spawn(policy: &ipc::Policy, secured: bool) -> Option<ipc::BlockReason> {
+    if !secured || is_worker_failed(policy) {
+        return None;
+    }
+    Some(ipc::BlockReason::Reconnecting)
+}
+
+/// Clients repeat StartClient every few seconds while a permanent failure lasts; root already logged it once.
+pub fn startup_log(policy: &ipc::Policy) -> StartupLog {
+    if is_worker_failed(policy) {
+        return StartupLog::QuietRetry;
+    }
+    StartupLog::Full
+}
+
+/// No retry limit: only a permanent exit or the user's Disconnect ends the retries.
+pub fn respawn_backoff() -> ExponentialBackoff {
+    ExponentialBuilder::default()
+        .with_min_delay(Duration::from_secs(1))
+        .with_max_delay(RESPAWN_MAX_DELAY)
+        .without_max_times()
+        .build()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn secured() -> Secured {
+        Secured {
+            owner_uid: 1000,
+            target: ipc::DestinationId::from("exit-a".to_string()),
+            mode: ipc::Mode::Bootstrap,
+            keepalive: Duration::from_secs(14400),
+        }
+    }
+
+    fn connected() -> PersistedKillswitch {
+        PersistedKillswitch {
+            secured: Some(secured()),
+            settings: KillswitchSettings::default(),
+        }
+    }
+
+    fn idle_in_lockdown() -> PersistedKillswitch {
+        PersistedKillswitch {
+            secured: None,
+            settings: KillswitchSettings {
+                lockdown: true,
+                ..KillswitchSettings::default()
+            },
+        }
+    }
+
+    fn connected_in_lockdown() -> PersistedKillswitch {
+        PersistedKillswitch {
+            secured: Some(secured()),
+            ..idle_in_lockdown()
+        }
+    }
+
+    fn no_markers() -> Markers {
+        Markers::default()
+    }
+
+    // Persisted state
+
+    #[test]
+    fn persisted_state_round_trips() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let state = connected_in_lockdown();
+        store_at(dir.path(), &state)?;
+        assert_eq!(load_at(dir.path())?, Some(state));
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_save_says_it_cannot_write() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        // A file where the state dir should be fails even for root.
+        let blocker = dir.path().join("blocker");
+        std::fs::write(&blocker, "x")?;
+        let error = store_at(&blocker.join("state"), &connected()).expect_err("save must fail");
+        assert!(error.to_string().starts_with("cannot write "), "{error}");
+        Ok(())
+    }
+
+    #[test]
+    fn the_keepalive_is_saved_with_the_target() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        store_at(dir.path(), &connected())?;
+        let loaded = load_at(dir.path())?.and_then(|state| state.secured);
+        assert_eq!(
+            loaded.map(|secured| secured.keepalive),
+            Some(Duration::from_secs(14400))
+        );
+        Ok(())
+    }
+
+    // Without the duration a resumed worker could not idle out like before, so the file is unreadable.
+    #[test]
+    fn a_secured_target_without_a_keepalive_is_unreadable() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut state = serde_json::to_value(connected())?;
+        state["secured"]
+            .as_object_mut()
+            .expect("secured object")
+            .remove("keepalive");
+        let path = dir.path().join(STATE_FILE);
+        std::fs::write(&path, serde_json::to_vec(&state)?)?;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+        let loaded = load_at(dir.path());
+        assert!(matches!(loaded, Err(StateError::Parse { .. })), "{loaded:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn persisted_state_is_written_owner_only() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        store_at(dir.path(), &connected())?;
+        let path = dir.path().join(STATE_FILE);
+        assert!(path.exists(), "{} was not written", path.display());
+        assert_eq!(std::fs::metadata(&path)?.permissions().mode() & 0o777, 0o600);
+        Ok(())
+    }
+
+    #[test]
+    fn missing_state_file_reads_as_nothing_persisted() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        assert_eq!(load_at(dir.path())?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn group_readable_state_file_is_untrusted() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join(STATE_FILE);
+        std::fs::write(&path, serde_json::to_vec(&connected())?)?;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))?;
+        let loaded = load_at(dir.path());
+        assert!(matches!(loaded, Err(StateError::Untrusted { .. })), "{loaded:?}");
+        Ok(())
+    }
+
+    // Files from other client versions may carry settings this one dropped.
+    #[test]
+    fn unknown_settings_keys_are_ignored() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join(STATE_FILE);
+        std::fs::write(
+            &path,
+            br#"{"secured":null,"settings":{"lockdown":true,"lan_lockdown":false,"retired":true}}"#,
+        )?;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+        assert_eq!(load_at(dir.path())?, Some(idle_in_lockdown()));
+        Ok(())
+    }
+
+    // Unlike the teardown record, a broken file must block instead of reading as "nothing persisted".
+    #[test]
+    fn garbage_state_file_is_unreadable_not_absent() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join(STATE_FILE);
+        std::fs::write(&path, b"not json")?;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+        let loaded = load_at(dir.path());
+        assert!(matches!(loaded, Err(StateError::Parse { .. })), "{loaded:?}");
+        Ok(())
+    }
+
+    // Installer markers
+
+    #[test]
+    fn upgrade_marker_is_seen() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        std::fs::write(dir.path().join(UPGRADE_MARKER), "1.6.0\n")?;
+        let markers = read_markers_at(dir.path());
+        assert_eq!(
+            markers,
+            Markers {
+                upgrade: true,
+                uninstall: false
+            }
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn uninstall_marker_is_seen() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        std::fs::write(dir.path().join(UNINSTALL_MARKER), "1.6.0\n")?;
+        let markers = read_markers_at(dir.path());
+        assert_eq!(
+            markers,
+            Markers {
+                upgrade: false,
+                uninstall: true
+            }
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn markers_are_consumed_at_start() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        std::fs::write(dir.path().join(UPGRADE_MARKER), "1.6.0\n")?;
+        std::fs::write(dir.path().join(UNINSTALL_MARKER), "1.6.0\n")?;
+        consume_markers_at(dir.path());
+        assert!(!dir.path().join(UPGRADE_MARKER).exists(), "upgrade marker left behind");
+        assert!(
+            !dir.path().join(UNINSTALL_MARKER).exists(),
+            "uninstall marker left behind"
+        );
+        Ok(())
+    }
+
+    // Lift matrix
+
+    #[test]
+    fn user_stop_lifts_to_off() {
+        let outcome = stop_outcome(StopSignal::Terminate, SystemState::Running, no_markers(), &connected());
+        assert_eq!(outcome, StopOutcome::LiftToOff);
+    }
+
+    #[test]
+    fn user_stop_under_lockdown_lifts_to_blocked() {
+        let outcome = stop_outcome(
+            StopSignal::Terminate,
+            SystemState::Running,
+            no_markers(),
+            &connected_in_lockdown(),
+        );
+        assert_eq!(outcome, StopOutcome::LiftToBlocked);
+    }
+
+    #[test]
+    fn reboot_keeps_the_block() {
+        let outcome = stop_outcome(StopSignal::Terminate, SystemState::Stopping, no_markers(), &connected());
+        assert_eq!(outcome, StopOutcome::Keep);
+    }
+
+    #[test]
+    fn service_restart_keeps_the_block() {
+        let outcome = stop_outcome(StopSignal::Restart, SystemState::Running, no_markers(), &connected());
+        assert_eq!(outcome, StopOutcome::Keep);
+    }
+
+    #[test]
+    fn upgrade_marker_keeps_the_block_on_a_running_system() {
+        let markers = Markers {
+            upgrade: true,
+            uninstall: false,
+        };
+        let outcome = stop_outcome(StopSignal::Terminate, SystemState::Running, markers, &connected());
+        assert_eq!(outcome, StopOutcome::Keep);
+    }
+
+    // Lifting needs positive evidence.
+    #[test]
+    fn unknown_system_state_keeps_the_block() {
+        let outcome = stop_outcome(StopSignal::Terminate, SystemState::Unknown, no_markers(), &connected());
+        assert_eq!(outcome, StopOutcome::Keep);
+    }
+
+    #[test]
+    fn uninstall_marker_lifts_to_off_over_lockdown_and_reboot() {
+        let markers = Markers {
+            upgrade: true,
+            uninstall: true,
+        };
+        let outcome = stop_outcome(
+            StopSignal::Terminate,
+            SystemState::Stopping,
+            markers,
+            &connected_in_lockdown(),
+        );
+        assert_eq!(outcome, StopOutcome::LiftToOff);
+    }
+
+    #[test]
+    fn lockdown_without_a_target_stays_blocked_on_reboot() {
+        let outcome = stop_outcome(
+            StopSignal::Terminate,
+            SystemState::Stopping,
+            no_markers(),
+            &idle_in_lockdown(),
+        );
+        assert_eq!(outcome, StopOutcome::Keep);
+    }
+
+    #[test]
+    fn nothing_secured_and_no_lockdown_stops_to_off() {
+        let outcome = stop_outcome(
+            StopSignal::Restart,
+            SystemState::Stopping,
+            no_markers(),
+            &PersistedKillswitch::default(),
+        );
+        assert_eq!(outcome, StopOutcome::LiftToOff);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn systemctl_stopping_reads_as_stopping() {
+        assert_eq!(system_state_from_systemctl("stopping\n"), SystemState::Stopping);
+    }
+
+    // A failed unit leaves the system degraded; a user stop there must still lift.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn systemctl_running_or_degraded_reads_as_running() {
+        assert_eq!(system_state_from_systemctl("running\n"), SystemState::Running);
+        assert_eq!(system_state_from_systemctl("degraded\n"), SystemState::Running);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn systemctl_other_or_empty_reads_as_unknown() {
+        assert_eq!(system_state_from_systemctl(""), SystemState::Unknown);
+        assert_eq!(system_state_from_systemctl("maintenance\n"), SystemState::Unknown);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn willshutdown_one_reads_as_stopping() {
+        assert_eq!(system_state_from_willshutdown(Some(1)), SystemState::Stopping);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn willshutdown_zero_reads_as_running() {
+        assert_eq!(system_state_from_willshutdown(Some(0)), SystemState::Running);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn failed_willshutdown_reads_as_unknown() {
+        assert_eq!(system_state_from_willshutdown(None), SystemState::Unknown);
+    }
+
+    // Startup
+
+    #[test]
+    fn secured_state_blocks_and_resumes_the_owner_target() {
+        let plan = startup_plan(&Ok(Some(connected())));
+        assert_eq!(
+            plan,
+            StartupPlan::Block {
+                reason: ipc::BlockReason::Reconnecting,
+                resume: Some(secured()),
+            }
+        );
+    }
+
+    #[test]
+    fn lockdown_without_a_target_blocks_without_a_worker() {
+        let plan = startup_plan(&Ok(Some(idle_in_lockdown())));
+        assert_eq!(
+            plan,
+            StartupPlan::Block {
+                reason: ipc::BlockReason::Lockdown,
+                resume: None,
+            }
+        );
+    }
+
+    #[test]
+    fn unreadable_state_blocks_without_a_worker() {
+        let path = PathBuf::from(STATE_FILE);
+        let causes = [
+            StateError::Io {
+                path: path.clone(),
+                source: std::io::Error::from(std::io::ErrorKind::PermissionDenied),
+            },
+            StateError::Parse {
+                path: path.clone(),
+                source: serde_json::from_str::<PersistedKillswitch>("not json").unwrap_err(),
+            },
+            StateError::Untrusted { path },
+        ];
+        for cause in causes {
+            let plan = startup_plan(&Err(cause));
+            assert_eq!(
+                plan,
+                StartupPlan::Block {
+                    reason: ipc::BlockReason::StateUnreadable,
+                    resume: None,
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn nothing_persisted_resets_leftovers() {
+        assert_eq!(startup_plan(&Ok(None)), StartupPlan::Reset);
+        assert_eq!(
+            startup_plan(&Ok(Some(PersistedKillswitch::default()))),
+            StartupPlan::Reset
+        );
+    }
+
+    // Worker exit
+
+    fn exited_with(code: i32) -> ExitStatus {
+        ExitStatus::from_raw(code << 8)
+    }
+
+    #[test]
+    fn worker_exit_codes_are_classified() {
+        assert_eq!(classify_worker_exit(exited_with(0)), WorkerExit::Clean);
+        assert_eq!(
+            classify_worker_exit(exited_with(exitcode::CANTCREAT)),
+            WorkerExit::Permanent {
+                cause: ipc::WorkerFailure::DataUnavailable
+            }
+        );
+        assert_eq!(
+            classify_worker_exit(exited_with(exitcode::NOPERM)),
+            WorkerExit::Permanent {
+                cause: ipc::WorkerFailure::IdentityRejected
+            }
+        );
+        assert_eq!(
+            classify_worker_exit(exited_with(exitcode::CONFIG)),
+            WorkerExit::Permanent {
+                cause: ipc::WorkerFailure::InvalidConfig { exit_code: 78 }
+            }
+        );
+        assert_eq!(classify_worker_exit(exited_with(exitcode::OSERR)), WorkerExit::Crashed);
+    }
+
+    #[test]
+    fn a_worker_killed_by_a_signal_crashed() {
+        assert_eq!(classify_worker_exit(ExitStatus::from_raw(9)), WorkerExit::Crashed);
+    }
+
+    #[test]
+    fn secured_worker_crash_respawns_after_a_backoff() {
+        let action = worker_exit_action(Shutdown::None, WorkerExit::Crashed, &connected());
+        assert_eq!(action, WorkerExitAction::RespawnAfterBackoff);
+    }
+
+    #[test]
+    fn secured_worker_with_a_permanent_exit_stays_blocked() {
+        let cause = ipc::WorkerFailure::DataUnavailable;
+        let exit = WorkerExit::Permanent { cause };
+        let action = worker_exit_action(Shutdown::None, exit, &connected());
+        assert_eq!(action, WorkerExitAction::StayBlocked { cause });
+    }
+
+    #[test]
+    fn unsecured_worker_crash_forgets_its_owner() {
+        let action = worker_exit_action(Shutdown::None, WorkerExit::Crashed, &PersistedKillswitch::default());
+        assert_eq!(action, WorkerExitAction::Forget);
+    }
+
+    #[test]
+    fn requested_worker_stop_forgets_its_owner_even_when_secured() {
+        let action = worker_exit_action(Shutdown::Worker, WorkerExit::Clean, &connected());
+        assert_eq!(action, WorkerExitAction::Forget);
+    }
+
+    fn worker_failed() -> ipc::Policy {
+        ipc::Policy::Blocked {
+            reason: ipc::BlockReason::WorkerFailed {
+                cause: ipc::WorkerFailure::DataUnavailable,
+            },
+        }
+    }
+
+    #[test]
+    fn a_permanent_worker_failure_is_recognised() {
+        assert!(is_worker_failed(&worker_failed()));
+    }
+
+    #[test]
+    fn other_policies_are_no_worker_failure() {
+        let reconnecting = ipc::Policy::Blocked {
+            reason: ipc::BlockReason::Reconnecting,
+        };
+        for policy in [ipc::Policy::Off, reconnecting] {
+            assert!(!is_worker_failed(&policy), "{policy:?}");
+        }
+    }
+
+    // Clients repeat StartClient while the failure lasts; each attempt must not flip Status.
+    #[test]
+    fn a_respawn_keeps_a_permanent_worker_failure_in_status() {
+        assert_eq!(block_on_spawn(&worker_failed(), true), None);
+    }
+
+    #[test]
+    fn a_retry_after_a_permanent_failure_starts_quietly() {
+        assert_eq!(startup_log(&worker_failed()), StartupLog::QuietRetry);
+    }
+
+    #[test]
+    fn other_spawns_log_their_startup_in_full() {
+        let reconnecting = ipc::Policy::Blocked {
+            reason: ipc::BlockReason::Reconnecting,
+        };
+        for policy in [ipc::Policy::Off, ipc::Policy::Connected, reconnecting] {
+            assert_eq!(startup_log(&policy), StartupLog::Full, "{policy:?}");
+        }
+    }
+
+    #[test]
+    fn a_respawn_of_a_secured_worker_otherwise_reconnects() {
+        let reconnecting = ipc::Policy::Blocked {
+            reason: ipc::BlockReason::Reconnecting,
+        };
+        for policy in [ipc::Policy::Off, ipc::Policy::Connected, reconnecting] {
+            assert_eq!(
+                block_on_spawn(&policy, true),
+                Some(ipc::BlockReason::Reconnecting),
+                "{policy:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_respawn_of_an_unsecured_worker_keeps_the_policy() {
+        assert_eq!(block_on_spawn(&ipc::Policy::Off, false), None);
+    }
+
+    #[test]
+    fn respawn_backoff_grows_from_one_second_to_a_thirty_second_cap() {
+        let delays: Vec<Duration> = respawn_backoff().take(8).collect();
+        assert_eq!(delays[0], Duration::from_secs(1));
+        assert_eq!(delays[1], Duration::from_secs(2));
+        assert_eq!(delays[7], Duration::from_secs(30));
+    }
+
+    // Whoever can write the state dir could otherwise make root overwrite any file through the temp path.
+    #[test]
+    fn a_symlink_at_the_temp_path_is_not_followed() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let victim = dir.path().join("victim");
+        std::fs::write(&victim, "untouched")?;
+        let temporary = dir.path().join(format!(".{STATE_FILE}.{}.tmp", std::process::id()));
+        std::os::unix::fs::symlink(&victim, &temporary)?;
+
+        store_at(dir.path(), &connected())?;
+
+        assert_eq!(std::fs::read_to_string(&victim)?, "untouched");
+        assert_eq!(load_at(dir.path())?, Some(connected()));
+        Ok(())
+    }
+}
