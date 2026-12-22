@@ -96,6 +96,8 @@ struct DaemonState {
     probe_held: bool,
     /// The last Suspend/Resume sent, so `sync_idle_hold` sends only changes.
     countdown_suspended: bool,
+    /// The idle countdown of the owner's last StartClient; saved with the target.
+    keepalive: Duration,
     // used to forward messages incoming on unix socket to worker process
     incoming_worker_channel: (mpsc::Sender<String>, mpsc::Receiver<String>),
     // optional worker paramters set after construction
@@ -644,6 +646,7 @@ async fn daemon(args: cli::Cli) -> Result<(), exitcode::ExitCode> {
         worker_mode: None,
         probe_held: false,
         countdown_suspended: false,
+        keepalive: Duration::ZERO,
         worker_child: None,
         worker_exit_channel: mpsc::channel(1),
         keep_alive_instruction_sender,
@@ -1242,6 +1245,7 @@ impl DaemonState {
             }
             RootCommand::StartClient(keepalive) => match (self.shutdown_ongoing, &self.worker_child) {
                 (Shutdown::None, Some(_)) => {
+                    self.remember_keepalive(keepalive);
                     let _ = self
                         .keep_alive_instruction_sender
                         .send(KeepAliveInstruction::SetDuration(keepalive))
@@ -1389,6 +1393,7 @@ impl DaemonState {
                             owner_uid: owner.uid,
                             target: target.as_str().into(),
                             mode: self.mode,
+                            keepalive: self.keepalive,
                         };
                         self.set_secured(Some(secured));
                     }
@@ -1770,6 +1775,8 @@ impl DaemonState {
         self.mode = secured.mode;
         self.target_dest_id = Some(secured.target.as_str().to_string());
         self.killswitch_holder = Some(secured.owner_uid);
+        // As if the owner's last StartClient came again, so a later Disconnect idles out as before the restart.
+        self.ignite_idle_countdown(secured.keepalive).await;
         match WorkerOwner::from_uid(secured.owner_uid) {
             Ok(owner) => {
                 tracing::info!(uid = owner.uid, user = %owner.name, "resuming worker for user");
@@ -2117,12 +2124,29 @@ impl DaemonState {
 
     /// Ignite runs the countdown, so a carried target must suspend it again right away.
     async fn ignite_idle_countdown(&mut self, keepalive: Duration) {
+        self.remember_keepalive(keepalive);
         let _ = self
             .keep_alive_instruction_sender
             .send(KeepAliveInstruction::Ignite(keepalive))
             .await;
         self.countdown_suspended = false;
         self.sync_idle_hold().await;
+    }
+
+    /// A secured target saves the new duration, so a resume after a restart idles out the same.
+    fn remember_keepalive(&mut self, keepalive: Duration) {
+        self.keepalive = keepalive;
+        let Some(secured) = &self.persisted.secured else {
+            return;
+        };
+        if secured.keepalive == keepalive {
+            return;
+        }
+        let updated = Secured {
+            keepalive,
+            ..secured.clone()
+        };
+        self.set_secured(Some(updated));
     }
 
     /// A target or a user probe holds the idle countdown; Suspend/Resume go out only on change.
@@ -2390,6 +2414,7 @@ mod tests {
             worker_mode: None,
             probe_held: false,
             countdown_suspended: false,
+            keepalive: Duration::ZERO,
             worker_child: None,
             worker_exit_channel: mpsc::channel(1),
             keep_alive_instruction_sender: mpsc::channel(32).0,
@@ -2413,6 +2438,7 @@ mod tests {
             owner_uid: ALICE,
             target: ipc::DestinationId::from("exit-a".to_string()),
             mode: ipc::Mode::Normal,
+            keepalive: Duration::from_secs(60),
         });
         state.policy = ipc::Policy::Connecting;
     }
@@ -2599,6 +2625,7 @@ mod tests {
             owner_uid: ALICE,
             target: ipc::DestinationId::from("exit-a".to_string()),
             mode: ipc::Mode::Bootstrap,
+            keepalive: Duration::from_secs(60),
         }));
         state.policy = ipc::Policy::Connected;
         state.target_dest_id = Some("exit-a".to_string());
@@ -2789,6 +2816,7 @@ mod tests {
             owner_uid: ALICE,
             target: ipc::DestinationId::from("exit-a".to_string()),
             mode: ipc::Mode::Normal,
+            keepalive: Duration::from_secs(60),
         });
         state.policy = ipc::Policy::Blocked {
             reason: ipc::BlockReason::Reconnecting,
@@ -2888,6 +2916,56 @@ mod tests {
         cancel.cancel();
 
         assert_eq!(lines.count("ignite keep alive timer"), 1);
+    }
+
+    // A repeated StartClient while connected changes how long the resumed worker idles.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_new_keepalive_while_secured_is_saved() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (mut state, _applied) = daemon_state(dir.path());
+        accepted_connect_without_rules(&mut state);
+
+        state.remember_keepalive(Duration::from_secs(900));
+
+        let saved = killswitch_policy::load_at(dir.path())?.and_then(|persisted| persisted.secured);
+        assert_eq!(saved.map(|secured| secured.keepalive), Some(Duration::from_secs(900)));
+        Ok(())
+    }
+
+    // Before the restart this Disconnect kept the worker for the StartClient duration; the resumed worker must too.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_disconnect_after_a_resume_idles_out_after_the_saved_keepalive() -> anyhow::Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir()?;
+        let keepalive = Duration::from_secs(600);
+        let before_restart = PersistedKillswitch {
+            secured: Some(Secured {
+                owner_uid: dir.path().metadata()?.uid(),
+                target: ipc::DestinationId::from("exit-a".to_string()),
+                mode: ipc::Mode::Normal,
+                keepalive,
+            }),
+            ..PersistedKillswitch::default()
+        };
+        killswitch_policy::store_at(dir.path(), &before_restart)?;
+        let (mut state, _applied) = daemon_state(dir.path());
+        let (sender, receiver) = mpsc::channel(32);
+        let (cancel, mut expired) = keep_alive_timer(receiver).await.expect("timer");
+        state.keep_alive_instruction_sender = sender;
+        let loaded = killswitch_policy::load_at(dir.path());
+        let plan = killswitch_policy::startup_plan(&loaded);
+        state.persisted = loaded?.expect("state file");
+        state.apply_startup_plan(plan).await;
+        // Unit tests have no worker binary; this is what a successful respawn runs.
+        state.restart_idle_countdown().await;
+
+        state.disconnect_now().await;
+
+        let early = time::timeout(keepalive - Duration::from_secs(1), expired.recv()).await;
+        assert!(early.is_err(), "worker stopped early: {early:?}");
+        assert_eq!(expired.recv().await, Some(keepalive));
+        cancel.cancel();
+        Ok(())
     }
 
     #[test]

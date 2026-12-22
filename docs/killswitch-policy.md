@@ -73,12 +73,14 @@ struct Secured {
     target: DestinationId,
     /// A target only exists in the mode its worker runs.
     mode: Mode,
+    /// The owner's last StartClient duration.
+    keepalive: Duration,
 }
 struct KillswitchSettings { lockdown: bool, lan_lockdown: bool }
 ```
 
-- **Written** on an accepted connect and every lift: temp file in the same dir, `fsync`, `rename`,
-  `fsync` of the dir, so it survives power loss.
+- **Written** on an accepted connect, a new keepalive while secured and every lift: temp file in
+  the same dir, `fsync`, `rename`, `fsync` of the dir, so it survives power loss.
 - **`secured` cleared** by Disconnect, StopClient, a mode switch, a user stop and uninstall. Settings
   stay.
 - **Trusted** only when the file is a regular file owned by root with mode 0600, in a root-owned dir
@@ -178,8 +180,8 @@ the table otherwise.
    state file and the firewall, no config and no network interface.
 5. Read the config, open the socket, start the routing actor.
 6. Secured, lockdown or unreadable: apply Blocked again with the configured LAN rules.
-7. Secured: restore owner, mode and target, then spawn the owner's worker, which reconnects to the
-   target.
+7. Secured: restore owner, mode and target, start the idle countdown with the saved keepalive as
+   StartClient does, then spawn the owner's worker, which reconnects to the target.
 
 The worker dies with root on both OSes, so step 7 runs after every root crash.
 
