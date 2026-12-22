@@ -16,19 +16,21 @@ The decisions live in `gnosis_vpn-root/src/killswitch_policy.rs`; the firewall r
 
 ## Policy states
 
-| Policy     | Firewall rules                                    | Entered when                                           |
-| ---------- | ------------------------------------------------- | ------------------------------------------------------ |
-| Off        | table / anchor removed                            | nothing secured, lockdown off                          |
-| Blocked    | `Closed`                                          | secured without a tunnel, or lockdown                  |
-| Connecting | `Closed`, then `GatewayOnly`, plus peer addresses | connect accepted, or the worker's `KillswitchLockdown` |
-| Connected  | `Open`                                            | the worker asks for `Open`                             |
+| Policy     | Firewall rules                                    | Entered when                          |
+| ---------- | ------------------------------------------------- | ------------------------------------- |
+| Off        | table / anchor removed                            | nothing secured, lockdown off         |
+| Blocked    | `Closed`                                          | secured without a tunnel, or lockdown |
+| Connecting | `Closed`, then `GatewayOnly`, plus peer addresses | the worker's `KillswitchLockdown`     |
+| Connected  | `Open`                                            | the worker asks for `Open`            |
 
 - `TunnelAccess` (`Closed`, `GatewayOnly`, `Open`) is the rule set; `Policy` is what `Status`
   shows and what decides who may change state. Blocked and the first Connecting step emit the same
   `Closed` rules.
-- While Connecting, the worker's peer and Blokli addresses pass outside the tunnel. Root applies
-  `Closed` when it accepts the worker's Connect reply, before the reply reaches the user; the
-  worker's `KillswitchLockdown` steps then take over. A refused or withdrawn connect applies nothing.
+- While Connecting, the worker's peer and Blokli addresses pass outside the tunnel. On an accepted
+  connect the worker asks for `Closed` and replies only once root applied it; if root cannot, the
+  reply is `KillswitchFailed` and nothing is targeted. The connection's own `KillswitchLockdown`
+  steps then re-assert it on every attempt. Root refuses a request a lift overtook, unless a target
+  or a later Connect stands, so a Disconnect racing the accept ends Off.
 - **Secured** means a connect was accepted and no Disconnect followed. It is persisted and keeps the
   block across restarts.
 - There is no Disconnecting state: teardown runs before the lift.
@@ -45,13 +47,13 @@ stateDiagram-v2
     Connected --> Blocked: Disconnect, lockdown on
 ```
 
-| Transition             | Trigger                                                            | Who                       |
-| ---------------------- | ------------------------------------------------------------------ | ------------------------- |
-| Off → Connecting       | connect accepted: root applies `Closed`                            | root alone                |
-| Connecting ↔ Connected | `GatewayOnly` / `Open`; a reconnect steps back                     | worker asks, root applies |
-| any → Blocked          | root start while secured or in lockdown; worker exit while secured | root alone                |
-| Blocked → Connecting   | the respawned worker's `KillswitchLockdown`                        | worker asks, root applies |
-| any → Off              | a lifting event (see [lift matrix](#lift-matrix)), lockdown off    | root alone                |
+| Transition             | Trigger                                                                           | Who                       |
+| ---------------------- | --------------------------------------------------------------------------------- | ------------------------- |
+| Off → Connecting       | connect accepted: the worker asks `Closed`, root applies, then the worker replies | worker asks, root applies |
+| Connecting ↔ Connected | `GatewayOnly` / `Open`; a reconnect steps back                                    | worker asks, root applies |
+| any → Blocked          | root start while secured or in lockdown; worker exit while secured                | root alone                |
+| Blocked → Connecting   | the respawned worker's `KillswitchLockdown`                                       | worker asks, root applies |
+| any → Off              | a lifting event (see [lift matrix](#lift-matrix)), lockdown off                   | root alone                |
 
 A failed reconnect stays Blocked and shows in `Status`. The client never disconnects on its own.
 

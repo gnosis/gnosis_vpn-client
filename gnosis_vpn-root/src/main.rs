@@ -112,6 +112,8 @@ struct DaemonState {
     pending_response_counter: u64,
     /// The last command id issued before the latest lift; a Connect accepted up to it was withdrawn.
     lifted_through_id: u64,
+    /// The id of the last Connect sent to the worker; past a lift, its block request may arm.
+    connect_issued_id: u64,
     pending_responses: HashMap<u64, oneshot::Sender<Reply>>,
     // keepalive instructions from service to timer loop
     keep_alive_instruction_sender: mpsc::Sender<KeepAliveInstruction>,
@@ -638,6 +640,7 @@ async fn daemon(args: cli::Cli) -> Result<(), exitcode::ExitCode> {
         incoming_worker_channel: mpsc::channel(32),
         pending_response_counter: 0,
         lifted_through_id: 0,
+        connect_issued_id: 0,
         pending_responses: HashMap::new(),
         ping_tasks: JoinSet::new(),
         reload_handle,
@@ -1081,6 +1084,9 @@ impl DaemonState {
                 {
                     self.pending_response_counter += 1;
                     self.pending_responses.insert(self.pending_response_counter, resp);
+                    if matches!(w_cmd, WorkerCommand::Connect { .. }) {
+                        self.connect_issued_id = self.pending_response_counter;
+                    }
                     let msg = RootToWorker::WorkerCommand {
                         cmd: w_cmd,
                         id: self.pending_response_counter,
@@ -1398,7 +1404,6 @@ impl DaemonState {
                         self.set_secured(Some(secured));
                     }
                     self.target_dest_id = Some(target);
-                    self.arm_at_connect(&resp).await;
                 }
                 None => tracing::debug!(id = %destination.id, "ignoring connect response from the previous mode"),
             }
@@ -1457,23 +1462,6 @@ impl DaemonState {
         res
     }
 
-    /// The killswitch is hot from the accepted click; the worker's later steps take over from Closed.
-    async fn arm_at_connect(&mut self, resp: &Response) {
-        let accepted = matches!(
-            resp,
-            Response::Connect(ipc::ConnectResponse::Connecting { .. } | ipc::ConnectResponse::WaitingToConnect { .. })
-        );
-        // Any other policy already has rules up, and an empty list would drop the worker's allowed peers.
-        let unarmed = self.policy == ipc::Policy::Off;
-        let running = matches!(self.shutdown_ongoing, Shutdown::None);
-        if !(accepted && unarmed && running) {
-            return;
-        }
-        if let Err(error) = self.apply_killswitch(TunnelAccess::Closed, Vec::new()).await {
-            tracing::error!(%error, "failed to arm the killswitch for an accepted connect");
-        }
-    }
-
     /// Closed rules that no worker asked for, so no holder; Status never says Blocked without them.
     async fn block(&mut self, reason: ipc::BlockReason) {
         if let Err(error) = self.send_policy(TunnelAccess::Closed, Vec::new()).await {
@@ -1517,11 +1505,19 @@ impl DaemonState {
                     tracing::info!(request_id, "ignoring killswitch lockdown during worker shutdown");
                     return Ok(());
                 }
-                self.blokli_ip = Some(blokli_ip);
-                self.peer_hosts = peer_hosts;
-                let mut ips: Vec<IpAddr> = peer_ips.into_iter().map(IpAddr::V4).collect();
-                ips.push(IpAddr::V4(blokli_ip));
-                let res = self.apply_killswitch(tunnel, ips).await;
+                // A Disconnect may have lifted while this was in flight; only a target or a later Connect may arm.
+                let connect_since_lift = self.connect_issued_id > self.lifted_through_id;
+                let may_arm = self.target_dest_id.is_some() || connect_since_lift;
+                let res = if may_arm {
+                    self.blokli_ip = Some(blokli_ip);
+                    self.peer_hosts = peer_hosts;
+                    let mut ips: Vec<IpAddr> = peer_ips.into_iter().map(IpAddr::V4).collect();
+                    ips.push(IpAddr::V4(blokli_ip));
+                    self.apply_killswitch(tunnel, ips).await
+                } else {
+                    tracing::info!(request_id, "refusing killswitch lockdown after a lift");
+                    Err("the killswitch was lifted".to_string())
+                };
                 if matches!(self.shutdown_ongoing, Shutdown::None)
                     && let Some(ref mut child) = self.worker_child
                 {
@@ -2406,6 +2402,7 @@ mod tests {
             incoming_worker_channel: mpsc::channel(32),
             pending_response_counter: 0,
             lifted_through_id: 0,
+            connect_issued_id: 0,
             pending_responses: HashMap::new(),
             ping_tasks: JoinSet::new(),
             reload_handle: None,
@@ -2698,10 +2695,42 @@ mod tests {
         })
     }
 
-    // The block must hold from the click, not only from the worker's first lockdown step.
+    /// The worker's request for the block, as its core sends it for an accepted connect.
+    fn lockdown_request(tunnel: TunnelAccess) -> RequestToRoot {
+        RequestToRoot::KillswitchLockdown {
+            request_id: 1,
+            peer_ips: vec![Ipv4Addr::new(10, 0, 0, 1)],
+            peer_hosts: BTreeMap::new(),
+            blokli_ip: Ipv4Addr::new(10, 0, 0, 2),
+            tunnel,
+        }
+    }
+
+    /// A Connect sent to the worker and not answered yet.
+    fn connect_in_flight(state: &mut DaemonState) {
+        state.pending_response_counter += 1;
+        state.connect_issued_id = state.pending_response_counter;
+    }
+
+    // The block must hold from the click; the worker asks for it before it replies, so the reply arms nothing itself.
     #[tokio::test(flavor = "current_thread")]
-    async fn an_accepted_connect_applies_closed_rules_before_the_worker_arms() -> anyhow::Result<()> {
+    async fn the_block_at_a_connect_comes_from_the_workers_request() -> anyhow::Result<()> {
         use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir()?;
+        let (mut state, mut applied) = daemon_state(dir.path());
+        let owner_uid = dir.path().metadata()?.uid();
+        state.worker_owner = Some(WorkerOwner::from_uid(owner_uid)?);
+        state.worker_mode = Some(ipc::Mode::Normal);
+        connect_in_flight(&mut state);
+
+        let _ = state
+            .incoming_worker_request(lockdown_request(TunnelAccess::Closed))
+            .await;
+
+        assert_eq!(last_applied(&mut applied), Some(TunnelAccess::Closed));
+        assert_eq!(state.policy, ipc::Policy::Connecting);
+        assert_eq!(state.killswitch_holder, Some(owner_uid));
+
         let accepted = [
             connecting_to("exit-a"),
             Response::Connect(ipc::ConnectResponse::WaitingToConnect {
@@ -2712,15 +2741,13 @@ mod tests {
         for reply in accepted {
             let dir = tempfile::tempdir()?;
             let (mut state, mut applied) = daemon_state(dir.path());
-            let owner_uid = dir.path().metadata()?.uid();
             state.worker_owner = Some(WorkerOwner::from_uid(owner_uid)?);
             state.worker_mode = Some(ipc::Mode::Normal);
 
             let _ = state.incoming_worker_response(1, reply.clone()).await;
 
-            assert_eq!(last_applied(&mut applied), Some(TunnelAccess::Closed), "{reply:?}");
-            assert_eq!(state.policy, ipc::Policy::Connecting, "{reply:?}");
-            assert_eq!(state.killswitch_holder, Some(owner_uid), "{reply:?}");
+            assert_eq!(last_applied(&mut applied), None, "{reply:?}");
+            assert_eq!(state.policy, ipc::Policy::Off, "{reply:?}");
         }
         Ok(())
     }
@@ -2740,6 +2767,9 @@ mod tests {
             Response::Connect(ipc::ConnectResponse::AlreadyConnected {
                 destination: destination("exit-a"),
             }),
+            Response::Connect(ipc::ConnectResponse::KillswitchFailed {
+                reason: "nft refused".to_string(),
+            }),
         ];
         for reply in refused {
             let dir = tempfile::tempdir()?;
@@ -2753,22 +2783,32 @@ mod tests {
             assert_eq!(state.policy, ipc::Policy::Off, "{reply:?}");
         }
 
+        // A Disconnect racing the accept: the worker's request arrives after the lift.
         let dir = tempfile::tempdir()?;
         let (mut state, mut applied) = daemon_state(dir.path());
         state.worker_owner = Some(WorkerOwner::from_uid(dir.path().metadata()?.uid())?);
         state.worker_mode = Some(ipc::Mode::Normal);
-        state.pending_response_counter = 1;
+        connect_in_flight(&mut state);
         state.handle_disconnect_cmd(&WorkerCommand::Disconnect).await;
-        let _ = state.incoming_worker_response(1, connecting_to("exit-a")).await;
-        assert_eq!(last_applied(&mut applied), None, "stale reply");
-        assert_eq!(state.policy, ipc::Policy::Off, "stale reply");
+        let _ = applied.try_recv();
+        let _ = state
+            .incoming_worker_request(lockdown_request(TunnelAccess::Closed))
+            .await;
+        assert_eq!(last_applied(&mut applied), None, "stale request");
+        assert_eq!(state.policy, ipc::Policy::Off, "stale request");
 
+        // The previous mode's worker asks after a mode switch lifted.
         let (mut state, mut applied) = daemon_state(dir.path());
         state.worker_owner = Some(WorkerOwner::from_uid(dir.path().metadata()?.uid())?);
+        state.mode = ipc::Mode::Bootstrap;
         state.worker_mode = Some(ipc::Mode::Bootstrap);
-        let _ = state.incoming_worker_response(1, connecting_to("exit-a")).await;
-        assert_eq!(last_applied(&mut applied), None, "previous mode's reply");
-        assert_eq!(state.policy, ipc::Policy::Off, "previous mode's reply");
+        connect_in_flight(&mut state);
+        let _ = state.set_mode(ipc::Mode::Normal).await;
+        let _ = state
+            .incoming_worker_request(lockdown_request(TunnelAccess::Closed))
+            .await;
+        assert_eq!(last_applied(&mut applied), None, "previous mode's request");
+        assert_eq!(state.policy, ipc::Policy::Off, "previous mode's request");
         Ok(())
     }
 
