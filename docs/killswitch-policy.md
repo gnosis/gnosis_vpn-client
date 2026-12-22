@@ -16,21 +16,22 @@ The decisions live in `gnosis_vpn-root/src/killswitch_policy.rs`; the firewall r
 
 ## Policy states
 
-| Policy     | Firewall rules                                | Entered when                                           |
-| ---------- | --------------------------------------------- | ------------------------------------------------------ |
-| Off        | table / anchor removed                        | nothing secured, lockdown off                          |
-| Blocked    | worker identity, `Closed`                     | secured without a tunnel, or lockdown                  |
-| Connecting | worker identity, `Closed`, then `GatewayOnly` | connect accepted, or the worker's `KillswitchLockdown` |
-| Connected  | worker identity, `Open`                       | the worker asks for `Open`                             |
+| Policy     | Firewall rules                                | Entered when                          |
+| ---------- | --------------------------------------------- | ------------------------------------- |
+| Off        | table / anchor removed                        | nothing secured, lockdown off         |
+| Blocked    | worker identity, `Closed`                     | secured without a tunnel, or lockdown |
+| Connecting | worker identity, `Closed`, then `GatewayOnly` | the worker's `KillswitchLockdown`     |
+| Connected  | worker identity, `Open`                       | the worker asks for `Open`            |
 
 - `TunnelAccess` (`Closed`, `GatewayOnly`, `Open`) is the rule set; `Policy` is what `Status`
   shows and what decides who may change state. Blocked and the first Connecting step emit the same
   `Closed` rules.
 - The worker passes by identity in every state, so a reconnect needs no extra hole (see
   [Worker egress identity](#worker-egress-identity)).
-- Root applies `Closed` when it accepts the worker's Connect reply, before the reply reaches the
-  user; the worker's `KillswitchLockdown` steps then take over. A refused or withdrawn connect
-  applies nothing.
+- On an accepted connect the worker asks for `Closed` and replies only once root applied it; if
+  root cannot, the reply is `KillswitchFailed` and nothing is targeted. The connection's own
+  `KillswitchLockdown` steps then re-assert it on every attempt. Root refuses a request a lift
+  overtook, unless a target or a later Connect stands, so a Disconnect racing the accept ends Off.
 - **Secured** means a connect was accepted and no Disconnect followed. It is persisted and keeps the
   block across restarts.
 - There is no Disconnecting state: teardown runs before the lift.
@@ -47,13 +48,13 @@ stateDiagram-v2
     Connected --> Blocked: Disconnect, lockdown on
 ```
 
-| Transition             | Trigger                                                            | Who                       |
-| ---------------------- | ------------------------------------------------------------------ | ------------------------- |
-| Off → Connecting       | connect accepted: root applies `Closed`                            | root alone                |
-| Connecting ↔ Connected | `GatewayOnly` / `Open`; a reconnect steps back                     | worker asks, root applies |
-| any → Blocked          | root start while secured or in lockdown; worker exit while secured | root alone                |
-| Blocked → Connecting   | the respawned worker's `KillswitchLockdown`                        | worker asks, root applies |
-| any → Off              | a lifting event (see [lift matrix](#lift-matrix)), lockdown off    | root alone                |
+| Transition             | Trigger                                                                           | Who                       |
+| ---------------------- | --------------------------------------------------------------------------------- | ------------------------- |
+| Off → Connecting       | connect accepted: the worker asks `Closed`, root applies, then the worker replies | worker asks, root applies |
+| Connecting ↔ Connected | `GatewayOnly` / `Open`; a reconnect steps back                                    | worker asks, root applies |
+| any → Blocked          | root start while secured or in lockdown; worker exit while secured                | root alone                |
+| Blocked → Connecting   | the respawned worker's `KillswitchLockdown`                                       | worker asks, root applies |
+| any → Off              | a lifting event (see [lift matrix](#lift-matrix)), lockdown off                   | root alone                |
 
 A failed reconnect stays Blocked and shows in `Status`. The client never disconnects on its own.
 
@@ -61,7 +62,7 @@ A failed reconnect stays Blocked and shows in `Status`. The client never disconn
 
 | OS    | Path                                 | Owner, mode                |
 | ----- | ------------------------------------ | -------------------------- |
-| Linux | `/var/lib/gnosisvpn/killswitch.json` | root, 0600; dir 0700       |
+| Linux | `/var/lib/gnosisvpn/killswitch.json` | root, 0600; dir 0755       |
 | macOS | `/var/db/gnosisvpn/killswitch.json`  | root:wheel, 0600; dir 0700 |
 
 ```rust
@@ -75,12 +76,14 @@ struct Secured {
     target: DestinationId,
     /// A target only exists in the mode its worker runs.
     mode: Mode,
+    /// The owner's last StartClient duration.
+    keepalive: Duration,
 }
 struct KillswitchSettings { lockdown: bool, lan_lockdown: bool }
 ```
 
-- **Written** on an accepted connect and every lift: temp file in the same dir, `fsync`, `rename`,
-  `fsync` of the dir, so it survives power loss.
+- **Written** on an accepted connect, a new keepalive while secured and every lift: temp file in
+  the same dir, `fsync`, `rename`, `fsync` of the dir, so it survives power loss.
 - **`secured` cleared** by Disconnect, StopClient, a mode switch, a user stop and uninstall. Settings
   stay.
 - **Trusted** only when the file is a regular file owned by root with mode 0600, in a root-owned dir
@@ -182,8 +185,8 @@ the table otherwise.
    state file, the firewall and the worker identity, no config and no network interface.
 6. Read the config, open the socket, start the routing actor.
 7. Secured, lockdown or unreadable: apply Blocked again with the configured LAN rules.
-8. Secured: restore owner, mode and target, then spawn the owner's worker, which reconnects to the
-   target.
+8. Secured: restore owner, mode and target, start the idle countdown with the saved keepalive as
+   StartClient does, then spawn the owner's worker, which reconnects to the target.
 
 The worker dies with root on both OSes, so step 8 runs after every root crash.
 

@@ -99,6 +99,8 @@ struct DaemonState {
     probe_held: bool,
     /// The last Suspend/Resume sent, so `sync_idle_hold` sends only changes.
     countdown_suspended: bool,
+    /// The idle countdown of the owner's last StartClient; saved with the target.
+    keepalive: Duration,
     // used to forward messages incoming on unix socket to worker process
     incoming_worker_channel: (mpsc::Sender<String>, mpsc::Receiver<String>),
     // optional worker paramters set after construction
@@ -113,6 +115,8 @@ struct DaemonState {
     pending_response_counter: u64,
     /// The last command id issued before the latest lift; a Connect accepted up to it was withdrawn.
     lifted_through_id: u64,
+    /// The id of the last Connect sent to the worker; past a lift, its block request may arm.
+    connect_issued_id: u64,
     pending_responses: HashMap<u64, oneshot::Sender<Reply>>,
     // keepalive instructions from service to timer loop
     keep_alive_instruction_sender: mpsc::Sender<KeepAliveInstruction>,
@@ -668,6 +672,7 @@ async fn daemon(args: cli::Cli) -> Result<(), exitcode::ExitCode> {
         incoming_worker_channel: mpsc::channel(32),
         pending_response_counter: 0,
         lifted_through_id: 0,
+        connect_issued_id: 0,
         pending_responses: HashMap::new(),
         ping_tasks: JoinSet::new(),
         reload_handle,
@@ -676,6 +681,7 @@ async fn daemon(args: cli::Cli) -> Result<(), exitcode::ExitCode> {
         worker_mode: None,
         probe_held: false,
         countdown_suspended: false,
+        keepalive: Duration::ZERO,
         worker_child: None,
         worker_exit_channel: mpsc::channel(1),
         keep_alive_instruction_sender,
@@ -1142,6 +1148,9 @@ impl DaemonState {
                 {
                     self.pending_response_counter += 1;
                     self.pending_responses.insert(self.pending_response_counter, resp);
+                    if matches!(w_cmd, WorkerCommand::Connect { .. }) {
+                        self.connect_issued_id = self.pending_response_counter;
+                    }
                     let msg = RootToWorker::WorkerCommand {
                         cmd: w_cmd,
                         id: self.pending_response_counter,
@@ -1306,6 +1315,7 @@ impl DaemonState {
             }
             RootCommand::StartClient(keepalive) => match (self.shutdown_ongoing, &self.worker_child) {
                 (Shutdown::None, Some(_)) => {
+                    self.remember_keepalive(keepalive);
                     let _ = self
                         .keep_alive_instruction_sender
                         .send(KeepAliveInstruction::SetDuration(keepalive))
@@ -1453,11 +1463,11 @@ impl DaemonState {
                             owner_uid: owner.uid,
                             target: target.as_str().into(),
                             mode: self.mode,
+                            keepalive: self.keepalive,
                         };
                         self.set_secured(Some(secured));
                     }
                     self.target_dest_id = Some(target);
-                    self.arm_at_connect(&resp).await;
                 }
                 None => tracing::debug!(id = %destination.id, "ignoring connect response from the previous mode"),
             }
@@ -1515,23 +1525,6 @@ impl DaemonState {
         res
     }
 
-    /// The killswitch is hot from the accepted click; the worker's later steps take over from Closed.
-    async fn arm_at_connect(&mut self, resp: &Response) {
-        let accepted = matches!(
-            resp,
-            Response::Connect(ipc::ConnectResponse::Connecting { .. } | ipc::ConnectResponse::WaitingToConnect { .. })
-        );
-        // Any other policy already has rules up, and Closed would step a running attempt back.
-        let unarmed = self.policy == ipc::Policy::Off;
-        let running = matches!(self.shutdown_ongoing, Shutdown::None);
-        if !(accepted && unarmed && running) {
-            return;
-        }
-        if let Err(error) = self.apply_killswitch(TunnelAccess::Closed).await {
-            tracing::error!(%error, "failed to arm the killswitch for an accepted connect");
-        }
-    }
-
     /// Closed rules that no worker asked for, so no holder; Status never says Blocked without them.
     async fn block(&mut self, reason: ipc::BlockReason) {
         if let Err(error) = self.send_policy(TunnelAccess::Closed).await {
@@ -1569,9 +1562,17 @@ impl DaemonState {
                     tracing::info!(request_id, "ignoring killswitch lockdown during worker shutdown");
                     return Ok(());
                 }
-                // Each connect starts here, so the worker's lookups for it see the current WAN.
-                self.refresh_wan_dns().await;
-                let res = self.apply_killswitch(tunnel).await;
+                // A Disconnect may have lifted while this was in flight; only a target or a later Connect may arm.
+                let connect_since_lift = self.connect_issued_id > self.lifted_through_id;
+                let may_arm = self.target_dest_id.is_some() || connect_since_lift;
+                let res = if may_arm {
+                    // Each connect starts here, so the worker's lookups for it see the current WAN.
+                    self.refresh_wan_dns().await;
+                    self.apply_killswitch(tunnel).await
+                } else {
+                    tracing::info!(request_id, "refusing killswitch lockdown after a lift");
+                    Err("the killswitch was lifted".to_string())
+                };
                 if matches!(self.shutdown_ongoing, Shutdown::None)
                     && let Some(ref mut child) = self.worker_child
                 {
@@ -1832,6 +1833,8 @@ impl DaemonState {
         self.mode = secured.mode;
         self.target_dest_id = Some(secured.target.as_str().to_string());
         self.killswitch_holder = Some(secured.owner_uid);
+        // As if the owner's last StartClient came again, so a later Disconnect idles out as before the restart.
+        self.ignite_idle_countdown(secured.keepalive).await;
         match WorkerOwner::from_uid(secured.owner_uid) {
             Ok(owner) => {
                 tracing::info!(uid = owner.uid, user = %owner.name, "resuming worker for user");
@@ -2207,12 +2210,29 @@ impl DaemonState {
 
     /// Ignite runs the countdown, so a carried target must suspend it again right away.
     async fn ignite_idle_countdown(&mut self, keepalive: Duration) {
+        self.remember_keepalive(keepalive);
         let _ = self
             .keep_alive_instruction_sender
             .send(KeepAliveInstruction::Ignite(keepalive))
             .await;
         self.countdown_suspended = false;
         self.sync_idle_hold().await;
+    }
+
+    /// A secured target saves the new duration, so a resume after a restart idles out the same.
+    fn remember_keepalive(&mut self, keepalive: Duration) {
+        self.keepalive = keepalive;
+        let Some(secured) = &self.persisted.secured else {
+            return;
+        };
+        if secured.keepalive == keepalive {
+            return;
+        }
+        let updated = Secured {
+            keepalive,
+            ..secured.clone()
+        };
+        self.set_secured(Some(updated));
     }
 
     /// A target or a user probe holds the idle countdown; Suspend/Resume go out only on change.
@@ -2480,6 +2500,7 @@ mod tests {
             incoming_worker_channel: mpsc::channel(32),
             pending_response_counter: 0,
             lifted_through_id: 0,
+            connect_issued_id: 0,
             pending_responses: HashMap::new(),
             ping_tasks: JoinSet::new(),
             reload_handle: None,
@@ -2488,6 +2509,7 @@ mod tests {
             worker_mode: None,
             probe_held: false,
             countdown_suspended: false,
+            keepalive: Duration::ZERO,
             worker_child: None,
             worker_exit_channel: mpsc::channel(1),
             keep_alive_instruction_sender: mpsc::channel(32).0,
@@ -2515,6 +2537,7 @@ mod tests {
             owner_uid: ALICE,
             target: ipc::DestinationId::from("exit-a".to_string()),
             mode: ipc::Mode::Normal,
+            keepalive: Duration::from_secs(60),
         });
         state.policy = ipc::Policy::Connecting;
     }
@@ -2761,6 +2784,7 @@ mod tests {
             owner_uid: ALICE,
             target: ipc::DestinationId::from("exit-a".to_string()),
             mode: ipc::Mode::Bootstrap,
+            keepalive: Duration::from_secs(60),
         }));
         state.policy = ipc::Policy::Connected;
         state.target_dest_id = Some("exit-a".to_string());
@@ -2833,10 +2857,36 @@ mod tests {
         })
     }
 
-    // The block must hold from the click, not only from the worker's first lockdown step.
+    /// The worker's request for the block, as its core sends it for an accepted connect.
+    fn lockdown_request(tunnel: TunnelAccess) -> RequestToRoot {
+        RequestToRoot::KillswitchLockdown { request_id: 1, tunnel }
+    }
+
+    /// A Connect sent to the worker and not answered yet.
+    fn connect_in_flight(state: &mut DaemonState) {
+        state.pending_response_counter += 1;
+        state.connect_issued_id = state.pending_response_counter;
+    }
+
+    // The block must hold from the click; the worker asks for it before it replies, so the reply arms nothing itself.
     #[tokio::test(flavor = "current_thread")]
-    async fn an_accepted_connect_applies_closed_rules_before_the_worker_arms() -> anyhow::Result<()> {
+    async fn the_block_at_a_connect_comes_from_the_workers_request() -> anyhow::Result<()> {
         use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir()?;
+        let (mut state, mut applied) = daemon_state(dir.path());
+        let owner_uid = dir.path().metadata()?.uid();
+        state.worker_owner = Some(WorkerOwner::from_uid(owner_uid)?);
+        state.worker_mode = Some(ipc::Mode::Normal);
+        connect_in_flight(&mut state);
+
+        let _ = state
+            .incoming_worker_request(lockdown_request(TunnelAccess::Closed))
+            .await;
+
+        assert_eq!(last_applied(&mut applied), Some(TunnelAccess::Closed));
+        assert_eq!(state.policy, ipc::Policy::Connecting);
+        assert_eq!(state.killswitch_holder, Some(owner_uid));
+
         let accepted = [
             connecting_to("exit-a"),
             Response::Connect(ipc::ConnectResponse::WaitingToConnect {
@@ -2847,15 +2897,13 @@ mod tests {
         for reply in accepted {
             let dir = tempfile::tempdir()?;
             let (mut state, mut applied) = daemon_state(dir.path());
-            let owner_uid = dir.path().metadata()?.uid();
             state.worker_owner = Some(WorkerOwner::from_uid(owner_uid)?);
             state.worker_mode = Some(ipc::Mode::Normal);
 
             let _ = state.incoming_worker_response(1, reply.clone()).await;
 
-            assert_eq!(last_applied(&mut applied), Some(TunnelAccess::Closed), "{reply:?}");
-            assert_eq!(state.policy, ipc::Policy::Connecting, "{reply:?}");
-            assert_eq!(state.killswitch_holder, Some(owner_uid), "{reply:?}");
+            assert_eq!(last_applied(&mut applied), None, "{reply:?}");
+            assert_eq!(state.policy, ipc::Policy::Off, "{reply:?}");
         }
         Ok(())
     }
@@ -2875,6 +2923,9 @@ mod tests {
             Response::Connect(ipc::ConnectResponse::AlreadyConnected {
                 destination: destination("exit-a"),
             }),
+            Response::Connect(ipc::ConnectResponse::KillswitchFailed {
+                reason: "nft refused".to_string(),
+            }),
         ];
         for reply in refused {
             let dir = tempfile::tempdir()?;
@@ -2888,22 +2939,32 @@ mod tests {
             assert_eq!(state.policy, ipc::Policy::Off, "{reply:?}");
         }
 
+        // A Disconnect racing the accept: the worker's request arrives after the lift.
         let dir = tempfile::tempdir()?;
         let (mut state, mut applied) = daemon_state(dir.path());
         state.worker_owner = Some(WorkerOwner::from_uid(dir.path().metadata()?.uid())?);
         state.worker_mode = Some(ipc::Mode::Normal);
-        state.pending_response_counter = 1;
+        connect_in_flight(&mut state);
         state.handle_disconnect_cmd(&WorkerCommand::Disconnect).await;
-        let _ = state.incoming_worker_response(1, connecting_to("exit-a")).await;
-        assert_eq!(last_applied(&mut applied), None, "stale reply");
-        assert_eq!(state.policy, ipc::Policy::Off, "stale reply");
+        let _ = applied.try_recv();
+        let _ = state
+            .incoming_worker_request(lockdown_request(TunnelAccess::Closed))
+            .await;
+        assert_eq!(last_applied(&mut applied), None, "stale request");
+        assert_eq!(state.policy, ipc::Policy::Off, "stale request");
 
+        // The previous mode's worker asks after a mode switch lifted.
         let (mut state, mut applied) = daemon_state(dir.path());
         state.worker_owner = Some(WorkerOwner::from_uid(dir.path().metadata()?.uid())?);
+        state.mode = ipc::Mode::Bootstrap;
         state.worker_mode = Some(ipc::Mode::Bootstrap);
-        let _ = state.incoming_worker_response(1, connecting_to("exit-a")).await;
-        assert_eq!(last_applied(&mut applied), None, "previous mode's reply");
-        assert_eq!(state.policy, ipc::Policy::Off, "previous mode's reply");
+        connect_in_flight(&mut state);
+        let _ = state.set_mode(ipc::Mode::Normal).await;
+        let _ = state
+            .incoming_worker_request(lockdown_request(TunnelAccess::Closed))
+            .await;
+        assert_eq!(last_applied(&mut applied), None, "previous mode's request");
+        assert_eq!(state.policy, ipc::Policy::Off, "previous mode's request");
         Ok(())
     }
 
@@ -2951,6 +3012,7 @@ mod tests {
             owner_uid: ALICE,
             target: ipc::DestinationId::from("exit-a".to_string()),
             mode: ipc::Mode::Normal,
+            keepalive: Duration::from_secs(60),
         });
         state.policy = ipc::Policy::Blocked {
             reason: ipc::BlockReason::Reconnecting,
@@ -3050,6 +3112,56 @@ mod tests {
         cancel.cancel();
 
         assert_eq!(lines.count("ignite keep alive timer"), 1);
+    }
+
+    // A repeated StartClient while connected changes how long the resumed worker idles.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_new_keepalive_while_secured_is_saved() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (mut state, _applied) = daemon_state(dir.path());
+        accepted_connect_without_rules(&mut state);
+
+        state.remember_keepalive(Duration::from_secs(900));
+
+        let saved = killswitch_policy::load_at(dir.path())?.and_then(|persisted| persisted.secured);
+        assert_eq!(saved.map(|secured| secured.keepalive), Some(Duration::from_secs(900)));
+        Ok(())
+    }
+
+    // Before the restart this Disconnect kept the worker for the StartClient duration; the resumed worker must too.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_disconnect_after_a_resume_idles_out_after_the_saved_keepalive() -> anyhow::Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir()?;
+        let keepalive = Duration::from_secs(600);
+        let before_restart = PersistedKillswitch {
+            secured: Some(Secured {
+                owner_uid: dir.path().metadata()?.uid(),
+                target: ipc::DestinationId::from("exit-a".to_string()),
+                mode: ipc::Mode::Normal,
+                keepalive,
+            }),
+            ..PersistedKillswitch::default()
+        };
+        killswitch_policy::store_at(dir.path(), &before_restart)?;
+        let (mut state, _applied) = daemon_state(dir.path());
+        let (sender, receiver) = mpsc::channel(32);
+        let (cancel, mut expired) = keep_alive_timer(receiver).await.expect("timer");
+        state.keep_alive_instruction_sender = sender;
+        let loaded = killswitch_policy::load_at(dir.path());
+        let plan = killswitch_policy::startup_plan(&loaded);
+        state.persisted = loaded?.expect("state file");
+        state.apply_startup_plan(plan).await;
+        // Unit tests have no worker binary; this is what a successful respawn runs.
+        state.restart_idle_countdown().await;
+
+        state.disconnect_now().await;
+
+        let early = time::timeout(keepalive - Duration::from_secs(1), expired.recv()).await;
+        assert!(early.is_err(), "worker stopped early: {early:?}");
+        assert_eq!(expired.recv().await, Some(keepalive));
+        cancel.cancel();
+        Ok(())
     }
 
     #[test]

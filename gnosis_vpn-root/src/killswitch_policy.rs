@@ -44,6 +44,8 @@ pub struct Secured {
     pub target: ipc::DestinationId,
     /// A target only exists in the mode its worker runs.
     pub mode: ipc::Mode,
+    /// The owner's last StartClient duration; a resumed worker idles out after it like before.
+    pub keepalive: Duration,
 }
 
 /// User settings that shape the block; persisted with the secured target.
@@ -418,6 +420,7 @@ mod tests {
             owner_uid: 1000,
             target: ipc::DestinationId::from("exit-a".to_string()),
             mode: ipc::Mode::Bootstrap,
+            keepalive: Duration::from_secs(14400),
         }
     }
 
@@ -457,6 +460,35 @@ mod tests {
         let state = connected_in_lockdown();
         store_at(dir.path(), &state)?;
         assert_eq!(load_at(dir.path())?, Some(state));
+        Ok(())
+    }
+
+    #[test]
+    fn the_keepalive_is_saved_with_the_target() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        store_at(dir.path(), &connected())?;
+        let loaded = load_at(dir.path())?.and_then(|state| state.secured);
+        assert_eq!(
+            loaded.map(|secured| secured.keepalive),
+            Some(Duration::from_secs(14400))
+        );
+        Ok(())
+    }
+
+    // Without the duration a resumed worker could not idle out like before, so the file is unreadable.
+    #[test]
+    fn a_secured_target_without_a_keepalive_is_unreadable() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut state = serde_json::to_value(connected())?;
+        state["secured"]
+            .as_object_mut()
+            .expect("secured object")
+            .remove("keepalive");
+        let path = dir.path().join(STATE_FILE);
+        std::fs::write(&path, serde_json::to_vec(&state)?)?;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+        let loaded = load_at(dir.path());
+        assert!(matches!(loaded, Err(StateError::Parse { .. })), "{loaded:?}");
         Ok(())
     }
 
