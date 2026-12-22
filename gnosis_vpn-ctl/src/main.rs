@@ -148,6 +148,9 @@ fn pretty_print(resp: &Response) {
                 interfaces.join(", ")
             );
         }
+        Response::Connect(ipc::ConnectResponse::KillswitchFailed { reason }) => {
+            eprintln!("The killswitch could not be armed, so the connect was refused: {reason}");
+        }
         Response::Disconnect(ipc::DisconnectResponse::Disconnecting { destination: dest }) => {
             println!("Disconnecting from {dest}");
         }
@@ -478,6 +481,7 @@ fn determine_exitcode(resp: &Response) -> ExitCode {
         Response::Connect(ipc::ConnectResponse::DestinationNotFound) => exitcode::UNAVAILABLE,
         Response::Connect(ipc::ConnectResponse::DestinationAmbiguous { .. }) => exitcode::USAGE,
         Response::Connect(ipc::ConnectResponse::OtherVpnActive { .. }) => exitcode::UNAVAILABLE,
+        Response::Connect(ipc::ConnectResponse::KillswitchFailed { .. }) => exitcode::OSERR,
         Response::Connect(ipc::ConnectResponse::WaitingToConnect { .. }) => exitcode::OK,
         Response::Connect(ipc::ConnectResponse::UnableToConnect { .. }) => exitcode::UNAVAILABLE,
         Response::Disconnect(ipc::DisconnectResponse::Disconnecting { .. }) => exitcode::OK,

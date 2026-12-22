@@ -53,6 +53,14 @@ enum Responder {
     Unit(oneshot::Sender<Result<(), String>>),
     Str(oneshot::Sender<Result<String, String>>),
     Duration(oneshot::Sender<Result<Duration, String>>),
+    /// An accepted connect waits for root's block before it replies.
+    Connect(Box<PendingConnect>),
+}
+
+struct PendingConnect {
+    resp: oneshot::Sender<Response>,
+    dest: Destination,
+    reply: ipc::ConnectResponse,
 }
 
 const NODE_WXHOPR_WITHDRAW_INTERVAL: Duration = Duration::from_secs(45);
@@ -493,6 +501,41 @@ impl Core {
         });
     }
 
+    /// The old connection's requests die with it; a connect still waiting for root's block is the user's next one.
+    fn drop_connection_responders(&mut self) {
+        self.responders
+            .retain(|_, responder| matches!(responder, Responder::Connect(_)));
+    }
+
+    /// The connect's own request and the runner's re-assert for reconnects and retries.
+    async fn request_lockdown(&mut self, tunnel: crate::killswitch::TunnelAccess, responder: Responder) {
+        let request_id = self.next_request_id();
+        self.responders.insert(request_id, responder);
+        let request = RequestToRoot::KillswitchLockdown { request_id, tunnel };
+        let _ = self.outgoing_sender.send(CoreToWorker::RequestToRoot(request)).await;
+    }
+
+    /// The app hears a connect was accepted only once root holds the block.
+    async fn finish_accepted_connect(
+        &mut self,
+        pending: Box<PendingConnect>,
+        res: Result<(), String>,
+        results_sender: &mpsc::Sender<Results>,
+    ) {
+        let PendingConnect { resp, dest, reply } = *pending;
+        if let Err(reason) = res {
+            tracing::error!(%reason, destination = %dest, "refusing connect - root could not apply the block");
+            let _ = resp.send(Response::Connect(ipc::ConnectResponse::KillswitchFailed { reason }));
+            return;
+        }
+        self.log_quality_at_connect(&dest);
+        self.reset_connect_attempt(results_sender).await;
+        let _ = resp.send(Response::Connect(reply));
+        self.target = Some(dest.connect_id.clone());
+        self.target_since = Some(SystemTime::now());
+        self.act_on_target(results_sender);
+    }
+
     fn next_request_id(&mut self) -> u64 {
         let id = self.next_request_id;
         self.next_request_id = self.next_request_id.wrapping_add(1);
@@ -593,16 +636,20 @@ impl Core {
                         self.killswitch_armed |= res.is_ok();
                         // Before the runner wakes: it opens the wg session right after, and that session's deposit must already be held.
                         self.sync_pix_deposit_hold();
-                        if let Some(Responder::Unit(tx)) = self.responders.remove(&request_id) {
-                            let _ = tx.send(res).map_err(|_| {
-                                tracing::warn!("responder channel closed for killswitch lockdown response");
-                            });
-                        } else {
-                            tracing::debug!(
+                        match self.responders.remove(&request_id) {
+                            Some(Responder::Unit(tx)) => {
+                                let _ = tx.send(res).map_err(|_| {
+                                    tracing::warn!("responder channel closed for killswitch lockdown response");
+                                });
+                            }
+                            Some(Responder::Connect(pending)) => {
+                                self.finish_accepted_connect(pending, res, results_sender).await;
+                            }
+                            _ => tracing::debug!(
                                 request_id,
                                 ?res,
                                 "no responder for killswitch lockdown response (evicted or duplicate)"
-                            );
+                            ),
                         }
                     }
                     ResponseFromRoot::TunnelReady { request_id, res } => {
@@ -721,8 +768,6 @@ impl Core {
                                             route_health: phase,
                                         }));
                                     } else {
-                                        self.log_quality_at_connect(&dest);
-                                        self.reset_connect_attempt(results_sender).await;
                                         let reply = match phase {
                                             ipc::RouteHealthState::Ready => ipc::ConnectResponse::Connecting {
                                                 destination: command::destination(&dest),
@@ -732,10 +777,10 @@ impl Core {
                                                 route_health,
                                             },
                                         };
-                                        let _ = resp.send(Response::Connect(reply));
-                                        self.target = Some(dest.connect_id.clone());
-                                        self.target_since = Some(SystemTime::now());
-                                        self.act_on_target(results_sender);
+                                        let pending = PendingConnect { resp, dest, reply };
+                                        let tunnel = crate::killswitch::TunnelAccess::Closed;
+                                        self.request_lockdown(tunnel, Responder::Connect(Box::new(pending)))
+                                            .await;
                                     }
                                 } else {
                                     tracing::warn!(key = %dest.key(), "no route health found for destination - this should not happen");
@@ -1511,10 +1556,7 @@ impl Core {
                         self.shut_down().await;
                         return false;
                     }
-                    let request_id = self.next_request_id();
-                    self.responders.insert(request_id, Responder::Unit(resp));
-                    let request = RequestToRoot::KillswitchLockdown { request_id, tunnel };
-                    let _ = self.outgoing_sender.send(CoreToWorker::RequestToRoot(request)).await;
+                    self.request_lockdown(tunnel, Responder::Unit(resp)).await;
                 }
 
                 RunnerToRoot::SetupTunnel {
@@ -3821,7 +3863,7 @@ impl Core {
         self.connection_generation += 1;
         self.cancel_connection = self.cancel_on_shutdown.child_token();
         let pump_tasks = std::mem::replace(&mut self.wg_pump_tasks, TaskTracker::new());
-        self.responders.clear();
+        self.drop_connection_responders();
         self.phase = Phase::HoprRunning;
         // The unregister is the probe's last exchange, so it stops checking and hands its session over.
         let degraded = self.connection_probe.take_if(|p| p.key() == conn.destination.key());
@@ -3859,7 +3901,7 @@ impl Core {
         self.connection_generation += 1;
         self.cancel_connection = self.cancel_on_shutdown.child_token();
         let pump_tasks = std::mem::replace(&mut self.wg_pump_tasks, TaskTracker::new());
-        self.responders.clear();
+        self.drop_connection_responders();
 
         // A pump still holding the TUN fd would compete with the next one for packets on a reused device.
         let pump_stopped = wait_for_pump_stop(pump_tasks).await;
@@ -7197,6 +7239,7 @@ mod tests {
         core.cancel_on_shutdown.cancel();
     }
 
+    /// Root applies the block an accepted connect asks for.
     async fn connect_reply(core: &mut Core, results: &mpsc::Sender<Results>) -> Response {
         let (resp, reply) = oneshot::channel();
         core.on_event(
@@ -7209,6 +7252,16 @@ mod tests {
             results,
         )
         .await;
+        let awaiting_root = core
+            .responders
+            .iter()
+            .find(|(_, responder)| matches!(responder, Responder::Connect(_)))
+            .map(|(request_id, _)| *request_id);
+        if let Some(request_id) = awaiting_root {
+            let res = Ok(());
+            let event = WorkerToCore::ResponseFromRoot(ResponseFromRoot::KillswitchLockdown { request_id, res });
+            core.on_event(event, results).await;
+        }
         reply.await.expect("connect answered")
     }
 
@@ -7247,6 +7300,85 @@ mod tests {
         // Past the first connect, so the test host's own VPN tunnels are not scanned.
         test.core.killswitch_armed = true;
         test
+    }
+
+    fn lockdown_request(
+        from_core: &mut mpsc::Receiver<CoreToWorker>,
+    ) -> Option<(u64, crate::killswitch::TunnelAccess)> {
+        while let Ok(CoreToWorker::RequestToRoot(request)) = from_core.try_recv() {
+            if let RequestToRoot::KillswitchLockdown { request_id, tunnel, .. } = request {
+                return Some((request_id, tunnel));
+            }
+        }
+        None
+    }
+
+    async fn accepted_connect_awaiting_root(
+        core: &mut Core,
+        results: &mpsc::Sender<Results>,
+        from_core: &mut mpsc::Receiver<CoreToWorker>,
+    ) -> (u64, oneshot::Receiver<Response>) {
+        let (resp, mut reply) = oneshot::channel();
+        let cmd = WorkerCommand::Connect {
+            destination: "exit".into(),
+        };
+        core.on_event(WorkerToCore::WorkerCommand { cmd, resp }, results).await;
+        assert!(reply.try_recv().is_err(), "replied before root applied the block");
+        assert_eq!(core.target, None);
+        let (request_id, tunnel) = lockdown_request(from_core).expect("asked root for the block");
+        assert_eq!(tunnel, crate::killswitch::TunnelAccess::Closed);
+        (request_id, reply)
+    }
+
+    // The block must hold before the app hears the connect was accepted.
+    #[tokio::test]
+    async fn an_accepted_connect_asks_root_for_the_block_before_it_replies() {
+        let TestCore {
+            mut core,
+            results,
+            mut from_core,
+            ..
+        } = core_with_routable_exit().await;
+
+        let (request_id, reply) = accepted_connect_awaiting_root(&mut core, &results, &mut from_core).await;
+        let res = Ok(());
+        core.on_event(
+            WorkerToCore::ResponseFromRoot(ResponseFromRoot::KillswitchLockdown { request_id, res }),
+            &results,
+        )
+        .await;
+
+        let reply = reply.await.expect("connect answered");
+        assert!(
+            matches!(reply, Response::Connect(ipc::ConnectResponse::WaitingToConnect { .. })),
+            "{reply:?}"
+        );
+        assert_eq!(core.target.as_deref(), Some("exit"));
+    }
+
+    #[tokio::test]
+    async fn a_block_root_could_not_apply_refuses_the_connect() {
+        let TestCore {
+            mut core,
+            results,
+            mut from_core,
+            ..
+        } = core_with_routable_exit().await;
+
+        let (request_id, reply) = accepted_connect_awaiting_root(&mut core, &results, &mut from_core).await;
+        let res = Err("nft refused".to_string());
+        core.on_event(
+            WorkerToCore::ResponseFromRoot(ResponseFromRoot::KillswitchLockdown { request_id, res }),
+            &results,
+        )
+        .await;
+
+        let reply = reply.await.expect("connect answered");
+        assert!(
+            matches!(&reply, Response::Connect(ipc::ConnectResponse::KillswitchFailed { reason }) if reason == "nft refused"),
+            "{reply:?}"
+        );
+        assert_eq!(core.target, None);
     }
 
     #[tokio::test]

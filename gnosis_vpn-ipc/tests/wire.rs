@@ -118,6 +118,17 @@ fn a_connect_refused_for_another_vpn_names_its_interfaces() {
 }
 
 #[test]
+fn a_connect_refused_for_a_failed_killswitch_names_the_reason() {
+    let response = Response::Connect(ConnectResponse::KillswitchFailed {
+        reason: "nft refused".to_string(),
+    });
+    round_trips(
+        &response,
+        json!({"type": "connect", "data": {"type": "killswitch_failed", "reason": "nft refused"}}),
+    );
+}
+
+#[test]
 fn a_connect_waiting_for_its_probe_names_the_phase() {
     let response = Response::Connect(ConnectResponse::WaitingToConnect {
         destination: Box::new(destination()),

@@ -826,6 +826,10 @@ pub enum ConnectResponse {
     OtherVpnActive {
         interfaces: Vec<String>,
     },
+    /// Root could not apply the block, so the connect was not accepted.
+    KillswitchFailed {
+        reason: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
