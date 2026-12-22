@@ -843,9 +843,6 @@ mod tests {
     fn lockdown_request(request_id: u64) -> CoreToWorker {
         CoreToWorker::RequestToRoot(RequestToRoot::KillswitchLockdown {
             request_id,
-            peer_ips: Vec::new(),
-            peer_hosts: Default::default(),
-            blokli_ip: std::net::Ipv4Addr::LOCALHOST,
             tunnel: gnosis_vpn_lib::killswitch::TunnelAccess::Closed,
         })
     }
