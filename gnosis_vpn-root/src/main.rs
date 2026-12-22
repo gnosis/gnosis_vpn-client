@@ -1127,8 +1127,10 @@ impl DaemonState {
                 }
             }
             CommandRoute::Root(root_cmd) => {
-                let changes_intent = matches!(root_cmd, RootCommand::StopClient | RootCommand::SetMode(_));
+                let is_stop = matches!(root_cmd, RootCommand::StopClient);
                 let response = self.incoming_root_command(root_cmd, peer_uid).await?;
+                let switched_mode = matches!(response, Response::SetMode(ipc::SetModeResponse::Switching));
+                let changes_intent = is_stop || switched_mode;
                 let reply = match self.unsaved_state_error() {
                     Some(error) if changes_intent => Reply::Err { error },
                     _ => Reply::Ok { response },
@@ -1423,7 +1425,11 @@ impl DaemonState {
             }
             self.sync_idle_hold().await;
         }
-        let changes_intent = matches!(resp, Response::Connect(_) | Response::Disconnect(_));
+        let accepted_connect = matches!(
+            resp,
+            Response::Connect(ipc::ConnectResponse::Connecting { .. } | ipc::ConnectResponse::WaitingToConnect { .. })
+        );
+        let changes_intent = accepted_connect || matches!(resp, Response::Disconnect(_));
         let reply = match self.unsaved_state_error() {
             Some(error) if changes_intent => Reply::Err { error },
             _ => Reply::Ok { response: resp },
@@ -2921,6 +2927,57 @@ mod tests {
             })
         ));
         Ok(())
+    }
+
+    // A refused connect changed nothing a restart resumes, so an earlier failed write must not hide the refusal.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_refused_connect_passes_an_unsaved_state_through() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (mut state, _applied) = daemon_state(dir.path());
+        state.state_not_saved = Some("earlier write failed".to_string());
+        let (resp, reply) = oneshot::channel();
+        state.pending_response_counter = 1;
+        state.pending_responses.insert(1, resp);
+        let refused = Response::Connect(ipc::ConnectResponse::DestinationNotFound);
+
+        let _ = state.incoming_worker_response(1, refused).await;
+
+        let reply = reply.await.expect("reply");
+        assert!(
+            matches!(
+                reply,
+                Reply::Ok {
+                    response: Response::Connect(ipc::ConnectResponse::DestinationNotFound)
+                }
+            ),
+            "{reply:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_unchanged_mode_passes_an_unsaved_state_through() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (mut state, _applied) = daemon_state(dir.path());
+        state.state_not_saved = Some("earlier write failed".to_string());
+        let (resp, reply) = oneshot::channel();
+        let socket_cmd = SocketCmd {
+            request: Request::SetMode { mode: state.mode },
+            resp,
+            peer_uid: 0,
+        };
+
+        let _ = state.incoming_socket_command(socket_cmd).await;
+
+        let reply = reply.await.expect("reply");
+        assert!(
+            matches!(
+                reply,
+                Reply::Ok {
+                    response: Response::SetMode(ipc::SetModeResponse::Unchanged)
+                }
+            ),
+            "{reply:?}"
+        );
     }
 
     async fn disconnect_without_a_worker(state: &mut DaemonState) -> Result<Reply, oneshot::error::RecvError> {
