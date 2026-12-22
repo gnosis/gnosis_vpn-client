@@ -101,8 +101,8 @@ pub enum ServiceError {
     /// Root runs the service, it never owns a worker.
     #[error("run `start-client` as a regular user - root cannot own the worker client")]
     RootCannotOwnWorker,
-    /// The change took effect, but a restart would bring back the previous killswitch state.
-    #[error("the killswitch state could not be saved, a restart may undo this: {reason}")]
+    /// Root could not write its killswitch state, so a restart may not resume what was asked.
+    #[error("the killswitch state could not be saved: {reason}")]
     StateNotSaved { reason: String },
 }
 
