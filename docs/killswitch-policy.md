@@ -27,10 +27,11 @@ The decisions live in `gnosis_vpn-root/src/killswitch_policy.rs`; the firewall r
   shows and what decides who may change state. Blocked and the first Connecting step emit the same
   `Closed` rules.
 - While Connecting, the worker's peer and Blokli addresses pass outside the tunnel. On an accepted
-  connect the worker asks for `Closed` and replies only once root applied it; if root cannot, the
-  reply is `KillswitchFailed` and nothing is targeted. The connection's own `KillswitchLockdown`
-  steps then re-assert it on every attempt. Root refuses a request a lift overtook, unless a target
-  or a later Connect stands, so a Disconnect racing the accept ends Off.
+  connect from Off the worker asks for `Closed` and replies only once root applied it; if root
+  cannot, the reply is `KillswitchFailed` and nothing is targeted. A switch to another exit keeps
+  the armed state and replies at once. The connection's own `KillswitchLockdown` steps then
+  re-assert it on every attempt. Root refuses a request a lift overtook, unless a target or a later
+  Connect stands, so a Disconnect racing the accept ends Off.
 - **Secured** means a connect was accepted and no Disconnect followed. It is persisted and keeps the
   block across restarts.
 - There is no Disconnecting state: teardown runs before the lift.
