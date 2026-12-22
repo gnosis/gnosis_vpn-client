@@ -2787,11 +2787,19 @@ mod tests {
         state.worker_owner = Some(WorkerOwner::from_uid(dir.path().metadata()?.uid())?);
         state.worker_mode = Some(ipc::Mode::Normal);
 
+        let refused = state.set_killswitch(None, Some(true)).await;
         let _ = state.incoming_worker_response(1, connecting_to("exit-a")).await;
 
         assert!(state.unsaved_state_error().is_none());
         let outcome = state.decide_stop(StopSignal::Terminate, SystemState::Running, Markers::default());
         assert_eq!(outcome, StopOutcome::LiftToOff);
+        assert_eq!(refused, ipc::SetKillswitchResponse::StateUnreadable);
+        let change = state.set_killswitch(None, Some(true)).await;
+        assert!(
+            matches!(change, ipc::SetKillswitchResponse::Applied { .. }),
+            "{change:?}"
+        );
+        assert!(state.persisted.settings.lan_lockdown);
         Ok(())
     }
 
