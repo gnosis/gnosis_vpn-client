@@ -1569,16 +1569,17 @@ impl DaemonState {
         lockdown: Option<bool>,
         lan_lockdown: Option<bool>,
     ) -> ipc::SetKillswitchResponse {
+        // Rewriting an untrusted file would end the block at the next start; only Disconnect may replace it.
+        if self.state_unreadable {
+            tracing::warn!("refusing a killswitch settings change while the persisted state is unreadable");
+            return ipc::SetKillswitchResponse::StateUnreadable;
+        }
         let current = self.persisted.settings;
-        let settings = match killswitch_policy::settings_decision(&self.policy, current, lockdown, lan_lockdown) {
+        let settings = match killswitch_policy::settings_decision(current, lockdown, lan_lockdown) {
             SettingsDecision::Keep => {
                 return ipc::SetKillswitchResponse::Applied {
                     settings: current.reported(),
                 };
-            }
-            SettingsDecision::Refuse => {
-                tracing::warn!("refusing a killswitch settings change while the persisted state is unreadable");
-                return ipc::SetKillswitchResponse::StateUnreadable;
             }
             SettingsDecision::Store(settings) => settings,
         };
@@ -2717,7 +2718,7 @@ mod tests {
         Ok(())
     }
 
-    // The block never applied, so Status stays Off, yet the unreadable file must still survive the stop.
+    // The block never applied, so Status stays Off, yet the unreadable file must survive settings changes and the stop.
     #[tokio::test(flavor = "current_thread")]
     async fn an_unreadable_state_is_kept_when_its_startup_block_fails() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
@@ -2742,6 +2743,8 @@ mod tests {
         assert_eq!(state.policy, ipc::Policy::Off);
         let outcome = state.decide_stop(StopSignal::Terminate, SystemState::Running, Markers::default());
         assert_eq!(outcome, StopOutcome::Keep);
+        let change = state.set_killswitch(Some(true), None).await;
+        assert_eq!(change, ipc::SetKillswitchResponse::StateUnreadable);
         state.disable_killswitch().await;
         let outcome = state.decide_stop(StopSignal::Terminate, SystemState::Running, Markers::default());
         assert_eq!(outcome, StopOutcome::LiftToOff, "a Disconnect replaced the file");
