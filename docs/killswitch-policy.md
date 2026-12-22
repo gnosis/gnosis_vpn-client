@@ -61,7 +61,7 @@ A failed reconnect stays Blocked and shows in `Status`. The client never disconn
 
 | OS    | Path                                 | Owner, mode                |
 | ----- | ------------------------------------ | -------------------------- |
-| Linux | `/var/lib/gnosisvpn/killswitch.json` | root, 0600; dir 0700       |
+| Linux | `/var/lib/gnosisvpn/killswitch.json` | root, 0600; dir 0755       |
 | macOS | `/var/db/gnosisvpn/killswitch.json`  | root:wheel, 0600; dir 0700 |
 
 ```rust
