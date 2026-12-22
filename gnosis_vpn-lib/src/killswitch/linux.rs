@@ -663,7 +663,7 @@ mod tests {
 
     /// Sends to a tailnet peer and to MagicDNS under `tunnel`, then resets.
     fn send_on_tailnet(tunnel: &TunnelAccess, tailnet: Option<&Tailnet>) -> [std::io::Result<usize>; 2] {
-        route_into_dummy(TAILNET_IFACE, "100.64.0.0/10");
+        let _net = route_into_dummy(TAILNET_IFACE, "100.64.0.0/10");
         let mut firewall = Firewall::new().expect("firewall");
         firewall.apply_policy(tunnel, false, tailnet).expect("apply policy");
         let peer = send_udp(TAILNET_PEER, None);
@@ -707,6 +707,7 @@ mod tests {
     }
 
     /// Routes `net` into a dummy link, so a send reaches the output hook; dropping it deletes the link.
+    #[must_use = "dropping it deletes the link at once"]
     struct DummyNet {
         iface: String,
     }
