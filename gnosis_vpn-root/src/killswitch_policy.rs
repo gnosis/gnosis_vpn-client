@@ -35,7 +35,8 @@ pub const RESPAWN_MAX_DELAY: Duration = Duration::from_secs(30);
 pub struct PersistedKillswitch {
     /// Some from an accepted connect until a lifting event.
     pub secured: Option<Secured>,
-    pub settings: KillswitchSettings,
+    /// Changed only over IPC.
+    pub settings: ipc::KillswitchSettings,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -48,26 +49,14 @@ pub struct Secured {
     pub keepalive: Duration,
 }
 
-/// Changed only over IPC.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct KillswitchSettings {
-    pub lockdown: bool,
-    pub lan_lockdown: bool,
-}
-
-impl KillswitchSettings {
-    pub fn changed(self, lockdown: Option<bool>, lan_lockdown: Option<bool>) -> Self {
-        KillswitchSettings {
-            lockdown: lockdown.unwrap_or(self.lockdown),
-            lan_lockdown: lan_lockdown.unwrap_or(self.lan_lockdown),
-        }
-    }
-
-    pub fn reported(self) -> ipc::KillswitchSettings {
-        ipc::KillswitchSettings {
-            lockdown: self.lockdown,
-            lan_lockdown: self.lan_lockdown,
-        }
+pub fn changed_settings(
+    current: ipc::KillswitchSettings,
+    lockdown: Option<bool>,
+    lan_lockdown: Option<bool>,
+) -> ipc::KillswitchSettings {
+    ipc::KillswitchSettings {
+        lockdown: lockdown.unwrap_or(current.lockdown),
+        lan_lockdown: lan_lockdown.unwrap_or(current.lan_lockdown),
     }
 }
 
@@ -89,34 +78,6 @@ pub fn lockdown_effect(policy: &ipc::Policy, lockdown: bool) -> LockdownEffect {
         (_, false) if blocked_by_lockdown => LockdownEffect::Lift,
         _ => LockdownEffect::Keep,
     }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SettingsDecision {
-    Keep,
-    Store(KillswitchSettings),
-}
-
-pub fn settings_decision(
-    current: KillswitchSettings,
-    lockdown: Option<bool>,
-    lan_lockdown: Option<bool>,
-) -> SettingsDecision {
-    let settings = current.changed(lockdown, lan_lockdown);
-    if settings == current {
-        return SettingsDecision::Keep;
-    }
-    SettingsDecision::Store(settings)
-}
-
-/// Where Disconnect, StopClient and a lifting stop leave the firewall.
-pub fn policy_after_lift(settings: &KillswitchSettings) -> ipc::Policy {
-    if settings.lockdown {
-        return ipc::Policy::Blocked {
-            reason: ipc::BlockReason::Lockdown,
-        };
-    }
-    ipc::Policy::Off
 }
 
 /// A file root cannot trust must not open the LAN.
@@ -505,16 +466,16 @@ mod tests {
     fn connected() -> PersistedKillswitch {
         PersistedKillswitch {
             secured: Some(secured()),
-            settings: KillswitchSettings::default(),
+            settings: ipc::KillswitchSettings::default(),
         }
     }
 
     fn idle_in_lockdown() -> PersistedKillswitch {
         PersistedKillswitch {
             secured: None,
-            settings: KillswitchSettings {
+            settings: ipc::KillswitchSettings {
                 lockdown: true,
-                ..KillswitchSettings::default()
+                ..ipc::KillswitchSettings::default()
             },
         }
     }
@@ -595,6 +556,23 @@ mod tests {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))?;
         let loaded = load_at(dir.path());
         assert!(matches!(loaded, Err(StateError::Untrusted { .. })), "{loaded:?}");
+        Ok(())
+    }
+
+    // The installer's migration writes this literal; the persisted shape must not drift from it.
+    #[test]
+    fn the_persisted_shape_round_trips() -> anyhow::Result<()> {
+        let written = r#"{"secured":null,"settings":{"lockdown":false,"lan_lockdown":true}}"#;
+        let parsed: PersistedKillswitch = serde_json::from_str(written)?;
+        let expected = PersistedKillswitch {
+            secured: None,
+            settings: ipc::KillswitchSettings {
+                lockdown: false,
+                lan_lockdown: true,
+            },
+        };
+        assert_eq!(parsed, expected);
+        assert_eq!(serde_json::to_string(&parsed)?, written);
         Ok(())
     }
 
@@ -859,19 +837,19 @@ mod tests {
 
     #[test]
     fn a_settings_change_touches_only_the_given_fields() {
-        let current = KillswitchSettings {
+        let current = ipc::KillswitchSettings {
             lockdown: false,
             lan_lockdown: true,
         };
-        let changed = current.changed(Some(true), None);
+        let changed = changed_settings(current, Some(true), None);
         assert_eq!(
             changed,
-            KillswitchSettings {
+            ipc::KillswitchSettings {
                 lockdown: true,
                 lan_lockdown: true,
             }
         );
-        assert_eq!(current.changed(None, None), current);
+        assert_eq!(changed_settings(current, None, None), current);
     }
 
     #[test]
@@ -914,38 +892,6 @@ mod tests {
     }
 
     #[test]
-    fn disconnect_under_lockdown_returns_to_blocked() {
-        let settings = idle_in_lockdown().settings;
-        assert_eq!(
-            policy_after_lift(&settings),
-            ipc::Policy::Blocked {
-                reason: ipc::BlockReason::Lockdown
-            }
-        );
-    }
-
-    #[test]
-    fn a_settings_change_is_stored() {
-        let change = settings_decision(KillswitchSettings::default(), Some(true), None);
-        let expected = KillswitchSettings {
-            lockdown: true,
-            ..KillswitchSettings::default()
-        };
-        assert_eq!(change, SettingsDecision::Store(expected));
-    }
-
-    #[test]
-    fn an_unchanged_setting_is_kept() {
-        let change = settings_decision(KillswitchSettings::default(), Some(false), None);
-        assert_eq!(change, SettingsDecision::Keep);
-    }
-
-    #[test]
-    fn disconnect_without_lockdown_goes_off() {
-        assert_eq!(policy_after_lift(&KillswitchSettings::default()), ipc::Policy::Off);
-    }
-
-    #[test]
     fn lockdown_keeps_a_crashed_worker_on_the_reconnect_path() {
         let action = worker_exit_action(Shutdown::None, WorkerExit::Crashed, &connected_in_lockdown());
         assert_eq!(action, WorkerExitAction::RespawnAfterBackoff);
@@ -955,9 +901,9 @@ mod tests {
     fn lan_lockdown_comes_from_the_persisted_settings() {
         let persisted = PersistedKillswitch {
             secured: None,
-            settings: KillswitchSettings {
+            settings: ipc::KillswitchSettings {
                 lan_lockdown: true,
-                ..KillswitchSettings::default()
+                ..ipc::KillswitchSettings::default()
             },
         };
         assert!(lan_lockdown_in_force(&Ok(Some(persisted))));

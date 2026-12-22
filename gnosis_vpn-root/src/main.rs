@@ -34,8 +34,8 @@ use gnosis_vpn_lib::worker_identity;
 use gnosis_vpn_lib::{dirs, hopr, logging, ping, socket};
 
 use killswitch_policy::{
-    LockdownEffect, Markers, PersistedKillswitch, Secured, SettingsDecision, StartupPlan, StopOutcome, StopSignal,
-    SystemState, WorkerExitAction,
+    LockdownEffect, Markers, PersistedKillswitch, Secured, StartupPlan, StopOutcome, StopSignal, SystemState,
+    WorkerExitAction,
 };
 use routing_actor::ExitFirewall;
 
@@ -1543,9 +1543,10 @@ impl DaemonState {
         self.killswitch_holder = None;
         self.respawn_at = None;
         self.set_secured(None).await;
-        match killswitch_policy::policy_after_lift(&self.persisted.settings) {
-            ipc::Policy::Blocked { reason } => self.block(reason).await,
-            _ => self.lift_to_off().await,
+        if self.persisted.settings.lockdown {
+            self.block(ipc::BlockReason::Lockdown).await;
+        } else {
+            self.lift_to_off().await;
         }
     }
 
@@ -1574,7 +1575,7 @@ impl DaemonState {
     fn killswitch_status(&self) -> ipc::KillswitchStatus {
         ipc::KillswitchStatus {
             policy: self.policy.clone(),
-            settings: self.persisted.settings.reported(),
+            settings: self.persisted.settings,
         }
     }
 
@@ -1590,14 +1591,10 @@ impl DaemonState {
             return ipc::SetKillswitchResponse::StateUnreadable;
         }
         let current = self.persisted.settings;
-        let settings = match killswitch_policy::settings_decision(current, lockdown, lan_lockdown) {
-            SettingsDecision::Keep => {
-                return ipc::SetKillswitchResponse::Applied {
-                    settings: current.reported(),
-                };
-            }
-            SettingsDecision::Store(settings) => settings,
-        };
+        let settings = killswitch_policy::changed_settings(current, lockdown, lan_lockdown);
+        if settings == current {
+            return ipc::SetKillswitchResponse::Applied { settings };
+        }
         let changed = PersistedKillswitch {
             settings,
             ..self.persisted.clone()
@@ -1605,9 +1602,7 @@ impl DaemonState {
         if let Err(error) = killswitch_policy::store_at(&self.state_dir, &changed) {
             tracing::error!(%error, "failed to persist killswitch settings - keeping the previous ones");
             self.state_not_saved = Some(error.to_string());
-            return ipc::SetKillswitchResponse::Applied {
-                settings: current.reported(),
-            };
+            return ipc::SetKillswitchResponse::Applied { settings: current };
         }
         self.state_not_saved = None;
         self.persisted = changed;
@@ -1627,9 +1622,7 @@ impl DaemonState {
             LockdownEffect::Lift => self.lift_to_off().await,
             LockdownEffect::Keep => {}
         }
-        ipc::SetKillswitchResponse::Applied {
-            settings: settings.reported(),
-        }
+        ipc::SetKillswitchResponse::Applied { settings }
     }
 
     async fn incoming_worker_request(&mut self, request: RequestToRoot) -> Result<(), exitcode::ExitCode> {
@@ -2879,6 +2872,30 @@ mod tests {
 
             tokio::task::yield_now().await;
             assert_eq!(lan_rx.try_recv().ok(), Some(false), "connect: {replace_with_connect}");
+        }
+        Ok(())
+    }
+
+    // Lockdown lowers a lift only to Blocked; without it the firewall goes Off.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_disconnect_under_lockdown_returns_to_blocked() -> anyhow::Result<()> {
+        for lockdown in [true, false] {
+            let dir = tempfile::tempdir()?;
+            let (mut state, mut applied) = daemon_state(dir.path());
+            accepted_connect_without_rules(&mut state);
+            state.persisted.settings.lockdown = lockdown;
+
+            state.disable_killswitch().await;
+
+            let expected = match lockdown {
+                true => ipc::Policy::Blocked {
+                    reason: ipc::BlockReason::Lockdown,
+                },
+                false => ipc::Policy::Off,
+            };
+            assert_eq!(state.policy, expected, "lockdown: {lockdown}");
+            let closed = last_applied(&mut applied) == Some(TunnelAccess::Closed);
+            assert_eq!(closed, lockdown, "lockdown: {lockdown}");
         }
         Ok(())
     }
