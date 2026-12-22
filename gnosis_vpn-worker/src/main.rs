@@ -64,6 +64,27 @@ enum NetworkLookup {
     Found(Box<worker_params::WorkerParams>),
 }
 
+/// The worker-core channels: the loop keeps its ends, `start_core` hands the core's on.
+struct CoreLink {
+    to_core: mpsc::Sender<WorkerToCore>,
+    core_inbox: Option<mpsc::Receiver<WorkerToCore>>,
+    core_outbox: mpsc::Sender<CoreToWorker>,
+    from_core: mpsc::Receiver<CoreToWorker>,
+}
+
+impl CoreLink {
+    fn new() -> Self {
+        let (to_core, core_inbox) = mpsc::channel(32);
+        let (core_outbox, from_core) = mpsc::channel(32);
+        Self {
+            to_core,
+            core_inbox: Some(core_inbox),
+            core_outbox,
+            from_core,
+        }
+    }
+}
+
 enum IncomingResolution {
     ResponseToCore(Box<ResponseFromRoot>),
     RoundtripViaCore(Box<(command::WorkerCommand, u64)>),
@@ -209,7 +230,7 @@ async fn daemon(args: cli::Cli) -> Result<(), exitcode::ExitCode> {
 
     // enter main loop
     let mut state = State::new(writer, startup_log);
-    let res = state.daemon_loop(socket_receiver).await;
+    let res = state.daemon_loop(socket_receiver, CoreLink::new()).await;
 
     // cancel running tasks and run teardown logic
     state.teardown().await;
@@ -543,11 +564,15 @@ impl State {
     async fn daemon_loop(
         &mut self,
         mut socket_receiver: mpsc::Receiver<RootToWorker>,
+        core_link: CoreLink,
     ) -> Result<(), exitcode::ExitCode> {
         startup_event!(self.startup_log, info, "entering worker main loop");
-        let (worker_to_core_sender, worker_to_core_receiver) = mpsc::channel::<WorkerToCore>(32);
-        let (core_to_worker_sender, mut core_to_worker_receiver) = mpsc::channel::<CoreToWorker>(32);
-        let mut worker_to_core_receiver_wrapper = Some(worker_to_core_receiver);
+        let CoreLink {
+            to_core: worker_to_core_sender,
+            core_inbox: mut worker_to_core_receiver_wrapper,
+            core_outbox: core_to_worker_sender,
+            from_core: mut core_to_worker_receiver,
+        } = core_link;
         let mut core_replies = tokio::task::JoinSet::new();
         loop {
             tokio::select! {
@@ -630,6 +655,8 @@ impl State {
 mod tests {
     use std::io::Write;
 
+    use gnosis_vpn_lib::event::RequestToRoot;
+
     use super::*;
 
     fn pending(issue: Option<ipc::StartupIssue>) -> PendingStartup {
@@ -710,6 +737,82 @@ mod tests {
                 id: 7
             }
         ));
+    }
+
+    fn lockdown_request(request_id: u64) -> CoreToWorker {
+        CoreToWorker::RequestToRoot(RequestToRoot::KillswitchLockdown {
+            request_id,
+            peer_ips: Vec::new(),
+            peer_hosts: Default::default(),
+            blokli_ip: std::net::Ipv4Addr::LOCALHOST,
+            tunnel: gnosis_vpn_lib::killswitch::TunnelAccess::Closed,
+        })
+    }
+
+    // The core replies to a connect only after root applied the block, through this same loop.
+    #[tokio::test]
+    async fn a_connect_waiting_for_root_keeps_the_loop_serving_root() {
+        let (worker_end, root_end) = TokioUnixStream::pair().expect("socket pair");
+        let (_, writer) = io::split(worker_end);
+        let mut from_worker = BufReader::new(root_end).lines();
+        let mut state = State::new(BufWriter::new(writer), StartupLog::Full);
+        let mut core_link = CoreLink::new();
+        let mut core_inbox = core_link.core_inbox.take().expect("core inbox");
+        let core_outbox = core_link.core_outbox.clone();
+        let (to_worker, socket_receiver) = mpsc::channel(8);
+
+        let core = async {
+            let Some(WorkerToCore::WorkerCommand { resp, .. }) = core_inbox.recv().await else {
+                panic!("the connect reaches the core");
+            };
+            core_outbox.send(lockdown_request(3)).await.expect("worker listens");
+            let root_answer = core_inbox.recv().await;
+            assert!(
+                matches!(
+                    root_answer,
+                    Some(WorkerToCore::ResponseFromRoot(ResponseFromRoot::KillswitchLockdown {
+                        request_id: 3,
+                        res: Ok(())
+                    }))
+                ),
+                "{root_answer:?}"
+            );
+            let reply = ipc::ConnectResponse::DestinationNotFound;
+            resp.send(ipc::Response::Connect(reply))
+                .expect("worker awaits the reply");
+        };
+        let root = async {
+            let cmd = command::WorkerCommand::Connect {
+                destination: "exit".into(),
+            };
+            let connect = RootToWorker::WorkerCommand { cmd, id: 7 };
+            to_worker.send(connect).await.expect("worker listens");
+            let line = from_worker.next_line().await.expect("readable").expect("a line");
+            let request = serde_json::from_str::<WorkerToRoot>(&line).expect("valid message");
+            assert!(
+                matches!(
+                    request,
+                    WorkerToRoot::RequestToRoot(RequestToRoot::KillswitchLockdown { request_id: 3, .. })
+                ),
+                "{request:?}"
+            );
+            let res = Ok(());
+            let applied = RootToWorker::ResponseFromRoot(ResponseFromRoot::KillswitchLockdown { request_id: 3, res });
+            to_worker.send(applied).await.expect("worker listens");
+            let line = from_worker.next_line().await.expect("readable").expect("a line");
+            let reply = serde_json::from_str::<WorkerToRoot>(&line).expect("valid message");
+            assert!(matches!(reply, WorkerToRoot::Response { id: 7, .. }), "{reply:?}");
+        };
+        let round_trip = async {
+            tokio::select! {
+                res = state.daemon_loop(socket_receiver, core_link) => panic!("the loop ended early: {res:?}"),
+                _ = async { tokio::join!(core, root) } => {}
+            }
+        };
+
+        tokio::time::timeout(Duration::from_secs(5), round_trip)
+            .await
+            .expect("the loop stopped serving root while the connect waited");
     }
 
     #[test]
