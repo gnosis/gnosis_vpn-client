@@ -34,8 +34,8 @@ use gnosis_vpn_lib::worker_identity;
 use gnosis_vpn_lib::{dirs, hopr, logging, ping, socket};
 
 use killswitch_policy::{
-    LockdownEffect, Markers, PersistedKillswitch, Secured, SettingsDecision, StartupPlan, StopOutcome, StopSignal,
-    SystemState, WorkerExitAction,
+    LockdownEffect, Markers, PersistedKillswitch, Secured, StartupPlan, StopOutcome, StopSignal, SystemState,
+    WorkerExitAction,
 };
 use routing_actor::ExitFirewall;
 
@@ -1184,7 +1184,10 @@ impl DaemonState {
                 }
             }
             CommandRoute::Root(root_cmd) => {
-                let changes_intent = matches!(root_cmd, RootCommand::StopClient | RootCommand::SetMode(_));
+                let changes_intent = matches!(
+                    root_cmd,
+                    RootCommand::StopClient | RootCommand::SetMode(_) | RootCommand::SetKillswitch { .. }
+                );
                 let response = self.incoming_root_command(root_cmd, peer_uid).await?;
                 let reply = match self.unsaved_state_error() {
                     Some(error) if changes_intent => Reply::Err { error },
@@ -1312,7 +1315,7 @@ impl DaemonState {
             }
             RootCommand::StartClient(keepalive) => match (self.shutdown_ongoing, &self.worker_child) {
                 (Shutdown::None, Some(_)) => {
-                    self.remember_keepalive(keepalive);
+                    self.remember_keepalive(keepalive).await;
                     let _ = self
                         .keep_alive_instruction_sender
                         .send(KeepAliveInstruction::SetDuration(keepalive))
@@ -1474,7 +1477,7 @@ impl DaemonState {
                             mode: self.mode,
                             keepalive: self.keepalive,
                         };
-                        self.set_secured(Some(secured));
+                        self.set_secured(Some(secured)).await;
                     }
                     self.target_dest_id = Some(target);
                 }
@@ -1546,13 +1549,15 @@ impl DaemonState {
     /// Lifting: what Disconnect and StopClient do; lockdown lowers only to Blocked.
     async fn disable_killswitch(&mut self) {
         self.lifted_through_id = self.pending_response_counter;
-        self.state_unreadable = false;
+        // A Disconnect ends the unreadable state even when the write below fails.
+        self.end_unreadable_state().await;
         self.killswitch_holder = None;
         self.respawn_at = None;
-        self.set_secured(None);
-        match killswitch_policy::policy_after_lift(&self.persisted.settings) {
-            ipc::Policy::Blocked { reason } => self.block(reason).await,
-            _ => self.lift_to_off().await,
+        self.set_secured(None).await;
+        if self.persisted.settings.lockdown {
+            self.block(ipc::BlockReason::Lockdown).await;
+        } else {
+            self.lift_to_off().await;
         }
     }
 
@@ -1581,7 +1586,7 @@ impl DaemonState {
     fn killswitch_status(&self) -> ipc::KillswitchStatus {
         ipc::KillswitchStatus {
             policy: self.policy.clone(),
-            settings: self.persisted.settings.reported(),
+            settings: self.persisted.settings,
             tailscale_installed: gnosis_vpn_lib::tailnet::tailscale_installed(),
         }
     }
@@ -1594,25 +1599,21 @@ impl DaemonState {
             return ipc::SetKillswitchResponse::StateUnreadable;
         }
         let current = self.persisted.settings;
-        let settings = match killswitch_policy::settings_decision(current, change) {
-            SettingsDecision::Keep => {
-                return ipc::SetKillswitchResponse::Applied {
-                    settings: current.reported(),
-                };
-            }
-            SettingsDecision::Store(settings) => settings,
-        };
+        let settings = killswitch_policy::changed_settings(current, change);
+        if settings == current {
+            return ipc::SetKillswitchResponse::Applied { settings };
+        }
         let changed = PersistedKillswitch {
             settings,
             ..self.persisted.clone()
         };
         if let Err(error) = killswitch_policy::store_at(&self.state_dir, &changed) {
             tracing::error!(%error, "failed to persist killswitch settings - keeping the previous ones");
-            return ipc::SetKillswitchResponse::Applied {
-                settings: current.reported(),
-            };
+            self.state_not_saved = Some(error.to_string());
+            return ipc::SetKillswitchResponse::Applied { settings: current };
         }
         let tailnet_changed = settings.allow_tailnet != self.persisted.settings.allow_tailnet;
+        self.state_not_saved = None;
         self.persisted = changed;
         tracing::info!(
             lockdown = settings.lockdown,
@@ -1646,9 +1647,7 @@ impl DaemonState {
             LockdownEffect::Lift => self.lift_to_off().await,
             LockdownEffect::Keep => {}
         }
-        ipc::SetKillswitchResponse::Applied {
-            settings: settings.reported(),
-        }
+        ipc::SetKillswitchResponse::Applied { settings }
     }
 
     async fn incoming_worker_request(&mut self, request: RequestToRoot) -> Result<(), exitcode::ExitCode> {
@@ -1888,18 +1887,32 @@ impl DaemonState {
     }
 
     /// Always writes, so a lift also replaces an unreadable file.
-    fn set_secured(&mut self, secured: Option<Secured>) {
+    async fn set_secured(&mut self, secured: Option<Secured>) {
         self.persisted.secured = secured;
         match killswitch_policy::store_at(&self.state_dir, &self.persisted) {
             Ok(()) => {
                 self.state_not_saved = None;
-                self.state_unreadable = false;
+                self.end_unreadable_state().await;
             }
             Err(error) => {
                 tracing::error!(%error, "failed to persist killswitch state");
                 self.state_not_saved = Some(error.to_string());
             }
         }
+    }
+
+    /// Startup locked the LAN for the untrusted file; from here the persisted settings decide.
+    async fn end_unreadable_state(&mut self) {
+        if !self.state_unreadable {
+            return;
+        }
+        self.state_unreadable = false;
+        let _ = self
+            .routing_actor_sender
+            .send(routing_actor::Msg::SetLanLockdown {
+                lan_lockdown: self.persisted.settings.lan_lockdown,
+            })
+            .await;
     }
 
     /// A command that changes what a restart resumes must not be acknowledged while the disk lags behind.
@@ -1968,16 +1981,16 @@ impl DaemonState {
             StopOutcome::Keep => {
                 // Retries an earlier failed write, so the next root resumes what this one held.
                 if self.state_not_saved.is_some() {
-                    self.set_secured(self.persisted.secured.clone());
+                    self.set_secured(self.persisted.secured.clone()).await;
                 }
                 ExitFirewall::Keep
             }
             StopOutcome::LiftToOff => {
-                self.set_secured(None);
+                self.set_secured(None).await;
                 ExitFirewall::Reset
             }
             StopOutcome::LiftToBlocked => {
-                self.set_secured(None);
+                self.set_secured(None).await;
                 self.block(ipc::BlockReason::Lockdown).await;
                 ExitFirewall::Keep
             }
@@ -2305,7 +2318,7 @@ impl DaemonState {
 
     /// Ignite runs the countdown, so a carried target must suspend it again right away.
     async fn ignite_idle_countdown(&mut self, keepalive: Duration) {
-        self.remember_keepalive(keepalive);
+        self.remember_keepalive(keepalive).await;
         let _ = self
             .keep_alive_instruction_sender
             .send(KeepAliveInstruction::Ignite(keepalive))
@@ -2315,7 +2328,7 @@ impl DaemonState {
     }
 
     /// A secured target saves the new duration, so a resume after a restart idles out the same.
-    fn remember_keepalive(&mut self, keepalive: Duration) {
+    async fn remember_keepalive(&mut self, keepalive: Duration) {
         self.keepalive = keepalive;
         let Some(secured) = &self.persisted.secured else {
             return;
@@ -2327,7 +2340,7 @@ impl DaemonState {
             keepalive,
             ..secured.clone()
         };
-        self.set_secured(Some(updated));
+        self.set_secured(Some(updated)).await;
     }
 
     /// A target or a user probe holds the idle countdown; Suspend/Resume go out only on change.
@@ -2862,6 +2875,74 @@ mod tests {
         Ok(())
     }
 
+    // Startup locked the LAN for the untrusted file; the replacement's settings must reach the firewall.
+    #[tokio::test(flavor = "current_thread")]
+    async fn replacing_an_unreadable_state_syncs_lan_lockdown() -> anyhow::Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        for replace_with_connect in [false, true] {
+            let dir = tempfile::tempdir()?;
+            let (mut state, _applied) = daemon_state(dir.path());
+            let (recording_sender, mut recording_actor) = mpsc::channel(32);
+            let (lan_tx, mut lan_rx) = mpsc::unbounded_channel();
+            tokio::spawn(async move {
+                while let Some(msg) = recording_actor.recv().await {
+                    match msg {
+                        routing_actor::Msg::ApplyPolicy { reply, .. } => {
+                            let _ = reply.send(Ok(()));
+                        }
+                        routing_actor::Msg::SetLanLockdown { lan_lockdown } => {
+                            let _ = lan_tx.send(lan_lockdown);
+                        }
+                        _ => {}
+                    }
+                }
+            });
+            state.routing_actor_sender = recording_sender;
+            state
+                .apply_startup_plan(StartupPlan::Block {
+                    reason: ipc::BlockReason::StateUnreadable,
+                    resume: None,
+                })
+                .await;
+
+            if replace_with_connect {
+                state.worker_owner = Some(WorkerOwner::from_uid(dir.path().metadata()?.uid())?);
+                state.worker_mode = Some(ipc::Mode::Normal);
+                let _ = state.incoming_worker_response(1, connecting_to("exit-a")).await;
+            } else {
+                state.disable_killswitch().await;
+            }
+
+            tokio::task::yield_now().await;
+            assert_eq!(lan_rx.try_recv().ok(), Some(false), "connect: {replace_with_connect}");
+        }
+        Ok(())
+    }
+
+    // Lockdown lowers a lift only to Blocked; without it the firewall goes Off.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_disconnect_under_lockdown_returns_to_blocked() -> anyhow::Result<()> {
+        for lockdown in [true, false] {
+            let dir = tempfile::tempdir()?;
+            let (mut state, mut applied) = daemon_state(dir.path());
+            accepted_connect_without_rules(&mut state);
+            state.persisted.settings.lockdown = lockdown;
+
+            state.disable_killswitch().await;
+
+            let expected = match lockdown {
+                true => ipc::Policy::Blocked {
+                    reason: ipc::BlockReason::Lockdown,
+                },
+                false => ipc::Policy::Off,
+            };
+            assert_eq!(state.policy, expected, "lockdown: {lockdown}");
+            let closed = last_applied(&mut applied) == Some(TunnelAccess::Closed);
+            assert_eq!(closed, lockdown, "lockdown: {lockdown}");
+        }
+        Ok(())
+    }
+
     // No worker asked for these rules, so the stop must not read as a connect in progress.
     #[tokio::test(flavor = "current_thread")]
     async fn a_lockdown_stop_blocks_for_lockdown() -> anyhow::Result<()> {
@@ -2898,12 +2979,14 @@ mod tests {
         );
         std::fs::write(&state.config_path, config)?;
         state.mode = ipc::Mode::Bootstrap;
-        state.set_secured(Some(Secured {
-            owner_uid: ALICE,
-            target: ipc::DestinationId::from("exit-a".to_string()),
-            mode: ipc::Mode::Bootstrap,
-            keepalive: Duration::from_secs(60),
-        }));
+        state
+            .set_secured(Some(Secured {
+                owner_uid: ALICE,
+                target: ipc::DestinationId::from("exit-a".to_string()),
+                mode: ipc::Mode::Bootstrap,
+                keepalive: Duration::from_secs(60),
+            }))
+            .await;
         state.policy = ipc::Policy::Connected;
         state.target_dest_id = Some("exit-a".to_string());
 
@@ -3152,6 +3235,38 @@ mod tests {
         ));
     }
 
+    // A setting the disk did not take is not in force, so the caller must not see success.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_killswitch_setting_that_could_not_be_saved_is_reported() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (mut state, _applied) = daemon_state(dir.path());
+        state.state_dir = unwritable_state_dir(dir.path());
+        let (resp, reply) = oneshot::channel();
+
+        let socket_cmd = SocketCmd {
+            request: Request::SetKillswitch {
+                lockdown: Some(true),
+                lan_lockdown: None,
+                allow_tailnet: None,
+            },
+            resp,
+            peer_uid: 0,
+        };
+        let _ = state.incoming_socket_command(socket_cmd).await;
+
+        let reply = reply.await;
+        assert!(
+            matches!(
+                reply,
+                Ok(Reply::Err {
+                    error: ServiceError::StateNotSaved { .. }
+                })
+            ),
+            "{reply:?}"
+        );
+        assert!(!state.persisted.settings.lockdown);
+    }
+
     // An acknowledged connect that the disk did not take would not survive a restart.
     #[tokio::test(flavor = "current_thread")]
     async fn a_connect_that_could_not_be_saved_is_reported() -> anyhow::Result<()> {
@@ -3239,7 +3354,7 @@ mod tests {
         let (mut state, _applied) = daemon_state(dir.path());
         accepted_connect_without_rules(&mut state);
 
-        state.remember_keepalive(Duration::from_secs(900));
+        state.remember_keepalive(Duration::from_secs(900)).await;
 
         let saved = killswitch_policy::load_at(dir.path())?.and_then(|persisted| persisted.secured);
         assert_eq!(saved.map(|secured| secured.keepalive), Some(Duration::from_secs(900)));

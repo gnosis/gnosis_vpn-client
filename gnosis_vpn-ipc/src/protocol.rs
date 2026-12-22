@@ -181,6 +181,8 @@ pub struct KillswitchSettings {
     /// No LAN access outside the tunnel while the killswitch is up.
     pub lan_lockdown: bool,
     /// Tailnet traffic passes next to an up tunnel.
+    // Root's state files written before this setting existed lack the key.
+    #[serde(default)]
     pub allow_tailnet: bool,
 }
 
