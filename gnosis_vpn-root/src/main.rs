@@ -1457,6 +1457,7 @@ impl DaemonState {
                         self.set_secured(Some(secured));
                     }
                     self.target_dest_id = Some(target);
+                    self.arm_at_connect(&resp).await;
                 }
                 None => tracing::debug!(id = %destination.id, "ignoring connect response from the previous mode"),
             }
@@ -1512,6 +1513,23 @@ impl DaemonState {
             self.respawn_backoff = killswitch_policy::respawn_backoff();
         }
         res
+    }
+
+    /// The killswitch is hot from the accepted click; the worker's later steps take over from Closed.
+    async fn arm_at_connect(&mut self, resp: &Response) {
+        let accepted = matches!(
+            resp,
+            Response::Connect(ipc::ConnectResponse::Connecting { .. } | ipc::ConnectResponse::WaitingToConnect { .. })
+        );
+        // Any other policy already has rules up, and Closed would step a running attempt back.
+        let unarmed = self.policy == ipc::Policy::Off;
+        let running = matches!(self.shutdown_ongoing, Shutdown::None);
+        if !(accepted && unarmed && running) {
+            return;
+        }
+        if let Err(error) = self.apply_killswitch(TunnelAccess::Closed).await {
+            tracing::error!(%error, "failed to arm the killswitch for an accepted connect");
+        }
     }
 
     /// Closed rules that no worker asked for, so no holder; Status never says Blocked without them.
@@ -2769,20 +2787,98 @@ mod tests {
         assert_eq!(state.policy, ipc::Policy::Connected);
     }
 
+    fn destination(id: &str) -> Box<ipc::Destination> {
+        Box::new(ipc::Destination {
+            id: id.to_string().into(),
+            meta: ipc::Meta::default(),
+            geo: None,
+            address: ipc::Address::new([1; 20]),
+            hops: ipc::Hops::try_from(1).expect("hops"),
+            gnosis_vpn_server: "10.0.0.1:8000".parse().expect("addr"),
+            wireguard_server: "10.0.0.1:51820".parse().expect("addr"),
+            source: ipc::DestinationSource::Discovered,
+            overrides: ipc::Overrides::default(),
+        })
+    }
+
     fn connecting_to(id: &str) -> Response {
         Response::Connect(ipc::ConnectResponse::Connecting {
-            destination: Box::new(ipc::Destination {
-                id: id.to_string().into(),
-                meta: ipc::Meta::default(),
-                geo: None,
-                address: ipc::Address::new([1; 20]),
-                hops: ipc::Hops::try_from(1).expect("hops"),
-                gnosis_vpn_server: "10.0.0.1:8000".parse().expect("addr"),
-                wireguard_server: "10.0.0.1:51820".parse().expect("addr"),
-                source: ipc::DestinationSource::Discovered,
-                overrides: ipc::Overrides::default(),
-            }),
+            destination: destination(id),
         })
+    }
+
+    // The block must hold from the click, not only from the worker's first lockdown step.
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_accepted_connect_applies_closed_rules_before_the_worker_arms() -> anyhow::Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        let accepted = [
+            connecting_to("exit-a"),
+            Response::Connect(ipc::ConnectResponse::WaitingToConnect {
+                destination: destination("exit-a"),
+                route_health: ipc::RouteHealthState::Probing,
+            }),
+        ];
+        for reply in accepted {
+            let dir = tempfile::tempdir()?;
+            let (mut state, mut applied) = daemon_state(dir.path());
+            let owner_uid = dir.path().metadata()?.uid();
+            state.worker_owner = Some(WorkerOwner::from_uid(owner_uid)?);
+            state.worker_mode = Some(ipc::Mode::Normal);
+
+            let _ = state.incoming_worker_response(1, reply.clone()).await;
+
+            assert_eq!(last_applied(&mut applied), Some(TunnelAccess::Closed), "{reply:?}");
+            assert_eq!(state.policy, ipc::Policy::Connecting, "{reply:?}");
+            assert_eq!(state.killswitch_holder, Some(owner_uid), "{reply:?}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_refused_or_stale_connect_applies_nothing() -> anyhow::Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        let refused = [
+            Response::Connect(ipc::ConnectResponse::DestinationNotFound),
+            Response::Connect(ipc::ConnectResponse::OtherVpnActive {
+                interfaces: vec!["wg0".to_string()],
+            }),
+            Response::Connect(ipc::ConnectResponse::UnableToConnect {
+                destination: destination("exit-a"),
+                route_health: ipc::RouteHealthState::NotAllowed,
+            }),
+            Response::Connect(ipc::ConnectResponse::AlreadyConnected {
+                destination: destination("exit-a"),
+            }),
+        ];
+        for reply in refused {
+            let dir = tempfile::tempdir()?;
+            let (mut state, mut applied) = daemon_state(dir.path());
+            state.worker_owner = Some(WorkerOwner::from_uid(dir.path().metadata()?.uid())?);
+            state.worker_mode = Some(ipc::Mode::Normal);
+
+            let _ = state.incoming_worker_response(1, reply.clone()).await;
+
+            assert_eq!(last_applied(&mut applied), None, "{reply:?}");
+            assert_eq!(state.policy, ipc::Policy::Off, "{reply:?}");
+        }
+
+        let dir = tempfile::tempdir()?;
+        let (mut state, mut applied) = daemon_state(dir.path());
+        state.worker_owner = Some(WorkerOwner::from_uid(dir.path().metadata()?.uid())?);
+        state.worker_mode = Some(ipc::Mode::Normal);
+        state.pending_response_counter = 1;
+        state.handle_disconnect_cmd(&WorkerCommand::Disconnect).await;
+        let _ = state.incoming_worker_response(1, connecting_to("exit-a")).await;
+        assert_eq!(last_applied(&mut applied), None, "stale reply");
+        assert_eq!(state.policy, ipc::Policy::Off, "stale reply");
+
+        let (mut state, mut applied) = daemon_state(dir.path());
+        state.worker_owner = Some(WorkerOwner::from_uid(dir.path().metadata()?.uid())?);
+        state.worker_mode = Some(ipc::Mode::Bootstrap);
+        let _ = state.incoming_worker_response(1, connecting_to("exit-a")).await;
+        assert_eq!(last_applied(&mut applied), None, "previous mode's reply");
+        assert_eq!(state.policy, ipc::Policy::Off, "previous mode's reply");
+        Ok(())
     }
 
     // The worker answered a Connect the user already withdrew; securing it would resume after a restart.
