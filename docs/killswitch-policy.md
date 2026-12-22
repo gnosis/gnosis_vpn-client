@@ -84,8 +84,8 @@ struct KillswitchSettings { lockdown: bool, lan_lockdown: bool }
 - **Trusted** only when the file is a regular file owned by root with mode 0600, in a root-owned dir
   that no one else can write.
 - **Missing** means nothing persisted. **Unreadable or untrusted** means Blocked with
-  `StateUnreadable` and no worker. Disconnect lifts and rewrites the file; every other stop except
-  uninstall keeps the block.
+  `StateUnreadable` and no worker. Until root writes the file again, by a Disconnect or a saved
+  Connect, every stop except uninstall keeps the block.
 
 The teardown record of the routing side effects (bypass routes, blackholes, DNS, pf enablement) is
 separate and lives in the runtime dir: those effects die at reboot, and so does the record.
@@ -118,7 +118,7 @@ ends Off.
   its socket, and the worker handles no signals.
 - **macOS:** `sysctl kern.willshutdown` reads 1 during shutdown and restart, 0 otherwise. A
   `launchctl kickstart -k` therefore reads as a user stop and lifts.
-- **Unreadable state** keeps on every stop but uninstall.
+- **Unreadable state** keeps on every stop but uninstall, until root writes the file again.
 
 ## Installer requirements
 

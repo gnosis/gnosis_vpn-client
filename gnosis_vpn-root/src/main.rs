@@ -1734,7 +1734,10 @@ impl DaemonState {
     fn set_secured(&mut self, secured: Option<Secured>) {
         self.persisted.secured = secured;
         match killswitch_policy::store_at(&self.state_dir, &self.persisted) {
-            Ok(()) => self.state_not_saved = None,
+            Ok(()) => {
+                self.state_not_saved = None;
+                self.state_unreadable = false;
+            }
             Err(error) => {
                 tracing::error!(%error, "failed to persist killswitch state");
                 self.state_not_saved = Some(error.to_string());
@@ -1790,7 +1793,7 @@ impl DaemonState {
     }
 
     fn decide_stop(&self, stop_signal: StopSignal, system: SystemState, markers: Markers) -> StopOutcome {
-        // Only Disconnect or uninstall may replace a file root could not trust.
+        // Until root writes a fresh file, only uninstall may lift a block over one it could not trust.
         if self.state_unreadable && !markers.uninstall {
             return StopOutcome::Keep;
         }
