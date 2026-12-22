@@ -661,17 +661,7 @@ mod tests {
     #[test]
     #[ignore]
     fn a_failed_first_apply_leaves_an_adopted_table_in_place() {
-        for args in [
-            "link add gvpn-lan type dummy",
-            "addr add 192.0.2.2/24 dev gvpn-lan",
-            "link set gvpn-lan up",
-        ] {
-            let status = std::process::Command::new("ip")
-                .args(args.split(' '))
-                .status()
-                .expect("ip");
-            assert!(status.success(), "ip {args}");
-        }
+        let _lan = TestLan::add();
         let mut previous_root = Firewall::new().expect("firewall");
         previous_root
             .apply_policy(&TunnelAccess::Closed, &[], true)
@@ -691,6 +681,35 @@ mod tests {
         assert_eq!(sent.map_err(|error| error.raw_os_error()), Err(Some(libc::EPERM)));
     }
 
+    /// The dummy LAN at 192.0.2.0/24; dropping it deletes the link so the next test in the namespace can add it again.
+    struct TestLan;
+
+    impl TestLan {
+        fn add() -> TestLan {
+            ip("link add gvpn-lan type dummy");
+            let lan = TestLan;
+            ip("addr add 192.0.2.2/24 dev gvpn-lan");
+            ip("link set gvpn-lan up");
+            lan
+        }
+    }
+
+    impl Drop for TestLan {
+        fn drop(&mut self) {
+            let _ = std::process::Command::new("ip")
+                .args(["link", "del", "gvpn-lan"])
+                .status();
+        }
+    }
+
+    fn ip(args: &str) {
+        let status = std::process::Command::new("ip")
+            .args(args.split(' '))
+            .status()
+            .expect("ip");
+        assert!(status.success(), "ip {args}");
+    }
+
     /// Sends one UDP datagram from `src_port` to the test LAN's DHCP server address.
     fn send_to_lan_server(src_port: u16) -> std::io::Result<usize> {
         let socket = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, src_port))?;
@@ -702,17 +721,7 @@ mod tests {
     #[test]
     #[ignore]
     fn lan_lockdown_lets_a_unicast_dhcp_renew_reach_the_server() {
-        for args in [
-            "link add gvpn-lan type dummy",
-            "addr add 192.0.2.2/24 dev gvpn-lan",
-            "link set gvpn-lan up",
-        ] {
-            let status = std::process::Command::new("ip")
-                .args(args.split(' '))
-                .status()
-                .expect("ip");
-            assert!(status.success(), "ip {args}");
-        }
+        let _lan = TestLan::add();
         let mut firewall = Firewall::new().expect("firewall");
         firewall
             .apply_policy(&TunnelAccess::Closed, &[], true)
