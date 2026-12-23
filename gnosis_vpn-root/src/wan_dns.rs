@@ -4,9 +4,11 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Mutex;
 
 use gnosis_vpn_lib::shell_command_ext::{Logs, ShellCommandExt};
+use gnosis_vpn_lib::wan_resolver::WanLink;
 use gnosis_vpn_lib::wireguard;
 use tokio::process::Command;
 
+#[cfg(target_os = "linux")]
 use crate::network_info;
 use crate::routing::VPN_TUNNEL_SUBNET;
 
@@ -40,34 +42,49 @@ impl WanTracker {
     }
 }
 
-/// Empty when nothing usable was found; the worker then keeps the servers it has.
-pub async fn read() -> Vec<IpAddr> {
-    let Some(route) = network_info::gather_ipv4_route().await else {
+/// Without usable servers the worker keeps the link it has.
+pub async fn read() -> WanLink {
+    let Some(interface) = wan_interface().await else {
         if WAN.record(WanState::Offline).is_some() {
             tracing::warn!("no WAN default route - no WAN DNS servers");
         }
-        return Vec::new();
+        return WanLink::default();
     };
-    // macOS answers the default lookup through the tunnel's split routes while connected.
-    if is_tunnel_interface(&route.interface) {
-        return Vec::new();
+    if is_tunnel_interface(&interface) {
+        return WanLink::default();
     }
-    let servers = read_for(&route.interface).await;
+    let servers = read_for(&interface).await;
     let usable: Vec<IpAddr> = servers.into_iter().filter(|ip| is_wan_server(*ip)).collect();
     let next = if usable.is_empty() {
         WanState::NoServers
     } else {
         WanState::Usable
     };
-    let Some(previous) = WAN.record(next) else {
-        return usable;
-    };
-    if next == WanState::NoServers {
-        tracing::warn!(interface = %route.interface, "no usable WAN DNS servers");
-    } else {
-        tracing::info!(interface = %route.interface, ?previous, "WAN usable again");
+    if let Some(previous) = WAN.record(next) {
+        if next == WanState::NoServers {
+            tracing::warn!(%interface, "no usable WAN DNS servers");
+        } else {
+            tracing::info!(%interface, ?previous, "WAN usable again");
+        }
     }
-    usable
+    WanLink {
+        interface: Some(interface),
+        servers: usable,
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn wan_interface() -> Option<String> {
+    network_info::gather_ipv4_route().await.map(|route| route.interface)
+}
+
+/// The unscoped default, as the router reads it: `route get` answers through the tunnel's split routes while connected.
+#[cfg(target_os = "macos")]
+async fn wan_interface() -> Option<String> {
+    use crate::routing::route_ops::RouteOps;
+    let route_ops = crate::routing::route_ops_macos::DarwinRouteOps;
+    let route = route_ops.wan_default_route(wireguard::WG_INTERFACE).await.ok()??;
+    Some(route.device)
 }
 
 fn is_tunnel_interface(name: &str) -> bool {

@@ -16,7 +16,7 @@ use gnosis_vpn_lib::core::{self, Core, startup_issue};
 use gnosis_vpn_lib::event::{CoreToWorker, ResponseFromRoot, RootToWorker, WorkerToCore, WorkerToRoot};
 use gnosis_vpn_lib::hopr::hopr_lib;
 use gnosis_vpn_lib::logging::StartupLog;
-use gnosis_vpn_lib::wan_resolver::WanResolver;
+use gnosis_vpn_lib::wan_resolver::{WanLink, WanResolver};
 use gnosis_vpn_lib::{command, config, logging, socket, worker_identity, worker_params};
 
 mod cli;
@@ -95,6 +95,7 @@ enum IncomingResolution {
     Shutdown(exitcode::ExitCode),
     ShutdownToCore,
     ForceReconnectToCore,
+    WanToCore(WanLink),
     SustainLoop,
 }
 
@@ -417,10 +418,13 @@ impl State {
                 tracing::debug!("received force reconnect from root");
                 IncomingResolution::ForceReconnectToCore
             }
-            RootToWorker::WanDns { servers } => {
-                tracing::info!(?servers, "WAN DNS servers changed");
-                self.wan_resolver.set_servers(servers);
-                IncomingResolution::SustainLoop
+            RootToWorker::Wan(link) => {
+                tracing::info!(interface = ?link.interface, servers = ?link.servers, "WAN link changed");
+                self.wan_resolver.set_link(link.clone());
+                if self.core_task.is_empty() {
+                    return IncomingResolution::SustainLoop;
+                }
+                IncomingResolution::WanToCore(link)
             }
             RootToWorker::ResponseFromRoot(response) => {
                 tracing::debug!(?response, "received response from root");
@@ -450,9 +454,9 @@ impl State {
             return IncomingResolution::SustainLoop;
         }
         tracing::debug!(?config, ?spawn_params, "received startup params from root");
-        let servers = spawn_params.wan_dns();
-        startup_event!(self.startup_log, info, ?servers, "WAN DNS servers");
-        self.wan_resolver.set_servers(servers);
+        let link = spawn_params.wan();
+        startup_event!(self.startup_log, info, interface = ?link.interface, servers = ?link.servers, "WAN link");
+        self.wan_resolver.set_link(link);
         let lookup = self.spawn_network_lookup(&config, spawn_params.clone());
         self.pending_startup = Some(PendingStartup {
             config,
@@ -642,6 +646,9 @@ impl State {
                     IncomingResolution::ForceReconnectToCore => {
                         let _ = worker_to_core_sender.send(WorkerToCore::ForceReconnect).await;
                     }
+                    IncomingResolution::WanToCore(link) => {
+                        let _ = worker_to_core_sender.send(WorkerToCore::Wan(link)).await;
+                    }
                     IncomingResolution::SustainLoop => {}
                     }
                 }
@@ -824,7 +831,7 @@ mod tests {
 
     // Root respawns a failed worker every few seconds and already logged the failure once.
     #[tokio::test(flavor = "current_thread")]
-    async fn a_quiet_retry_logs_its_wan_dns_servers_at_debug() {
+    async fn a_quiet_retry_logs_its_wan_link_at_debug() {
         for (startup_log, info_lines) in [(StartupLog::Full, 1), (StartupLog::QuietRetry, 0)] {
             let lines = InfoLines::default();
             let _guard = lines.capture();
@@ -836,7 +843,7 @@ mod tests {
             state.cmd_startup_params(startup.config, startup.spawn_params, None);
 
             state.pending_startup.take().expect("pending").lookup.abort();
-            assert_eq!(lines.count("WAN DNS servers"), info_lines, "{startup_log:?}");
+            assert_eq!(lines.count("WAN link"), info_lines, "{startup_log:?}");
         }
     }
 

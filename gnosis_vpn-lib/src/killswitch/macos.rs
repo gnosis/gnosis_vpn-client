@@ -13,6 +13,8 @@ pub enum Error {
 }
 
 const ANCHOR_NAME: &str = "gnosis_vpn_ks";
+/// Holds only the worker's pass: PF states carry no gid, but they do carry the anchor that admitted them.
+const WORKER_ANCHOR_NAME: &str = "gnosis_vpn_ks_worker";
 
 const DHCPV4_SERVER_PORT: u16 = 67;
 const DHCPV4_CLIENT_PORT: u16 = 68;
@@ -32,7 +34,7 @@ const SOLICITED_NODE_MULTICAST: Ipv6Network =
 ///
 /// Applies a default-drop policy via a named PF anchor (`gnosis_vpn_ks`).
 /// All traffic is blocked unless it matches loopback, DHCP, NDP, the
-/// WireGuard tunnel interface, or an explicitly listed IP.
+/// WireGuard tunnel interface, or the worker's group.
 pub struct Firewall {
     pf: pfctl::PfCtl,
     // Saved so reset_policy can restore PF to its original state.
@@ -98,27 +100,21 @@ impl Firewall {
         self.enable()?;
         self.add_anchor()?;
         self.set_rules(tunnel, worker_gid, lan_lockdown)?;
-        self.flush_states(&[]);
+        self.flush_states();
         self.tunnel_open = matches!(tunnel, TunnelAccess::Open { .. });
         self.lan_locked = lan_lockdown;
         Ok(())
     }
 
-    /// Flushes PF states only when the tunnel or the LAN closes; states carry no gid, so `worker_remotes` keeps the worker's.
-    pub fn reapply_policy(
-        &mut self,
-        tunnel: &TunnelAccess,
-        worker_gid: u32,
-        lan_lockdown: bool,
-        worker_remotes: &[IpAddr],
-    ) -> Result<(), Error> {
+    /// Clears PF states only when the tunnel or the LAN closes, and only the main anchor's, so the worker's flows survive.
+    pub fn reapply_policy(&mut self, tunnel: &TunnelAccess, worker_gid: u32, lan_lockdown: bool) -> Result<(), Error> {
         self.enable()?;
         self.add_anchor()?;
         self.set_rules(tunnel, worker_gid, lan_lockdown)?;
         let opens = matches!(tunnel, TunnelAccess::Open { .. });
         // PF states bypass the rules, so flows the old rules admitted would outlive the change.
         if must_flush(self.tunnel_open, opens, self.lan_locked, lan_lockdown) {
-            self.flush_states(worker_remotes);
+            self.clear_main_anchor_states();
         }
         self.tunnel_open = opens;
         self.lan_locked = lan_lockdown;
@@ -148,13 +144,18 @@ impl Firewall {
         Ok(self.pf.try_enable()?)
     }
 
+    /// The worker's anchor first, so its flows are admitted there.
     fn add_anchor(&mut self) -> Result<(), Error> {
+        self.pf.try_add_anchor(WORKER_ANCHOR_NAME, pfctl::AnchorKind::Filter)?;
         self.pf.try_add_anchor(ANCHOR_NAME, pfctl::AnchorKind::Scrub)?;
         self.pf.try_add_anchor(ANCHOR_NAME, pfctl::AnchorKind::Filter)?;
         Ok(())
     }
 
     fn set_rules(&mut self, tunnel: &TunnelAccess, worker_gid: u32, lan_lockdown: bool) -> Result<(), Error> {
+        let mut worker_change = pfctl::AnchorChange::new();
+        worker_change.set_filter_rules(vec![worker_rule(worker_gid)?]);
+        self.pf.set_rules(WORKER_ANCHOR_NAME, worker_change)?;
         let mut anchor_change = pfctl::AnchorChange::new();
         anchor_change.set_scrub_rules(scrub_rules()?);
         anchor_change.set_filter_rules(filter_rules(tunnel, worker_gid, lan_lockdown)?);
@@ -164,12 +165,15 @@ impl Firewall {
     fn remove_rules(&mut self) -> Result<(), Error> {
         self.pf.flush_rules(ANCHOR_NAME, pfctl::RulesetKind::Filter)?;
         self.pf.flush_rules(ANCHOR_NAME, pfctl::RulesetKind::Scrub)?;
+        self.pf.flush_rules(WORKER_ANCHOR_NAME, pfctl::RulesetKind::Filter)?;
         Ok(())
     }
 
     fn remove_anchor(&mut self) -> Result<(), Error> {
         self.pf.try_remove_anchor(ANCHOR_NAME, pfctl::AnchorKind::Scrub)?;
         self.pf.try_remove_anchor(ANCHOR_NAME, pfctl::AnchorKind::Filter)?;
+        self.pf
+            .try_remove_anchor(WORKER_ANCHOR_NAME, pfctl::AnchorKind::Filter)?;
         Ok(())
     }
 
@@ -181,8 +185,8 @@ impl Firewall {
         }
     }
 
-    /// Kill non-loopback PF states so new rules bind existing connections; `keep` remotes (HOPR peers) survive.
-    fn flush_states(&mut self, keep: &[IpAddr]) {
+    /// Kill non-loopback PF states so new rules bind existing connections.
+    fn flush_states(&mut self) {
         let states = match self.pf.get_states() {
             Ok(s) => s,
             Err(e) => {
@@ -192,13 +196,16 @@ impl Firewall {
         };
         for state in states {
             let is_loopback = state.local_address().map(|a| a.ip().is_loopback()).unwrap_or(true); // keep state if we can't parse it
-            let is_kept_peer = state.remote_address().is_ok_and(|a| keep.contains(&a.ip()));
-            if !is_loopback
-                && !is_kept_peer
-                && let Err(e) = self.pf.kill_state(&state)
-            {
+            if !is_loopback && let Err(e) = self.pf.kill_state(&state) {
                 tracing::warn!(?e, "failed to kill PF state");
             }
+        }
+    }
+
+    fn clear_main_anchor_states(&mut self) {
+        match self.pf.clear_states(ANCHOR_NAME, pfctl::AnchorKind::Filter) {
+            Ok(cleared) => tracing::debug!(cleared, "cleared the tunnel's PF states"),
+            Err(error) => tracing::warn!(?error, "failed to clear the tunnel's PF states"),
         }
     }
 }
@@ -372,6 +379,7 @@ fn filter_rules(tunnel: &TunnelAccess, worker_gid: u32, lan_lockdown: bool) -> R
     let mut rules = vec![];
 
     rules.append(&mut loopback_rules()?);
+    // Also here: a main anchor kept by an older root sits before the worker's.
     rules.push(worker_rule(worker_gid)?);
     // The DHCP and NDP exceptions match any interface, so the tunnel verdict must come first.
     match tunnel {

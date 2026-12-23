@@ -194,13 +194,12 @@ pub struct Core {
     pix_funding: Option<tokio::task::JoinHandle<()>>,
     channel_maintenance: channel_maintenance::Supervisor,
     route_healths: HashMap<ExitKey, RouteHealth>,
-    /// Last non-empty announced peers, kept for geo between fetches; None holds connects, as arming without it cuts every peer.
+    /// Last non-empty announced peers, kept for geo and the traffic view between fetches.
     announced_peers: Option<HashMap<Address, Peer>>,
     /// What each announced hostname last resolved to.
     peer_hosts: HashMap<String, Vec<net::Ipv4Addr>>,
+    /// The latest lookup; answers of an older one are superseded.
     peer_hosts_lookup: u64,
-    /// A connect waits for it, or hostname peers would miss the lockdown.
-    pending_peer_hosts_lookup: Option<u64>,
     /// Live probe of the target's exit; the connection registers over its session and degrades it on disconnect.
     connection_probe: Option<Probe>,
     /// The one live probe of another exit, from `probe <id>`.
@@ -435,7 +434,6 @@ impl Core {
             announced_peers: None,
             peer_hosts: HashMap::new(),
             peer_hosts_lookup: 0,
-            pending_peer_hosts_lookup: None,
             connection_probe: None,
             user_probe: None,
             last_discovery: None,
@@ -462,7 +460,7 @@ impl Core {
         self.config.destinations.refresh_geo(&announced_ipv4, &self.geoip);
     }
 
-    /// Every announced peer address, for traffic accounting and the macOS bypass routes.
+    /// Every announced peer address, for the traffic view.
     fn peer_ips(&self) -> Vec<net::Ipv4Addr> {
         let Some(peers) = &self.announced_peers else {
             return Vec::new();
@@ -490,7 +488,6 @@ impl Core {
         }
         self.peer_hosts_lookup += 1;
         let lookup = self.peer_hosts_lookup;
-        self.pending_peer_hosts_lookup = Some(lookup);
         let cancel = self.cancel_on_shutdown.clone();
         let results_sender = results_sender.clone();
         let resolver = self.worker_params.wan_resolver().clone();
@@ -691,6 +688,21 @@ impl Core {
                 };
 
                 true
+            }
+
+            WorkerToCore::Wan(link) => {
+                let Some(hopr) = &self.hopr else {
+                    return true;
+                };
+                match hopr.follow_wan(&link) {
+                    hopr::WanFollow::InPlace => true,
+                    // edgli binds its sockets once, so only a new worker leaves through the new interface.
+                    hopr::WanFollow::NewNode => {
+                        tracing::info!(interface = ?link.interface, "WAN interface changed - exiting so root restarts the worker on it");
+                        self.shut_down().await;
+                        false
+                    }
+                }
             }
 
             WorkerToCore::ForceReconnect => {
@@ -1149,46 +1161,28 @@ impl Core {
             }
 
             Results::AnnouncedPeers { res } => match res {
-                // Never a real network: keeping the last snapshot beats arming with no peers.
+                // Never a real network: the last snapshot still places destinations.
                 Ok(peers) if peers.is_empty() => {
                     tracing::warn!("fetched no announced peers - keeping the last snapshot");
-                    self.note_peers_unavailable("no announced peers".to_string());
                 }
                 Ok(peers) => {
                     let num_hosts = peers.values().filter(|peer| !peer.hosts.is_empty()).count();
                     tracing::info!(num_announced = %peers.len(), num_hosts, "fetched announced peers");
                     let no_answers_yet = HashMap::new();
                     remember_peer_hosts(&mut self.peer_hosts, &peers, no_answers_yet);
-                    let is_first_snapshot = self.announced_peers.is_none();
                     self.announced_peers = Some(peers);
                     self.spawn_peer_hosts_resolve(results_sender);
                     self.refresh_geo();
                     self.send_peer_ips().await;
-                    if is_first_snapshot {
-                        let peers_were_missing = self
-                            .connect_issue
-                            .as_ref()
-                            .is_some_and(|issue| issue.kind == ipc::ConnectIssueKind::PeersUnavailable);
-                        if peers_were_missing {
-                            self.connect_issue = None;
-                        }
-                        self.act_on_target(results_sender);
-                    }
                 }
                 Err(err) => {
                     tracing::warn!(%err, "failed to fetch announced peers");
-                    self.note_peers_unavailable(err.to_string());
                 }
             },
 
             Results::PeerHostsResolved { lookup, resolved } => {
-                let is_pending = self.pending_peer_hosts_lookup == Some(lookup);
-                if is_pending {
-                    self.pending_peer_hosts_lookup = None;
-                }
-                if !is_pending {
+                if lookup != self.peer_hosts_lookup {
                     tracing::debug!(lookup, num_resolved = %resolved.len(), "dropping superseded peer host answers");
-                    self.act_on_target(results_sender);
                     return true;
                 }
                 if let Some(peers) = &self.announced_peers {
@@ -1197,7 +1191,6 @@ impl Core {
                 }
                 self.refresh_geo();
                 self.send_peer_ips().await;
-                self.act_on_target(results_sender);
             }
 
             Results::Routability { map } => {
@@ -1588,9 +1581,6 @@ impl Core {
                         interface_address,
                         mtu,
                         dns,
-                        blokli_ip: self.worker_params.blokli_ip(),
-                        #[cfg(target_os = "macos")]
-                        peer_ips: self.peer_ips(),
                     };
                     let _ = self.outgoing_sender.send(CoreToWorker::RequestToRoot(request)).await;
                 }
@@ -3776,14 +3766,6 @@ impl Core {
         self.connect_issue = Some(next_connect_issue(self.connect_issue.take(), kind, message));
     }
 
-    /// Only a connect still waiting for the first snapshot is held up by a failed fetch.
-    fn note_peers_unavailable(&mut self, message: String) {
-        if self.target.is_none() || self.announced_peers.is_some() {
-            return;
-        }
-        self.note_connect_issue(ipc::ConnectIssueKind::PeersUnavailable, message);
-    }
-
     /// The ping session becomes the main one, so it is the session that pays the exit.
     fn main_session_id(&self) -> Option<&str> {
         let conn = match &self.phase {
@@ -3844,12 +3826,6 @@ impl Core {
                     }
                     ConnectStep::WaitProbe => {
                         tracing::debug!(destination = %dest, "waiting for the probe's initial checks before connecting");
-                    }
-                    ConnectStep::Connect(_) if self.announced_peers.is_none() => {
-                        tracing::info!(destination = %dest, "waiting for the announced peers before connecting");
-                    }
-                    ConnectStep::Connect(_) if self.pending_peer_hosts_lookup.is_some() => {
-                        tracing::info!(destination = %dest, "waiting for the announced peer hosts before connecting");
                     }
                     ConnectStep::Connect(bridge_session) => {
                         tracing::info!(destination = %dest, "establishing connection to new destination");
@@ -7122,7 +7098,7 @@ mod tests {
             peer(1, &[], &[RELAY]),
             peer(2, &["78.60.147.136"], &[]),
         ]));
-        core.pending_peer_hosts_lookup = Some(1);
+        core.peer_hosts_lookup = 1;
         let resolved = answers(&[(RELAY, &["79.184.15.90"])]);
 
         core.on_results(Results::PeerHostsResolved { lookup: 1, resolved }, &results)
@@ -7130,25 +7106,22 @@ mod tests {
 
         let expected = vec![ipv4("78.60.147.136"), ipv4("79.184.15.90")];
         assert_eq!(update_peer_ips(from_core.try_recv()), Some(expected));
-        assert_eq!(core.pending_peer_hosts_lookup, None, "a connect is no longer held");
     }
 
-    // The worker's own resolver uses the WAN link's servers, so an armed killswitch changes nothing.
     #[tokio::test]
-    async fn answers_arriving_while_armed_are_kept() {
+    async fn answers_of_a_superseded_lookup_are_dropped() {
         let TestCore { mut core, results, .. } = fresh_core().await;
         core.announced_peers = Some(HashMap::from([peer(1, &[], &[RELAY])]));
-        core.pending_peer_hosts_lookup = Some(1);
-        core.killswitch_armed = true;
+        core.peer_hosts_lookup = 2;
 
         let resolved = answers(&[(RELAY, &["79.184.15.90"])]);
         core.on_results(Results::PeerHostsResolved { lookup: 1, resolved }, &results)
             .await;
 
-        assert_eq!(core.pending_peer_hosts_lookup, None);
-        assert_eq!(core.peer_hosts, answers(&[(RELAY, &["79.184.15.90"])]));
+        assert!(core.peer_hosts.is_empty());
     }
 
+    // The worker's own resolver uses the WAN link's servers, so an armed killswitch changes nothing.
     #[tokio::test]
     async fn hostnames_are_looked_up_while_armed() {
         let TestCore { mut core, .. } = fresh_core().await;
@@ -7160,8 +7133,8 @@ mod tests {
         let lookup = tokio::time::timeout(Duration::from_secs(5), lookups.recv()).await;
 
         assert!(
-            matches!(lookup, Ok(Some(Results::PeerHostsResolved { lookup, .. })) if Some(lookup) == core.pending_peer_hosts_lookup),
-            "a lookup, which a connect waits for"
+            matches!(lookup, Ok(Some(Results::PeerHostsResolved { lookup, .. })) if lookup == core.peer_hosts_lookup),
+            "a lookup of the latest generation"
         );
         core.cancel_on_shutdown.cancel();
     }
@@ -7197,8 +7170,9 @@ mod tests {
         assert!(core.killswitch_armed);
     }
 
+    // The worker routes by identity, so a connect has nothing to wait for in the peer list.
     #[tokio::test]
-    async fn a_failed_fetch_shows_on_a_waiting_connect_until_the_first_snapshot() {
+    async fn a_failed_fetch_does_not_hold_a_connect() {
         let TestCore { mut core, results, .. } = fresh_core().await;
         core.target = Some(destination("exit").connect_id.clone());
         let error = runner::Error::Hopr(HoprError::HoprLib(edgli::hopr_lib::errors::HoprLibError::GeneralError(
@@ -7207,37 +7181,19 @@ mod tests {
 
         core.on_results(Results::AnnouncedPeers { res: Err(error) }, &results)
             .await;
-        let while_failing = core.connect_issue.as_ref().map(|issue| issue.kind);
-        core.on_results(
-            Results::AnnouncedPeers {
-                res: Ok(HashMap::from([peer(1, &["78.60.147.136"], &[])])),
-            },
-            &results,
-        )
-        .await;
 
-        assert_eq!(while_failing, Some(ipc::ConnectIssueKind::PeersUnavailable));
         assert!(core.connect_issue.is_none());
         core.cancel_on_shutdown.cancel();
     }
 
     #[tokio::test]
-    async fn an_empty_fetch_keeps_connects_waiting_and_the_last_snapshot() {
+    async fn an_empty_fetch_keeps_the_last_snapshot() {
         let TestCore {
             mut core,
             mut from_core,
             results,
             ..
         } = fresh_core().await;
-
-        core.on_results(
-            Results::AnnouncedPeers {
-                res: Ok(HashMap::new()),
-            },
-            &results,
-        )
-        .await;
-        assert!(core.announced_peers.is_none(), "no snapshot yet");
 
         core.on_results(
             Results::AnnouncedPeers {

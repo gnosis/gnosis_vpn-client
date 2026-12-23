@@ -3,18 +3,14 @@
 //! Serialises all routing and firewall mutations through a single message queue so that
 //! setup, teardown, and policy changes cannot interleave.
 //!
-//! The killswitch passes the worker by identity; macOS still routes its WAN destinations by `/32`.
+//! The killswitch passes the worker by identity, and its routing follows the same identity.
 
-#[cfg(target_os = "macos")]
-use std::collections::HashSet;
-use std::net::{IpAddr, Ipv4Addr};
 use std::os::fd::OwnedFd;
 use std::time::Duration;
-#[cfg(target_os = "macos")]
-use std::time::Instant;
 
 use gnosis_vpn_lib::killswitch::{self, Firewall, PfWasEnabled, TunnelAccess};
 use gnosis_vpn_lib::shell_command_ext::Logs;
+use gnosis_vpn_lib::wan_resolver::WanLink;
 use gnosis_vpn_lib::wireguard;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time;
@@ -32,12 +28,7 @@ pub enum Msg {
         interface_address: String,
         mtu: u32,
         dns: Option<String>,
-        /// Real WAN-bound destination the router picks and re-checks the WAN route with.
-        blokli_ip: Ipv4Addr,
-        /// Peers, Blokli and the WAN DNS servers, routed via the WAN.
-        #[cfg(target_os = "macos")]
-        worker_remotes: Vec<Ipv4Addr>,
-        reply: oneshot::Sender<Result<(String, OwnedFd), String>>,
+        reply: oneshot::Sender<Result<Tunnel, String>>,
     },
     TeardownRouting {
         reply: oneshot::Sender<()>,
@@ -53,16 +44,18 @@ pub enum Msg {
     DisableKillswitch,
     WorkerStarted,
     WorkerExited,
-    /// Fire-and-forget: update the peer bypass routes from a snapshot of announced peer IPv4 addresses.
-    /// The actor applies hysteresis and diffs against its current active set.
-    #[cfg(target_os = "macos")]
-    UpdatePeerIps {
-        peer_ips: Vec<Ipv4Addr>,
-    },
     /// Tear down routing and stop; the firewall stays up when root keeps the block.
     Stop {
         firewall: ExitFirewall,
     },
+}
+
+/// A ready tunnel device, handed to root.
+pub struct Tunnel {
+    pub interface: String,
+    pub fd: OwnedFd,
+    /// The WAN interface the router set up on.
+    pub wan_device: Option<String>,
 }
 
 /// A killswitch that outlives a root: kept for the next one, or reset by name.
@@ -75,8 +68,8 @@ pub enum ExitFirewall {
 /// A settled burst of network events, as root acts on it.
 #[derive(Debug, PartialEq)]
 pub struct NetworkChange {
-    /// The WAN link's DNS servers now; empty keeps the worker's.
-    pub wan_dns: Vec<IpAddr>,
+    /// The WAN link now; without servers when none could be read.
+    pub wan: WanLink,
     pub session: SessionAction,
 }
 
@@ -86,9 +79,6 @@ pub enum SessionAction {
     /// The tunnel, the WAN under it or the routes it needs changed.
     Reconnect,
 }
-
-#[cfg(target_os = "macos")]
-const PEER_IP_HYSTERESIS_SECS: u64 = 300;
 
 /// Source of truth for routing state: owns the static router and the firewall.
 /// All routing and killswitch mutations are serialized through this actor's
@@ -105,16 +95,6 @@ struct Actor {
     /// The only gid the killswitch lets out.
     #[cfg(target_os = "macos")]
     worker_gid: u32,
-    /// The worker's WAN destinations of the live router's setup.
-    #[cfg(target_os = "macos")]
-    setup_remotes: Vec<Ipv4Addr>,
-    /// Timestamp of the last `update_peer_ips` observation per IP.
-    /// An IP keeps its route for `PEER_IP_HYSTERESIS_SECS` after last observation.
-    #[cfg(target_os = "macos")]
-    peer_ip_last_seen: std::collections::HashMap<Ipv4Addr, Instant>,
-    /// Peers discovered after the setup, with a bypass route; reset to empty on routing teardown.
-    #[cfg(target_os = "macos")]
-    active_bypass: HashSet<Ipv4Addr>,
     /// Resolved WireGuard interface name (e.g. "utun8" on macOS, "wg0_gnosisvpn" on Linux).
     /// Populated after a successful routing setup; cleared on teardown.
     wg_interface_name: Option<String>,
@@ -159,12 +139,6 @@ impl Actor {
             network_change_tx,
             #[cfg(target_os = "macos")]
             worker_gid,
-            #[cfg(target_os = "macos")]
-            setup_remotes: Vec::new(),
-            #[cfg(target_os = "macos")]
-            peer_ip_last_seen: std::collections::HashMap::new(),
-            #[cfg(target_os = "macos")]
-            active_bypass: HashSet::new(),
             wg_interface_name: None,
             last_setup: None,
             worker_running: false,
@@ -181,16 +155,9 @@ impl Actor {
                 interface_address,
                 mtu,
                 dns,
-                blokli_ip,
-                #[cfg(target_os = "macos")]
-                worker_remotes,
                 reply,
             } => {
-                #[cfg(target_os = "macos")]
-                {
-                    self.setup_remotes = worker_remotes;
-                }
-                let result = self.setup_routing(interface_address, mtu, dns, blokli_ip).await;
+                let result = self.setup_routing(interface_address, mtu, dns).await;
                 let _ = reply.send(result);
             }
             Msg::TeardownRouting { reply } => {
@@ -212,8 +179,6 @@ impl Actor {
             }
             Msg::WorkerStarted => self.worker_running = true,
             Msg::WorkerExited => self.worker_running = false,
-            #[cfg(target_os = "macos")]
-            Msg::UpdatePeerIps { peer_ips } => self.update_peer_ips(peer_ips).await,
             // `run` intercepts it.
             Msg::Stop { .. } => {}
         }
@@ -231,7 +196,7 @@ impl Actor {
             SessionAction::Keep
         };
         NetworkChange {
-            wan_dns: wan_dns::read().await,
+            wan: wan_dns::read().await,
             session,
         }
     }
@@ -292,8 +257,7 @@ impl Actor {
         interface_address: String,
         mtu: u32,
         dns: Option<String>,
-        blokli_ip: Ipv4Addr,
-    ) -> Result<(String, OwnedFd), String> {
+    ) -> Result<Tunnel, String> {
         let request = SetupRequest {
             interface_address,
             mtu,
@@ -313,17 +277,7 @@ impl Actor {
             dns,
             lan_lockdown,
         } = request.clone();
-        #[cfg(target_os = "linux")]
-        let built = routing::static_router(interface_address, mtu, dns, blokli_ip, lan_lockdown);
-        #[cfg(target_os = "macos")]
-        let built = routing::static_router(
-            interface_address,
-            mtu,
-            dns,
-            self.setup_remotes.clone(),
-            blokli_ip,
-            lan_lockdown,
-        );
+        let built = routing::static_router(interface_address, mtu, dns, lan_lockdown);
         let mut router = match built {
             Ok(router) => router,
             Err(error) => {
@@ -338,6 +292,7 @@ impl Actor {
             .tun_fd()
             .map(|fd| rustix::io::fcntl_dupfd_cloexec(fd, 0))
             .transpose();
+        let wan_device = router.wan_device();
         // store the router even on setup error so partial state can be torn down
         self.router = Some(Box::new(router));
         match res_setup {
@@ -350,7 +305,11 @@ impl Actor {
                         "duplicated TUN fd for worker handoff"
                     );
                     tracing::info!("static routing setup successfully");
-                    Ok((interface_name, fd))
+                    Ok(Tunnel {
+                        interface: interface_name,
+                        fd,
+                        wan_device,
+                    })
                 }
                 Ok(None) => {
                     tracing::error!("routing setup reported success but produced no TUN fd");
@@ -372,7 +331,7 @@ impl Actor {
     }
 
     /// A dup of the live TUN fd keeps the interface, its address and routes - established flows survive.
-    async fn reuse_live_device(&mut self, request: &SetupRequest) -> Option<(String, OwnedFd)> {
+    async fn reuse_live_device(&mut self, request: &SetupRequest) -> Option<Tunnel> {
         let (Some(router), Some(interface_name)) = (self.router.as_mut(), self.wg_interface_name.clone()) else {
             return None;
         };
@@ -389,72 +348,20 @@ impl Actor {
             None => return None,
         };
         tracing::info!(interface = %interface_name, "reusing live tunnel device");
-        Some((interface_name, fd))
+        Some(Tunnel {
+            interface: interface_name,
+            fd,
+            wan_device: router.wan_device(),
+        })
     }
 
     async fn teardown_routing(&mut self) {
-        #[cfg(target_os = "macos")]
-        self.remove_dynamic_bypass_routes().await;
         if let Some(ref mut router) = self.router {
             router.teardown(Logs::Print).await;
         }
         self.router = None;
         self.wg_interface_name = None;
         self.last_setup = None;
-    }
-
-    #[cfg(target_os = "macos")]
-    async fn remove_dynamic_bypass_routes(&mut self) {
-        if let Some(ref mut router) = self.router {
-            for ip in self.active_bypass.drain().collect::<Vec<_>>() {
-                if let Err(e) = router.remove_peer_bypass_route(ip).await {
-                    tracing::warn!(error = %e, peer_ip = %ip, "failed to remove dynamic bypass route on teardown");
-                }
-            }
-        }
-        self.peer_ip_last_seen.clear();
-        self.active_bypass.clear();
-    }
-
-    #[cfg(target_os = "macos")]
-    async fn update_peer_ips(&mut self, peer_ips: Vec<Ipv4Addr>) {
-        let now = Instant::now();
-        for ip in &peer_ips {
-            self.peer_ip_last_seen.insert(*ip, now);
-        }
-        self.peer_ip_last_seen
-            .retain(|_, t| now.duration_since(*t) < Duration::from_secs(PEER_IP_HYSTERESIS_SECS));
-
-        let alive: HashSet<Ipv4Addr> = self.peer_ip_last_seen.keys().copied().collect();
-
-        if alive == self.active_bypass {
-            return;
-        }
-
-        let mut reconciled = self.active_bypass.clone();
-        if let Some(ref mut router) = self.router {
-            for ip in alive.difference(&self.active_bypass) {
-                match router.add_peer_bypass_route(*ip).await {
-                    Ok(()) => {
-                        reconciled.insert(*ip);
-                    }
-                    Err(error) => {
-                        tracing::warn!(%error, peer_ip = %ip, "failed to add dynamic peer bypass route");
-                    }
-                }
-            }
-            for ip in self.active_bypass.difference(&alive) {
-                match router.remove_peer_bypass_route(*ip).await {
-                    Ok(()) => {
-                        reconciled.remove(ip);
-                    }
-                    Err(error) => {
-                        tracing::warn!(%error, peer_ip = %ip, "failed to remove dynamic peer bypass route");
-                    }
-                }
-            }
-        }
-        self.active_bypass = reconciled;
     }
 
     fn apply_policy(&mut self, tunnel: TunnelAccess) -> Result<(), String> {
@@ -505,7 +412,7 @@ impl Actor {
                 "LAN lockdown changed - reconnecting to rebuild the routes"
             );
             let _ = self.network_change_tx.send(NetworkChange {
-                wan_dns: Vec::new(),
+                wan: WanLink::default(),
                 session: SessionAction::Reconnect,
             });
         }
@@ -524,14 +431,7 @@ impl Actor {
         if first_arm {
             return self.firewall.apply_policy(tunnel, self.worker_gid, self.lan_lockdown);
         }
-        let worker_remotes: Vec<std::net::IpAddr> = self
-            .setup_remotes
-            .iter()
-            .chain(&self.active_bypass)
-            .map(|ip| std::net::IpAddr::V4(*ip))
-            .collect();
-        self.firewall
-            .reapply_policy(tunnel, self.worker_gid, self.lan_lockdown, &worker_remotes)
+        self.firewall.reapply_policy(tunnel, self.worker_gid, self.lan_lockdown)
     }
 
     async fn teardown(&mut self, firewall: ExitFirewall) {

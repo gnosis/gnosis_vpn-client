@@ -104,8 +104,9 @@ struct KillswitchSettings { lockdown: bool, lan_lockdown: bool }
   `connection.lan_lockdown` is not read; a leftover is reported as an unsupported key.
   A change the disk does not take stays out of force and is answered `StateNotSaved`.
 
-The teardown record of the routing side effects (bypass routes, blackholes, DNS, pf enablement) is
-separate and lives in the runtime dir: those effects die at reboot, and so does the record.
+The teardown record of the routing side effects (LAN bypass routes, the worker's WAN route,
+blackholes, DNS, pf enablement) is separate and lives in the runtime dir: those effects die at
+reboot, and so does the record.
 
 ## Lift matrix
 
@@ -191,8 +192,8 @@ the table otherwise.
    cgroup, on macOS check that the worker gid is unclaimed. Either failing stops root.
 2. Delete both installer markers, read `killswitch.json`.
 3. Secured, lockdown or unreadable: keep the firewall the previous root left. Otherwise reset it.
-4. Sweep routing leftovers (bypass routes, blackholes, DNS). They belong to a dead tunnel; the
-   reconnect rebuilds them.
+4. Sweep routing leftovers (LAN bypass routes, the worker's WAN route, blackholes, DNS). They belong
+   to a dead tunnel; the reconnect rebuilds them.
 5. Secured, lockdown or unreadable: apply Blocked at once. Blocked needs only the state file (LAN
    rules included), the firewall and the worker identity, no config and no network interface.
 6. Read the config, open the socket, start the routing actor.
@@ -258,8 +259,10 @@ network comes up.
 ## Worker egress identity
 
 The worker gets out by who sends: a socket mark set by a BPF program on its cgroup (Linux), its
-effective gid (macOS). It resolves names in-process with the WAN link's servers. Details in
-[worker-egress-identity.md](worker-egress-identity.md).
+effective gid (macOS). Its routing follows the same identity: the mark selects the worker's table
+(Linux), and every worker socket is bound to the WAN interface (macOS). No rule or route names a
+peer, Blokli or DNS server address. The worker resolves its own names in-process with the WAN link's
+servers. Details in [worker-egress-identity.md](worker-egress-identity.md).
 
 ## Lockdown and LAN lockdown
 
@@ -301,7 +304,8 @@ effective gid (macOS). It resolves names in-process with the WAN link's servers.
 Output chain; pf mirrors it with `quick`.
 
 1. loopback accept
-2. worker identity accept
+2. worker identity accept (on macOS in its own anchor ahead of the main one, see
+   [pf states](worker-egress-identity.md#macos-worker-gid))
 3. tunnel verdict: `Open` accepts the tunnel; `GatewayOnly` accepts the gateway and drops the rest
    of the tunnel
 4. DNS 53/853 drop

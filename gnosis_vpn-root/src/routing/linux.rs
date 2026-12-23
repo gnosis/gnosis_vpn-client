@@ -20,10 +20,10 @@ use rtnetlink::{LinkMessageBuilder, LinkUnspec};
 use gnosis_vpn_lib::shell_command_ext::Logs;
 use gnosis_vpn_lib::wireguard;
 
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::IpAddr;
 use std::os::fd::{AsFd, BorrowedFd};
 
-use super::route_ops::{RouteOps, WanRoute};
+use super::route_ops::{self, RouteOps, WanRoute};
 use super::route_ops_linux::NetlinkRouteOps;
 use super::{Error, Routing, VPN_TUNNEL_SUBNET, bypass_nets, dns, ipv6_blackhole, resolv_conf, sweep, tun};
 
@@ -36,7 +36,6 @@ pub fn static_router(
     interface_address: String,
     mtu: u32,
     dns: Option<String>,
-    blokli_ip: Ipv4Addr,
     lan_lockdown: bool,
 ) -> Result<impl Routing, Error> {
     let (conn, handle, _) = rtnetlink::new_connection()?;
@@ -48,13 +47,12 @@ pub fn static_router(
         dns,
         dns_mechanism: None,
         dns_guard: None,
-        blokli_ip,
         lan_lockdown,
         handle,
         route_ops,
         wan_info: None,
         active_bypass_routes: Vec::new(),
-        worker_routing: false,
+        worker_wan_route: None,
         blackholes_added: false,
         tun: None,
     })
@@ -76,8 +74,6 @@ struct StaticRouter {
     dns_mechanism: Option<dns::Mechanism>,
     /// Hands `/etc/resolv.conf` back when dropped, covering the paths that never reach teardown.
     dns_guard: Option<resolv_conf::Managed>,
-    /// Real WAN-bound destination whose route picks the bypass device; a lookup key, never contacted.
-    blokli_ip: Ipv4Addr,
     lan_lockdown: bool,
     /// Netlink handle used for address + link-state assignment on the TUN.
     handle: rtnetlink::Handle,
@@ -86,8 +82,8 @@ struct StaticRouter {
     wan_info: Option<WanRoute>,
     /// Bypass routes currently installed: (dest_cidr, wan_device).
     active_bypass_routes: Vec<(String, String)>,
-    /// Whether the worker's ip rule and table may be installed.
-    worker_routing: bool,
+    /// The WAN device of the worker's ip rule and table, while they may be installed.
+    worker_wan_route: Option<String>,
     /// Whether IPv6 blackhole cleanup is still required.
     blackholes_added: bool,
     /// The created TUN device; holding it keeps root's fd (and the interface) alive.
@@ -104,7 +100,7 @@ impl StaticRouter {
             dns_mechanism_applied: self.dns_mechanism,
             blackholes_added: self.blackholes_added,
             bypass_routes: self.active_bypass_routes.clone(),
-            worker_routing: self.worker_routing,
+            worker_wan_route: self.worker_wan_route.clone(),
             ..sweep::TeardownState::default()
         });
     }
@@ -127,7 +123,7 @@ impl StaticRouter {
 
     /// Marked worker traffic leaves via the WAN even once the split routes take `main` over.
     async fn install_worker_routing(&mut self, device: &str, gateway: Option<&str>) -> Result<(), Error> {
-        self.worker_routing = true;
+        self.worker_wan_route = Some(device.to_string());
         self.persist_teardown_state();
         self.route_ops.remove_worker_routing().await?;
         self.route_ops.add_worker_rule().await?;
@@ -136,7 +132,7 @@ impl StaticRouter {
 
     async fn remove_worker_routing(&mut self) {
         match self.route_ops.remove_worker_routing().await {
-            Ok(()) => self.worker_routing = false,
+            Ok(()) => self.worker_wan_route = None,
             Err(e) => tracing::warn!(%e, "failed to remove the worker routing table"),
         }
         self.persist_teardown_state();
@@ -154,14 +150,8 @@ impl StaticRouter {
 
     async fn rollback_wan_routes(&mut self) {
         self.remove_worker_routing().await;
-        let mut failed = Vec::new();
-        for (dest, device) in self.active_bypass_routes.drain(..) {
-            if let Err(e) = self.route_ops.route_del(&dest, &device).await {
-                tracing::warn!(%e, dest = %dest, "failed to remove bypass route during rollback");
-                failed.push((dest, device));
-            }
-        }
-        self.active_bypass_routes = failed;
+        let routes = std::mem::take(&mut self.active_bypass_routes);
+        self.active_bypass_routes = route_ops::remove_routes(&self.route_ops, routes).await;
         self.persist_teardown_state();
     }
 
@@ -265,7 +255,7 @@ impl Routing for StaticRouter {
 
         let wan_route = self
             .route_ops
-            .get_wan_route_for(self.blokli_ip, wireguard::WG_INTERFACE)
+            .wan_default_route(wireguard::WG_INTERFACE)
             .await?
             .ok_or(Error::NoInterface)?;
         let device = wan_route.device.clone();
@@ -359,14 +349,8 @@ impl Routing for StaticRouter {
         }
         // Drop root's fd last so routes are removed before the interface can vanish.
         self.tun = None;
-        let mut failed = Vec::new();
-        for (dest, device) in self.active_bypass_routes.drain(..) {
-            if let Err(e) = self.route_ops.route_del(&dest, &device).await {
-                tracing::warn!(%e, dest = %dest, device = %device, "failed to remove bypass route");
-                failed.push((dest, device));
-            }
-        }
-        self.active_bypass_routes = failed;
+        let routes = std::mem::take(&mut self.active_bypass_routes);
+        self.active_bypass_routes = route_ops::remove_routes(&self.route_ops, routes).await;
         self.remove_worker_routing().await;
         self.wan_info = None;
         self.persist_teardown_state();
@@ -377,18 +361,12 @@ impl Routing for StaticRouter {
         self.tun.as_ref().map(AsFd::as_fd)
     }
 
+    fn wan_device(&self) -> Option<String> {
+        self.wan_info.as_ref().map(|wan| wan.device.clone())
+    }
+
     async fn wan_changed(&mut self) -> Result<bool, Error> {
-        let Some(ref snapshot) = self.wan_info else {
-            return Ok(true);
-        };
-        let current = self
-            .route_ops
-            .get_route_via_device(self.blokli_ip, &snapshot.device)
-            .await?;
-        match current {
-            None => Ok(true),
-            Some(r) => Ok(r.src_ip != snapshot.src_ip || r.gateway != snapshot.gateway),
-        }
+        route_ops::wan_moved(&self.route_ops, self.wan_info.as_ref()).await
     }
 }
 

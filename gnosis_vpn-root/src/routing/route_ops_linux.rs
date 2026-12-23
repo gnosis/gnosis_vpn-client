@@ -5,7 +5,7 @@
 use async_trait::async_trait;
 use futures::TryStreamExt;
 use rtnetlink::packet_route::link::LinkAttribute;
-use rtnetlink::packet_route::route::{RouteAddress, RouteAttribute};
+use rtnetlink::packet_route::route::{RouteAddress, RouteAttribute, RouteMessage};
 use rtnetlink::packet_route::rule::{RuleAction, RuleAttribute};
 
 use gnosis_vpn_lib::worker_identity::WORKER_MARK;
@@ -15,13 +15,38 @@ use std::str::FromStr;
 use super::Error;
 use super::route_ops::{RouteOps, WanRoute};
 
-/// Returns true if `prefix/len` covers `dest` (i.e. they share the same leading `len` bits).
-fn covers(prefix: Ipv4Addr, len: u8, dest: Ipv4Addr) -> bool {
-    if len == 0 {
-        return true;
+fn out_interface(route: &RouteMessage) -> Option<u32> {
+    route.attributes.iter().find_map(|a| match a {
+        RouteAttribute::Oif(idx) => Some(*idx),
+        _ => None,
+    })
+}
+
+fn metric(route: &RouteMessage) -> u32 {
+    route
+        .attributes
+        .iter()
+        .find_map(|a| match a {
+            RouteAttribute::Priority(m) => Some(*m),
+            _ => None,
+        })
+        .unwrap_or(0)
+}
+
+fn wan_route(route: &RouteMessage, device: String) -> WanRoute {
+    let gateway = route.attributes.iter().find_map(|a| match a {
+        RouteAttribute::Gateway(RouteAddress::Inet(ip)) => Some(ip.to_string()),
+        _ => None,
+    });
+    let src_ip = route.attributes.iter().find_map(|a| match a {
+        RouteAttribute::PrefSource(RouteAddress::Inet(ip)) => Some(*ip),
+        _ => None,
+    });
+    WanRoute {
+        device,
+        gateway,
+        src_ip,
     }
-    let mask = !0u32 << (32 - len);
-    (u32::from(prefix) & mask) == (u32::from(dest) & mask)
 }
 
 /// The kernel can drop an entry between the dump and its delete; netlink has no table flush to avoid the race.
@@ -125,6 +150,22 @@ impl NetlinkRouteOps {
         Ok(())
     }
 
+    /// The `main` table's default routes; host routes and the tunnel's `/1` halves never describe the WAN.
+    async fn main_default_routes(&self) -> Result<Vec<RouteMessage>, Error> {
+        let routes: Vec<_> = self
+            .handle
+            .route()
+            .get(rtnetlink::RouteMessageBuilder::<Ipv4Addr>::default().build())
+            .execute()
+            .try_collect()
+            .await?;
+        let is_main_default = |route: &RouteMessage| {
+            route.header.table == rtnetlink::packet_route::route::RouteHeader::RT_TABLE_MAIN
+                && route.header.destination_prefix_length == 0
+        };
+        Ok(routes.into_iter().filter(is_main_default).collect())
+    }
+
     /// Resolve a device name to its interface index.
     async fn resolve_ifindex(&self, device: &str) -> Result<u32, Error> {
         let links: Vec<_> = self
@@ -160,156 +201,34 @@ impl NetlinkRouteOps {
 
 #[async_trait]
 impl RouteOps for NetlinkRouteOps {
-    async fn get_wan_route_for(&self, dest: Ipv4Addr, exclude_iface: &str) -> Result<Option<WanRoute>, Error> {
+    async fn wan_default_route(&self, exclude_iface: &str) -> Result<Option<WanRoute>, Error> {
         let exclude_idx = self.resolve_ifindex(exclude_iface).await.ok();
-
-        let routes: Vec<_> = self
-            .handle
-            .route()
-            .get(rtnetlink::RouteMessageBuilder::<Ipv4Addr>::default().build())
-            .execute()
-            .try_collect()
-            .await?;
-
-        // Among all main-table routes covering `dest` and not via the VPN tunnel,
-        // pick the most specific (highest prefix length).
-        let best = routes
-            .iter()
-            .filter(|r| r.header.table == 254)
-            .filter(|r| {
-                let oif = r.attributes.iter().find_map(|a| match a {
-                    RouteAttribute::Oif(idx) => Some(*idx),
-                    _ => None,
-                });
-                exclude_idx.is_none() || oif != exclude_idx
-            })
-            // Host routes are pins (our own blokli bypass among them), never the WAN path.
-            .filter(|r| r.header.destination_prefix_length < 32)
-            .filter(|r| {
-                let prefix_len = r.header.destination_prefix_length;
-                let prefix_addr = r
-                    .attributes
-                    .iter()
-                    .find_map(|a| match a {
-                        RouteAttribute::Destination(RouteAddress::Inet(ip)) => Some(*ip),
-                        _ => None,
-                    })
-                    .unwrap_or(Ipv4Addr::UNSPECIFIED);
-                covers(prefix_addr, prefix_len, dest)
-            })
-            .filter(|r| r.attributes.iter().any(|a| matches!(a, RouteAttribute::Oif(_))))
-            .max_by_key(|r| {
-                let metric = r
-                    .attributes
-                    .iter()
-                    .find_map(|a| match a {
-                        RouteAttribute::Priority(m) => Some(*m),
-                        _ => None,
-                    })
-                    .unwrap_or(0);
-                (r.header.destination_prefix_length, std::cmp::Reverse(metric))
-            });
-
+        let defaults = self.main_default_routes().await?;
+        let is_wan = |route: &&RouteMessage| {
+            let oif = out_interface(route);
+            oif.is_some() && oif != exclude_idx
+        };
+        let best = defaults.iter().filter(is_wan).min_by_key(|route| metric(route));
         let Some(route) = best else {
             return Ok(None);
         };
-
-        let oif = route
-            .attributes
-            .iter()
-            .find_map(|a| match a {
-                RouteAttribute::Oif(idx) => Some(*idx),
-                _ => None,
-            })
-            .ok_or(Error::NoInterface)?;
-
+        let oif = out_interface(route).ok_or(Error::NoInterface)?;
         let device = self.resolve_ifname(oif).await?;
-
-        let gateway = route.attributes.iter().find_map(|a| match a {
-            RouteAttribute::Gateway(RouteAddress::Inet(ip)) => Some(ip.to_string()),
-            _ => None,
-        });
-
-        let src_ip = route.attributes.iter().find_map(|a| match a {
-            RouteAttribute::PrefSource(RouteAddress::Inet(ip)) => Some(*ip),
-            _ => None,
-        });
-
-        Ok(Some(WanRoute {
-            device,
-            gateway,
-            src_ip,
-        }))
+        Ok(Some(wan_route(route, device)))
     }
 
-    async fn get_route_via_device(&self, dest: Ipv4Addr, device: &str) -> Result<Option<WanRoute>, Error> {
+    async fn default_route_via(&self, device: &str) -> Result<Option<WanRoute>, Error> {
         // If the interface is gone entirely, treat that as no route.
         let device_idx = match self.resolve_ifindex(device).await {
             Ok(idx) => idx,
             Err(_) => return Ok(None),
         };
-
-        let routes: Vec<_> = self
-            .handle
-            .route()
-            .get(rtnetlink::RouteMessageBuilder::<Ipv4Addr>::default().build())
-            .execute()
-            .try_collect()
-            .await?;
-
-        let best = routes
+        let defaults = self.main_default_routes().await?;
+        let best = defaults
             .iter()
-            .filter(|r| r.header.table == 254)
-            .filter(|r| {
-                r.attributes
-                    .iter()
-                    .any(|a| matches!(a, RouteAttribute::Oif(idx) if *idx == device_idx))
-            })
-            // Same host-route skip as above, so this re-check sees the route `setup()` snapshotted.
-            .filter(|r| r.header.destination_prefix_length < 32)
-            .filter(|r| {
-                let prefix_len = r.header.destination_prefix_length;
-                let prefix_addr = r
-                    .attributes
-                    .iter()
-                    .find_map(|a| match a {
-                        RouteAttribute::Destination(RouteAddress::Inet(ip)) => Some(*ip),
-                        _ => None,
-                    })
-                    .unwrap_or(Ipv4Addr::UNSPECIFIED);
-                covers(prefix_addr, prefix_len, dest)
-            })
-            .max_by_key(|r| {
-                let metric = r
-                    .attributes
-                    .iter()
-                    .find_map(|a| match a {
-                        RouteAttribute::Priority(m) => Some(*m),
-                        _ => None,
-                    })
-                    .unwrap_or(0);
-                (r.header.destination_prefix_length, std::cmp::Reverse(metric))
-            });
-
-        let Some(route) = best else {
-            return Ok(None);
-        };
-
-        let gateway = route.attributes.iter().find_map(|a| match a {
-            RouteAttribute::Gateway(RouteAddress::Inet(ip)) => Some(ip.to_string()),
-            _ => None,
-        });
-
-        let src_ip = route.attributes.iter().find_map(|a| match a {
-            RouteAttribute::PrefSource(RouteAddress::Inet(ip)) => Some(*ip),
-            _ => None,
-        });
-
-        Ok(Some(WanRoute {
-            device: device.to_owned(),
-            gateway,
-            src_ip,
-        }))
+            .filter(|route| out_interface(route) == Some(device_idx))
+            .min_by_key(|route| metric(route));
+        Ok(best.map(|route| wan_route(route, device.to_owned())))
     }
 
     async fn route_add(&self, dest: &str, gateway: Option<&str>, device: &str) -> Result<(), Error> {
@@ -346,48 +265,6 @@ impl RouteOps for NetlinkRouteOps {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    // ── covers ───────────────────────────────────────────────────────────────
-
-    #[test]
-    fn covers_default_route_matches_any_ip() {
-        assert!(covers(Ipv4Addr::new(0, 0, 0, 0), 0, Ipv4Addr::new(203, 0, 113, 1)));
-        assert!(covers(Ipv4Addr::new(0, 0, 0, 0), 0, Ipv4Addr::new(192, 168, 0, 1)));
-    }
-
-    #[test]
-    fn covers_subnet_matches_contained_host() {
-        assert!(covers(
-            Ipv4Addr::new(192, 168, 1, 0),
-            24,
-            Ipv4Addr::new(192, 168, 1, 100)
-        ));
-    }
-
-    #[test]
-    fn covers_subnet_rejects_outside_host() {
-        assert!(!covers(
-            Ipv4Addr::new(192, 168, 1, 0),
-            24,
-            Ipv4Addr::new(192, 168, 2, 1)
-        ));
-    }
-
-    #[test]
-    fn covers_host_route_exact_match_only() {
-        let ip = Ipv4Addr::new(10, 0, 0, 1);
-        assert!(covers(ip, 32, ip));
-        assert!(!covers(ip, 32, Ipv4Addr::new(10, 0, 0, 2)));
-    }
-
-    #[test]
-    fn covers_vpn_split_halves() {
-        // 0.0.0.0/1 covers the lower half of IPv4 space
-        assert!(covers(Ipv4Addr::new(0, 0, 0, 0), 1, Ipv4Addr::new(100, 64, 0, 1)));
-        assert!(!covers(Ipv4Addr::new(0, 0, 0, 0), 1, Ipv4Addr::new(128, 0, 0, 1)));
-        // 128.0.0.0/1 covers the upper half
-        assert!(covers(Ipv4Addr::new(128, 0, 0, 0), 1, Ipv4Addr::new(200, 0, 0, 1)));
-    }
 
     // ── parse_dest ───────────────────────────────────────────────────────────
 
@@ -475,6 +352,67 @@ mod tests {
         assert_eq!(unmarked_public, "gvpntun0");
         assert_eq!(marked_gateway, "gvpntun0");
         assert_eq!(marked_after_removal, "gvpntun0");
+    }
+
+    // Needs CAP_NET_ADMIN: unshare -rn <test binary> --ignored --test-threads=1 netns_
+    #[tokio::test]
+    #[ignore]
+    async fn netns_the_wan_is_the_main_default_past_the_tunnel_and_narrower_routes() {
+        let steps: [&[&str]; 12] = [
+            &["link", "add", "gvpnwan2", "type", "dummy"],
+            &["link", "set", "gvpnwan2", "up"],
+            &["addr", "add", "192.0.2.2/24", "dev", "gvpnwan2"],
+            &[
+                "route",
+                "add",
+                "default",
+                "via",
+                "192.0.2.1",
+                "dev",
+                "gvpnwan2",
+                "metric",
+                "100",
+            ],
+            &["link", "add", "gvpntun2", "type", "dummy"],
+            &["link", "set", "gvpntun2", "up"],
+            &["route", "add", "default", "dev", "gvpntun2", "metric", "50"],
+            &["link", "add", "gvpnlan2", "type", "dummy"],
+            &["link", "set", "gvpnlan2", "up"],
+            &["addr", "add", "198.51.100.2/24", "dev", "gvpnlan2"],
+            &[
+                "route",
+                "add",
+                "203.0.113.0/24",
+                "via",
+                "198.51.100.1",
+                "dev",
+                "gvpnlan2",
+            ],
+            &[
+                "route",
+                "add",
+                "203.0.113.9/32",
+                "via",
+                "198.51.100.1",
+                "dev",
+                "gvpnlan2",
+            ],
+        ];
+        for args in steps {
+            let status = std::process::Command::new("ip").args(args).status().expect("ip");
+            assert!(status.success(), "ip {args:?}");
+        }
+        let (connection, handle, _) = rtnetlink::new_connection().expect("netlink");
+        tokio::spawn(connection);
+        let ops = NetlinkRouteOps::new(handle);
+
+        let wan = ops.wan_default_route("gvpntun2").await.expect("lookup");
+        let via_lan = ops.default_route_via("gvpnlan2").await.expect("lookup");
+
+        let wan = wan.expect("a WAN default");
+        assert_eq!(wan.device, "gvpnwan2");
+        assert_eq!(wan.gateway.as_deref(), Some("192.0.2.1"));
+        assert_eq!(via_lan, None);
     }
 
     // After a crash an entry can vanish between the dump and its delete; removal must still clear the rest.
