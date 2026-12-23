@@ -135,7 +135,7 @@ pub enum RequestToRoot {
     /// Fire-and-forget, sent on change: where tailscaled's control and DERP servers are, resolved via the WAN.
     #[cfg(target_os = "macos")]
     TailnetServers {
-        servers: Vec<IpAddr>,
+        servers: Vec<std::net::IpAddr>,
     },
 }
 
