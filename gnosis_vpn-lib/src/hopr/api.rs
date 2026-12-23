@@ -37,14 +37,14 @@ use tracing::instrument;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::{
-    net::{Ipv4Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::Arc,
-    time::{Duration, SystemTime},
+    time::SystemTime,
 };
 
 use crate::peer::Peer;
 use crate::route_health::RouteWalk;
-use crate::wan_resolver::{WanLink, WanResolver};
+use crate::wan_resolver::WanLink;
 use crate::{
     balance::{self, Balances},
     hopr::{
@@ -55,9 +55,6 @@ use crate::{
     info::Info,
     wire,
 };
-
-/// Bounded, since a resolver behind the armed killswitch never answers.
-const PEER_HOST_RESOLVE_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// How a running node follows a new WAN link.
 #[derive(Debug, PartialEq, Eq)]
@@ -615,17 +612,22 @@ impl Hopr {
             .stream_accounts(selector)
             .map_err(|e| HoprError::HoprLib(HoprLibError::GeneralError(e.to_string())))?;
 
+        // Edgli resolves announced hostnames for dialing; reusing its answers spares a second lookup.
+        let resolved_ips = self.edgli.announced_peer_ips();
         let mut peers = HashMap::new();
         while let Some(entry) = stream.next().await {
-            let ipv4_addrs = extract_ipv4_addrs(entry.get_multiaddrs());
-            let hosts = extract_dns_hosts(entry.get_multiaddrs());
-            if !ipv4_addrs.is_empty() || !hosts.is_empty() {
-                peers.insert(entry.chain_addr, Peer::new(entry.chain_addr, ipv4_addrs, hosts));
+            let resolved = resolved_ips
+                .get(&entry.public_key)
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            let ipv4_addrs = extract_ipv4_addrs(entry.get_multiaddrs(), resolved);
+            if !ipv4_addrs.is_empty() {
+                peers.insert(entry.chain_addr, Peer::new(entry.chain_addr, ipv4_addrs));
             }
         }
         tracing::debug!(
             peers = %peers.iter()
-                .map(|(addr, p)| format!("{addr}:{:?}{:?}", p.ipv4_addrs, p.hosts))
+                .map(|(addr, p)| format!("{addr}:{:?}", p.ipv4_addrs))
                 .collect::<Vec<_>>()
                 .join(" "),
             "announced peers"
@@ -886,8 +888,12 @@ fn wire_count(count: usize) -> u32 {
     u32::try_from(count).unwrap_or(u32::MAX)
 }
 
-/// The peer's public IPv4 addresses, deduplicated and sorted.
-fn extract_ipv4_addrs(multiaddrs: &[multiaddr::Multiaddr]) -> Vec<Ipv4Addr> {
+/// The peer's public IPv4 addresses, announced or `resolved`, deduplicated and sorted.
+fn extract_ipv4_addrs(multiaddrs: &[multiaddr::Multiaddr], resolved: &[IpAddr]) -> Vec<Ipv4Addr> {
+    let resolved = resolved.iter().filter_map(|ip| match ip {
+        IpAddr::V4(ipv4) => Some(*ipv4),
+        IpAddr::V6(_) => None,
+    });
     multiaddrs
         .iter()
         .flat_map(|addr| {
@@ -900,33 +906,11 @@ fn extract_ipv4_addrs(multiaddrs: &[multiaddr::Multiaddr]) -> Vec<Ipv4Addr> {
             }
             found
         })
+        .chain(resolved)
         .filter(|ipv4| is_public_unicast(*ipv4))
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect()
-}
-
-/// Hostnames a peer announced in place of an IPv4 literal: `/dns4/` and the family-agnostic `/dns/`.
-fn extract_dns_hosts(multiaddrs: &[multiaddr::Multiaddr]) -> BTreeSet<String> {
-    multiaddrs
-        .iter()
-        .flat_map(|addr| addr.iter())
-        .filter_map(|protocol| match protocol {
-            multiaddr::Protocol::Dns4(host) | multiaddr::Protocol::Dns(host) => Some(host.into_owned()),
-            _ => None,
-        })
-        .collect()
-}
-
-/// The announced host's public addresses; none when the lookup fails.
-pub(crate) async fn resolve_peer_host(resolver: &WanResolver, host: &str) -> Option<Vec<Ipv4Addr>> {
-    match resolver.ipv4(host, PEER_HOST_RESOLVE_TIMEOUT).await {
-        Ok(ipv4_addrs) => Some(ipv4_addrs.into_iter().filter(|ipv4| is_public_unicast(*ipv4)).collect()),
-        Err(error) => {
-            tracing::warn!(%host, %error, "announced peer host not resolvable");
-            None
-        }
-    }
 }
 
 /// Only a public address places a peer for geo; an announced LAN or loopback address would mark local traffic as HOPR.
@@ -958,44 +942,43 @@ mod tests {
     #[test]
     fn extract_ipv4_single_address() {
         let addrs = vec![multiaddr("/ip4/1.2.3.4/tcp/9091")];
-        let result = extract_ipv4_addrs(&addrs);
+        let result = extract_ipv4_addrs(&addrs, &[]);
         assert_eq!(result, vec!["1.2.3.4".parse::<Ipv4Addr>().unwrap()]);
     }
 
     #[test]
     fn extract_ipv4_deduplicates_same_ip_across_multiaddrs() {
         let addrs = vec![multiaddr("/ip4/1.2.3.4/tcp/9091"), multiaddr("/ip4/1.2.3.4/udp/9092")];
-        let result = extract_ipv4_addrs(&addrs);
+        let result = extract_ipv4_addrs(&addrs, &[]);
         assert_eq!(result, vec!["1.2.3.4".parse::<Ipv4Addr>().unwrap()]);
     }
 
     #[test]
     fn extract_ipv4_ignores_non_ipv4_protocols() {
         let addrs = vec![multiaddr("/dns4/example.com/tcp/9091")];
-        let result = extract_ipv4_addrs(&addrs);
+        let result = extract_ipv4_addrs(&addrs, &[]);
         assert!(result.is_empty());
     }
 
+    // gnosis_vpn-client#1118: a relay announcing only a hostname still reaches geo and root's peer list.
     #[test]
-    fn extract_dns_hosts_takes_dns4_and_dns_but_no_other_names() {
+    fn extract_ipv4_adds_the_public_ipv4_answers_edgli_resolved() {
         let addrs = vec![
-            multiaddr("/dns4/node.example.com/tcp/9091"),
-            multiaddr("/dns/any.example.com/udp/9091"),
-            multiaddr("/dns4/node.example.com/udp/9091"),
-            multiaddr("/dns6/v6.example.com/tcp/9091"),
-            multiaddr("/ip4/1.2.3.4/tcp/9091"),
+            multiaddr("/dns4/relay.example.com/tcp/9091"),
+            multiaddr("/ip4/78.60.147.136/tcp/9091"),
         ];
-        let hosts: Vec<String> = extract_dns_hosts(&addrs).into_iter().collect();
+        let resolved: Vec<IpAddr> = ["79.184.15.90", "78.60.147.136", "192.168.1.5", "2001:4860::8888"]
+            .iter()
+            .map(|ip| ip.parse().unwrap())
+            .collect();
+        let result = extract_ipv4_addrs(&addrs, &resolved);
         assert_eq!(
-            hosts,
-            vec!["any.example.com".to_string(), "node.example.com".to_string()]
+            result,
+            vec![
+                "78.60.147.136".parse::<Ipv4Addr>().unwrap(),
+                "79.184.15.90".parse::<Ipv4Addr>().unwrap()
+            ]
         );
-    }
-
-    #[tokio::test]
-    async fn resolve_peer_host_drops_addresses_that_must_not_be_routed() {
-        let resolver = WanResolver::default();
-        assert_eq!(resolve_peer_host(&resolver, "127.0.0.1").await, Some(vec![]));
     }
 
     #[test]
@@ -1030,7 +1013,7 @@ mod tests {
 
     #[test]
     fn extract_ipv4_empty_input_returns_empty() {
-        assert!(extract_ipv4_addrs(&[]).is_empty());
+        assert!(extract_ipv4_addrs(&[], &[]).is_empty());
     }
 
     #[test]
@@ -1058,7 +1041,7 @@ mod tests {
             let addrs = vec![multiaddr(&format!("/ip4/{ip}/tcp/9091"))];
             let expected = kept.then(|| ip.parse::<Ipv4Addr>().unwrap());
             assert_eq!(
-                extract_ipv4_addrs(&addrs),
+                extract_ipv4_addrs(&addrs, &[]),
                 expected.into_iter().collect::<Vec<_>>(),
                 "{ip}: kept = {kept}"
             );
@@ -1072,7 +1055,7 @@ mod tests {
             multiaddr("/ip4/34.159.222.103/tcp/9091"),
         ];
         assert_eq!(
-            extract_ipv4_addrs(&addrs),
+            extract_ipv4_addrs(&addrs, &[]),
             vec!["34.159.222.103".parse::<Ipv4Addr>().unwrap()]
         );
     }
