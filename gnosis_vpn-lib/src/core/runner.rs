@@ -722,9 +722,8 @@ async fn run_refuel(
     } else {
         cfg.refuel_attempt(worker_params.cow_api_url())
     };
-    #[cfg(target_os = "macos")]
     let attempt = cowswap::RefuelConfig {
-        interface: worker_params.wan_resolver().link().interface,
+        interface: worker_params.wan_resolver().link().bound_interface().map(String::from),
         ..attempt
     };
     Ok(cowswap::refuel(&endpoint, &chain_key, safe_address, &attempt).await?)

@@ -66,10 +66,9 @@ pub enum WanFollow {
     NewNode,
 }
 
-/// The tunnel's routes take the routing table over, so the node's sockets leave through the WAN interface.
-#[cfg(target_os = "macos")]
+/// The node's sockets leave like the worker's own: bound to the WAN interface where [`WanLink::bound_interface`] says so.
 pub fn network_egress(wan: &WanLink) -> Option<NetworkEgress> {
-    let interface = wan.interface.clone()?;
+    let interface = wan.bound_interface()?.to_string();
     if wan.servers.is_empty() {
         return None;
     }
@@ -77,12 +76,6 @@ pub fn network_egress(wan: &WanLink) -> Option<NetworkEgress> {
         interface,
         nameservers: wan.servers.clone(),
     })
-}
-
-/// The worker's mark already routes it via the WAN; edgli's interface would add `SO_BINDTODEVICE` on top.
-#[cfg(target_os = "linux")]
-pub fn network_egress(_wan: &WanLink) -> Option<NetworkEgress> {
-    None
 }
 
 /// The packet payload size hopr-strategy converts a data capacity with.

@@ -4394,6 +4394,7 @@ dependencies = [
  "mnl",
  "neptun",
  "nftnl",
+ "nix 0.30.1",
  "objc2",
  "objc2-foundation",
  "parking_lot 0.12.5",

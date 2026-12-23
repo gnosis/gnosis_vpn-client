@@ -4,7 +4,7 @@ use gnosis_vpn_ipc::StartupIssueKind;
 use reqwest::header::{self, HeaderMap, HeaderValue};
 use thiserror::Error;
 
-use crate::wan_resolver::{self, WanResolver};
+use crate::wan_resolver::{self, WanLink, WanResolver};
 
 use std::net::{IpAddr, Ipv4Addr};
 use std::time::Duration;
@@ -69,12 +69,21 @@ pub async fn resolve_blokli_ips(
     Ok(resolver.ipv4(host, timeout).await?)
 }
 
-/// Blokli's `chainInfo.network`, through the already pinned address.
-pub async fn query_blokli_network(url: &url::Url, ip: Ipv4Addr, request_timeout: Duration) -> Result<String, Error> {
+/// Blokli through the already pinned address, leaving like the worker's other WAN sockets.
+pub fn blokli_endpoint(url: &url::Url, ip: Ipv4Addr, request_timeout: Duration, wan: &WanLink) -> BlokliEndpoint {
+    // A `None` port keeps the endpoint URL's port, which is what the IP was resolved for.
     let endpoint = BlokliEndpoint::new(url.clone())
         .with_request_timeout(request_timeout)
         .with_dns_override(BlokliDnsOverride::new(IpAddr::V4(ip), None));
-    edgli::query_network(&endpoint).await.map_err(|e| Error::Blokli {
+    match wan.bound_interface() {
+        Some(interface) => endpoint.with_interface(interface),
+        None => endpoint,
+    }
+}
+
+/// Blokli's `chainInfo.network`.
+pub async fn query_blokli_network(endpoint: &BlokliEndpoint) -> Result<String, Error> {
+    edgli::query_network(endpoint).await.map_err(|e| Error::Blokli {
         kind: e.failure_kind(),
         message: format!("{e:#}"),
     })

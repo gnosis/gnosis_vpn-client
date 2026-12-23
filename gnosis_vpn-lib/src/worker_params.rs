@@ -1,8 +1,8 @@
 use backon::BackoffBuilder;
+use edgli::BlokliEndpoint;
 use edgli::blokli::{IncentiveOperations, make_incentive_operations};
 use edgli::hopr_lib::HoprKeys;
 use edgli::hopr_lib::config::HoprLibConfig;
-use edgli::{BlokliDnsOverride, BlokliEndpoint};
 use gnosis_vpn_ipc::StartupIssueKind;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -10,7 +10,7 @@ use tokio::fs;
 use tokio::io::AsyncWriteExt;
 use url::Url;
 
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::Ipv4Addr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -163,7 +163,8 @@ impl SpawnParams {
     ) -> Result<WorkerParams, NetworkLookupError> {
         let ips = remote_data::resolve_blokli_ips(wan_resolver, &self.blokli_url, resolve_timeout).await?;
         let blokli_ip = ips.first().copied().ok_or(remote_data::Error::NoIpv4)?;
-        let network = remote_data::query_blokli_network(&self.blokli_url, blokli_ip, request_timeout).await?;
+        let endpoint = remote_data::blokli_endpoint(&self.blokli_url, blokli_ip, request_timeout, &wan_resolver.link());
+        let network = remote_data::query_blokli_network(&endpoint).await?;
         Ok(WorkerParams::new(
             self.clone(),
             wan_resolver.clone(),
@@ -358,15 +359,12 @@ impl WorkerParams {
     /// [`WorkerParams`] is built from CLI arguments in the root process - hence a parameter
     /// rather than a stored field.
     pub fn blokli_endpoint(&self, request_timeout: Duration) -> BlokliEndpoint {
-        // A `None` port keeps the endpoint URL's port, which is what the IP was resolved for.
-        let endpoint = BlokliEndpoint::new(self.blokli_url())
-            .with_request_timeout(request_timeout)
-            .with_dns_override(BlokliDnsOverride::new(IpAddr::V4(self.blokli_ip), None));
-        #[cfg(target_os = "macos")]
-        if let Some(interface) = self.wan_resolver.link().interface {
-            return endpoint.with_interface(interface);
-        }
-        endpoint
+        remote_data::blokli_endpoint(
+            &self.blokli_url,
+            self.blokli_ip,
+            request_timeout,
+            &self.wan_resolver.link(),
+        )
     }
 
     pub fn network(&self) -> &str {
@@ -432,6 +430,8 @@ fn log_path_diagnostics(path: &std::path::Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use edgli::BlokliDnsOverride;
+    use std::net::IpAddr;
 
     const BLOKLI_IP: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 7);
 
