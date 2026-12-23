@@ -59,7 +59,6 @@ pub(super) struct Connection {
     pub(super) surb_balancing: Option<SurbBalancingConfig>,
     pub(super) pix: Option<PixOptionsConfig>,
     pub(super) health_check_intervals: Option<HealthCheckIntervalOptions>,
-    pub(super) lan_lockdown: Option<bool>,
     pub(super) probe_local_addresses: Option<bool>,
     #[serde(default, deserialize_with = "validate_path_planner_min_ack_rate")]
     pub(super) path_planner_min_ack_rate: Option<f64>,
@@ -486,7 +485,6 @@ impl From<Option<Connection>> for options::Options {
             pix,
             timeouts,
             health_check_intervals,
-            lan_lockdown: connection.and_then(|c| c.lan_lockdown).unwrap_or(false),
             probe_local_addresses: connection.and_then(|c| c.probe_local_addresses).unwrap_or(false),
             path_planner_min_ack_rate: connection
                 .and_then(|c| c.path_planner_min_ack_rate)
@@ -958,7 +956,6 @@ pub fn wrong_keys(table: &toml::Table) -> Vec<String> {
                 for (k, v) in connection.iter() {
                     if k == "http_timeout"
                         || k == "register_timeout"
-                        || k == "lan_lockdown"
                         || k == "probe_local_addresses"
                         || k == "path_planner_min_ack_rate"
                     {
@@ -1752,6 +1749,19 @@ path = { hops = 4 }
 "#####,
         );
         assert!(result.is_err(), "v7 must reject hops > MAX_HOPS");
+    }
+
+    #[test]
+    fn lan_lockdown_is_reported_as_an_unsupported_key() {
+        let table: toml::Table = r#####"
+version = 7
+
+[connection]
+lan_lockdown = true
+"#####
+            .parse()
+            .expect("valid TOML");
+        assert_eq!(super::wrong_keys(&table), vec!["connection.lan_lockdown".to_string()]);
     }
 
     #[test]

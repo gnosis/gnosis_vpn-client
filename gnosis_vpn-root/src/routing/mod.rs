@@ -51,6 +51,14 @@ pub(crate) const RFC1918_BYPASS_NETS: &[(&str, u8)] = &[
     ("169.254.0.0", 16), // Link-local (APIPA)
 ];
 
+/// Under LAN lockdown no LAN route may lead around the tunnel; the firewall drops what the connected subnet still routes.
+pub(crate) fn bypass_nets(lan_lockdown: bool) -> &'static [(&'static str, u8)] {
+    if lan_lockdown {
+        return &[];
+    }
+    RFC1918_BYPASS_NETS
+}
+
 /// VPN internal subnet that must be routed through the tunnel.
 /// This is more specific than the RFC1918 bypass (10.0.0.0/8),
 /// so it takes precedence and ensures VPN server traffic uses the tunnel.
@@ -96,4 +104,15 @@ pub trait Routing {
 
     /// The WAN interface captured at setup; `None` before setup or after teardown.
     fn wan_device(&self) -> Option<String>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lan_lockdown_installs_no_lan_bypass_routes() {
+        assert!(bypass_nets(true).is_empty());
+        assert_eq!(bypass_nets(false), RFC1918_BYPASS_NETS);
+    }
 }

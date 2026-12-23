@@ -35,7 +35,8 @@ pub const RESPAWN_MAX_DELAY: Duration = Duration::from_secs(30);
 pub struct PersistedKillswitch {
     /// Some from an accepted connect until a lifting event.
     pub secured: Option<Secured>,
-    pub settings: KillswitchSettings,
+    /// Changed only over IPC.
+    pub settings: ipc::KillswitchSettings,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -48,11 +49,44 @@ pub struct Secured {
     pub keepalive: Duration,
 }
 
-/// User settings that shape the block; persisted with the secured target.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct KillswitchSettings {
-    pub lockdown: bool,
-    pub lan_lockdown: bool,
+pub fn changed_settings(
+    current: ipc::KillswitchSettings,
+    lockdown: Option<bool>,
+    lan_lockdown: Option<bool>,
+) -> ipc::KillswitchSettings {
+    ipc::KillswitchSettings {
+        lockdown: lockdown.unwrap_or(current.lockdown),
+        lan_lockdown: lan_lockdown.unwrap_or(current.lan_lockdown),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LockdownEffect {
+    Block,
+    Lift,
+    Keep,
+}
+
+/// Lockdown only decides between Off and Blocked; a connection or another block reason holds its own policy.
+pub fn lockdown_effect(policy: &ipc::Policy, lockdown: bool) -> LockdownEffect {
+    let blocked_by_lockdown = *policy
+        == ipc::Policy::Blocked {
+            reason: ipc::BlockReason::Lockdown,
+        };
+    match (policy, lockdown) {
+        (ipc::Policy::Off, true) => LockdownEffect::Block,
+        (_, false) if blocked_by_lockdown => LockdownEffect::Lift,
+        _ => LockdownEffect::Keep,
+    }
+}
+
+/// A file root cannot trust must not open the LAN.
+pub fn lan_lockdown_in_force(persisted: &Result<Option<PersistedKillswitch>, StateError>) -> bool {
+    match persisted {
+        Ok(Some(persisted)) => persisted.settings.lan_lockdown,
+        Ok(None) => false,
+        Err(_) => true,
+    }
 }
 
 #[derive(Debug, Error)]
@@ -382,6 +416,11 @@ pub fn worker_exit_action(shutdown: Shutdown, exit: WorkerExit, persisted: &Pers
     }
 }
 
+/// Only the connect in force may arm: a target root holds, or a Connect sent since the last lift; Disconnect ends both.
+pub fn arm_request_is_current(shutdown: Shutdown, connect_in_force: bool) -> bool {
+    matches!(shutdown, Shutdown::None) && connect_in_force
+}
+
 /// StartClient retries the worker here; Connect never respawns it.
 pub fn is_worker_failed(policy: &ipc::Policy) -> bool {
     matches!(
@@ -433,16 +472,16 @@ mod tests {
     fn connected() -> PersistedKillswitch {
         PersistedKillswitch {
             secured: Some(secured()),
-            settings: KillswitchSettings::default(),
+            settings: ipc::KillswitchSettings::default(),
         }
     }
 
     fn idle_in_lockdown() -> PersistedKillswitch {
         PersistedKillswitch {
             secured: None,
-            settings: KillswitchSettings {
+            settings: ipc::KillswitchSettings {
                 lockdown: true,
-                ..KillswitchSettings::default()
+                ..ipc::KillswitchSettings::default()
             },
         }
     }
@@ -534,6 +573,23 @@ mod tests {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))?;
         let loaded = load_at(dir.path());
         assert!(matches!(loaded, Err(StateError::Untrusted { .. })), "{loaded:?}");
+        Ok(())
+    }
+
+    // The installer's migration writes this literal; the persisted shape must not drift from it.
+    #[test]
+    fn the_persisted_shape_round_trips() -> anyhow::Result<()> {
+        let written = r#"{"secured":null,"settings":{"lockdown":false,"lan_lockdown":true}}"#;
+        let parsed: PersistedKillswitch = serde_json::from_str(written)?;
+        let expected = PersistedKillswitch {
+            secured: None,
+            settings: ipc::KillswitchSettings {
+                lockdown: false,
+                lan_lockdown: true,
+            },
+        };
+        assert_eq!(parsed, expected);
+        assert_eq!(serde_json::to_string(&parsed)?, written);
         Ok(())
     }
 
@@ -792,6 +848,115 @@ mod tests {
             startup_plan(&Ok(Some(PersistedKillswitch::default()))),
             StartupPlan::Reset
         );
+    }
+
+    // Settings
+
+    #[test]
+    fn a_settings_change_touches_only_the_given_fields() {
+        let current = ipc::KillswitchSettings {
+            lockdown: false,
+            lan_lockdown: true,
+        };
+        let changed = changed_settings(current, Some(true), None);
+        assert_eq!(
+            changed,
+            ipc::KillswitchSettings {
+                lockdown: true,
+                lan_lockdown: true,
+            }
+        );
+        assert_eq!(changed_settings(current, None, None), current);
+    }
+
+    #[test]
+    fn turning_lockdown_on_while_off_blocks() {
+        assert_eq!(lockdown_effect(&ipc::Policy::Off, true), LockdownEffect::Block);
+        assert_eq!(lockdown_effect(&ipc::Policy::Off, false), LockdownEffect::Keep);
+    }
+
+    #[test]
+    fn turning_lockdown_off_while_blocked_by_lockdown_goes_off() {
+        let blocked = ipc::Policy::Blocked {
+            reason: ipc::BlockReason::Lockdown,
+        };
+        assert_eq!(lockdown_effect(&blocked, false), LockdownEffect::Lift);
+        assert_eq!(lockdown_effect(&blocked, true), LockdownEffect::Keep);
+    }
+
+    #[test]
+    fn lockdown_changes_leave_a_connection_alone() {
+        let policies = [
+            ipc::Policy::Connecting,
+            ipc::Policy::Connected,
+            ipc::Policy::Blocked {
+                reason: ipc::BlockReason::Reconnecting,
+            },
+            ipc::Policy::Blocked {
+                reason: ipc::BlockReason::WorkerFailed {
+                    cause: ipc::WorkerFailure::DataUnavailable,
+                },
+            },
+            ipc::Policy::Blocked {
+                reason: ipc::BlockReason::StateUnreadable,
+            },
+        ];
+        for policy in policies {
+            for lockdown in [true, false] {
+                assert_eq!(lockdown_effect(&policy, lockdown), LockdownEffect::Keep, "{policy:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn lockdown_keeps_a_crashed_worker_on_the_reconnect_path() {
+        let action = worker_exit_action(Shutdown::None, WorkerExit::Crashed, &connected_in_lockdown());
+        assert_eq!(action, WorkerExitAction::RespawnAfterBackoff);
+    }
+
+    #[test]
+    fn lan_lockdown_comes_from_the_persisted_settings() {
+        let persisted = PersistedKillswitch {
+            secured: None,
+            settings: ipc::KillswitchSettings {
+                lan_lockdown: true,
+                ..ipc::KillswitchSettings::default()
+            },
+        };
+        assert!(lan_lockdown_in_force(&Ok(Some(persisted))));
+        assert!(!lan_lockdown_in_force(&Ok(Some(connected()))));
+    }
+
+    #[test]
+    fn unreadable_state_locks_the_lan() {
+        let unreadable = Err(StateError::Untrusted {
+            path: PathBuf::from(STATE_FILE),
+        });
+        assert!(lan_lockdown_in_force(&unreadable));
+    }
+
+    #[test]
+    fn nothing_persisted_leaves_the_lan_open() {
+        assert!(!lan_lockdown_in_force(&Ok(None)));
+    }
+
+    // Arm requests
+
+    #[test]
+    fn an_arm_request_after_disconnect_is_ignored() {
+        assert!(!arm_request_is_current(Shutdown::None, false));
+    }
+
+    #[test]
+    fn an_arm_request_during_a_stop_is_ignored() {
+        for shutdown in [Shutdown::Worker, Shutdown::RestartWorker, Shutdown::Service] {
+            assert!(!arm_request_is_current(shutdown, true), "{shutdown:?}");
+        }
+    }
+
+    #[test]
+    fn the_connect_in_force_may_arm() {
+        assert!(arm_request_is_current(Shutdown::None, true));
     }
 
     // Worker exit

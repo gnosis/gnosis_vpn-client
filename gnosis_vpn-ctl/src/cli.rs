@@ -21,6 +21,18 @@ impl From<ModeArg> for ipc::Mode {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum Switch {
+    On,
+    Off,
+}
+
+impl From<Switch> for bool {
+    fn from(val: Switch) -> Self {
+        val == Switch::On
+    }
+}
+
 #[derive(Clone, Copy, Debug, ValueEnum)]
 pub enum OutputFormat {
     Plain,
@@ -148,6 +160,17 @@ pub enum Command {
         mode: ModeArg,
     },
 
+    /// Show the killswitch settings, or change only the ones given
+    #[command()]
+    Killswitch {
+        /// Keep the killswitch up while disconnected
+        #[arg(long, value_name = "ON|OFF")]
+        lockdown: Option<Switch>,
+        /// Block the local network outside the tunnel while the killswitch is up
+        #[arg(long, value_name = "ON|OFF")]
+        lan_lockdown: Option<Switch>,
+    },
+
     /// Print shell completion script for the given shell to stdout
     #[command(hide = true)]
     Completions { shell: clap_complete::Shell },
@@ -179,6 +202,10 @@ impl From<Command> for Request {
             },
             Command::StopClient {} => Request::StopClient,
             Command::Mode { mode } => Request::SetMode { mode: mode.into() },
+            Command::Killswitch { lockdown, lan_lockdown } => Request::SetKillswitch {
+                lockdown: lockdown.map(bool::from),
+                lan_lockdown: lan_lockdown.map(bool::from),
+            },
             Command::Destinations {} => Request::Destinations,
             Command::Completions { .. } => unreachable!("Completions is handled before socket dispatch"),
         }
@@ -281,6 +308,30 @@ mod tests {
             Request::from(cli.command)
         );
         assert!(Cli::try_parse_from(["gnosis_vpn-ctl", "mode", "turbo"]).is_err());
+    }
+
+    #[test]
+    fn killswitch_sends_only_the_given_settings() {
+        let cli =
+            Cli::try_parse_from(["gnosis_vpn-ctl", "killswitch", "--lockdown", "on"]).expect("valid command line");
+        assert_eq!(
+            Request::SetKillswitch {
+                lockdown: Some(true),
+                lan_lockdown: None,
+            },
+            Request::from(cli.command)
+        );
+
+        let cli =
+            Cli::try_parse_from(["gnosis_vpn-ctl", "killswitch", "--lan-lockdown", "off"]).expect("valid command line");
+        assert_eq!(
+            Request::SetKillswitch {
+                lockdown: None,
+                lan_lockdown: Some(false),
+            },
+            Request::from(cli.command)
+        );
+        assert!(Cli::try_parse_from(["gnosis_vpn-ctl", "killswitch", "--lockdown", "yes"]).is_err());
     }
 
     #[test]

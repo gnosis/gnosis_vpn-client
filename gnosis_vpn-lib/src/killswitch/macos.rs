@@ -2,7 +2,7 @@ use std::net::{IpAddr, Ipv6Addr};
 
 use ipnetwork::{IpNetwork, Ipv6Network};
 
-use super::{LAN_MULTICAST_NETS, LAN_NETS, PfWasEnabled, TunnelAccess};
+use super::{DNS_PORTS, LAN_MULTICAST_NETS, LAN_NETS, PfWasEnabled, TunnelAccess};
 use pfctl::{DropAction, FilterRuleAction};
 use thiserror::Error;
 
@@ -40,6 +40,13 @@ pub struct Firewall {
     // Saved so reset_policy can restore PF to its original state.
     pf_was_enabled: Option<PfWasEnabled>,
     tunnel_open: bool,
+    lan_locked: bool,
+}
+
+fn must_flush(tunnel_was_open: bool, tunnel_opens: bool, lan_was_locked: bool, lan_locks: bool) -> bool {
+    let tunnel_closes = tunnel_was_open && !tunnel_opens;
+    let lan_closes = lan_locks && !lan_was_locked;
+    tunnel_closes || lan_closes
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -64,6 +71,7 @@ impl Firewall {
             pf: pfctl::PfCtl::new()?,
             pf_was_enabled: None,
             tunnel_open: false,
+            lan_locked: false,
         })
     }
 
@@ -94,20 +102,22 @@ impl Firewall {
         self.set_rules(tunnel, worker_gid, lan_lockdown)?;
         self.flush_states();
         self.tunnel_open = matches!(tunnel, TunnelAccess::Open { .. });
+        self.lan_locked = lan_lockdown;
         Ok(())
     }
 
-    /// Clears PF states only when the tunnel closes, and only the main anchor's, so the worker's flows survive.
+    /// Clears PF states only when the tunnel or the LAN closes, and only the main anchor's, so the worker's flows survive.
     pub fn reapply_policy(&mut self, tunnel: &TunnelAccess, worker_gid: u32, lan_lockdown: bool) -> Result<(), Error> {
         self.enable()?;
         self.add_anchor()?;
         self.set_rules(tunnel, worker_gid, lan_lockdown)?;
         let opens = matches!(tunnel, TunnelAccess::Open { .. });
-        // PF states bypass the rules, so flows the open tunnel admitted would outlive the hold.
-        if self.tunnel_open && !opens {
+        // PF states bypass the rules, so flows the old rules admitted would outlive the change.
+        if must_flush(self.tunnel_open, opens, self.lan_locked, lan_lockdown) {
             self.clear_main_anchor_states();
         }
         self.tunnel_open = opens;
+        self.lan_locked = lan_lockdown;
         Ok(())
     }
 
@@ -233,6 +243,121 @@ mod worker_egress_tests {
 }
 
 #[cfg(test)]
+mod lan_and_dns_tests {
+    use super::*;
+
+    use std::net::Ipv4Addr;
+
+    const WORKER_GID: u32 = 26486;
+
+    fn every_tunnel_state() -> [TunnelAccess; 3] {
+        [
+            TunnelAccess::Closed,
+            TunnelAccess::GatewayOnly {
+                interface: "utun9".into(),
+                gateway: IpAddr::V4(Ipv4Addr::new(10, 128, 0, 1)),
+            },
+            TunnelAccess::Open {
+                interface: "utun9".into(),
+            },
+        ]
+    }
+
+    fn dns_drop(proto: pfctl::Proto, port: u16) -> pfctl::FilterRule {
+        pfctl::FilterRuleBuilder::default()
+            .action(FilterRuleAction::Drop(DropAction::Drop))
+            .quick(true)
+            .direction(pfctl::Direction::Out)
+            .proto(proto)
+            .to(pfctl::Port::from(port))
+            .build()
+            .expect("dns drop rule")
+    }
+
+    #[test]
+    fn locking_the_lan_flushes_pf_states_like_closing_the_tunnel() {
+        assert!(must_flush(false, false, false, true));
+        assert!(must_flush(true, false, false, false));
+        assert!(!must_flush(true, true, false, false));
+        assert!(!must_flush(true, true, true, false));
+    }
+
+    #[test]
+    fn lan_lockdown_passes_nothing_to_or_from_the_lan() {
+        let lan = lan_rules().expect("lan rules");
+        for tunnel in every_tunnel_state() {
+            let rules = filter_rules(&tunnel, WORKER_GID, true).expect("filter rules");
+            let leaking = rules.iter().find(|rule| lan.contains(rule));
+            assert_eq!(leaking, None, "{tunnel:?}");
+        }
+    }
+
+    #[test]
+    fn loopback_pass_is_bound_to_lo0() {
+        let loopback = pfctl::FilterRuleBuilder::default()
+            .action(FilterRuleAction::Pass)
+            .quick(true)
+            .interface("lo0")
+            .keep_state(pfctl::StatePolicy::Keep)
+            .build()
+            .expect("loopback rule");
+        for tunnel in every_tunnel_state() {
+            let rules = filter_rules(&tunnel, WORKER_GID, true).expect("filter rules");
+            assert_eq!(rules.first(), Some(&loopback), "{tunnel:?}");
+        }
+    }
+
+    // A renew goes unicast to the server; a broadcast-only pass delays the lease to the rebind.
+    #[test]
+    fn a_unicast_dhcp_renew_passes_in_every_tunnel_state() {
+        let renew = pfctl::FilterRuleBuilder::default()
+            .action(FilterRuleAction::Pass)
+            .quick(true)
+            .af(pfctl::AddrFamily::Ipv4)
+            .proto(pfctl::Proto::Udp)
+            .direction(pfctl::Direction::Out)
+            .from(pfctl::Port::from(DHCPV4_CLIENT_PORT))
+            .to(pfctl::Port::from(DHCPV4_SERVER_PORT))
+            .build()
+            .expect("renew rule");
+        for tunnel in every_tunnel_state() {
+            for lan_lockdown in [true, false] {
+                let rules = filter_rules(&tunnel, WORKER_GID, lan_lockdown).expect("filter rules");
+                assert!(rules.contains(&renew), "{tunnel:?} lan_lockdown={lan_lockdown}");
+            }
+        }
+    }
+
+    #[test]
+    fn dns_is_dropped_after_the_tunnel_and_before_dhcp() {
+        let first_dhcp = dhcp_rules().expect("dhcp rules").remove(0);
+        for tunnel in every_tunnel_state() {
+            for lan_lockdown in [true, false] {
+                let rules = filter_rules(&tunnel, WORKER_GID, lan_lockdown).expect("filter rules");
+                let position = |rule: &pfctl::FilterRule| rules.iter().position(|candidate| candidate == rule);
+                let dhcp_at = position(&first_dhcp).expect("dhcp rule");
+                let tunnel_at = match &tunnel {
+                    TunnelAccess::Closed => position(&worker_rule(WORKER_GID).expect("worker rule")),
+                    TunnelAccess::GatewayOnly { interface, gateway } => {
+                        let rest_of_tunnel = gateway_rules(interface, *gateway).expect("gateway rules").remove(2);
+                        position(&rest_of_tunnel)
+                    }
+                    TunnelAccess::Open { interface } => position(&tunnel_rule(interface).expect("tunnel rule")),
+                };
+                for proto in [pfctl::Proto::Tcp, pfctl::Proto::Udp] {
+                    for port in [53, 853] {
+                        let dns_at = position(&dns_drop(proto, port));
+                        let dns_at = dns_at.unwrap_or_else(|| panic!("no {proto:?} {port} drop for {tunnel:?}"));
+                        assert!(dns_at > tunnel_at.expect("tunnel rule"), "{tunnel:?}");
+                        assert!(dns_at < dhcp_at, "{tunnel:?}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 mod recovery_tests {
     use super::*;
 
@@ -262,6 +387,7 @@ fn filter_rules(tunnel: &TunnelAccess, worker_gid: u32, lan_lockdown: bool) -> R
         TunnelAccess::GatewayOnly { interface, gateway } => rules.append(&mut gateway_rules(interface, *gateway)?),
         TunnelAccess::Open { interface } => rules.push(tunnel_rule(interface)?),
     }
+    rules.append(&mut dns_rules()?);
     rules.append(&mut dhcp_rules()?);
     rules.append(&mut ndp_rules()?);
     if !lan_lockdown {
@@ -286,6 +412,25 @@ fn loopback_rules() -> Result<Vec<pfctl::FilterRule>, Error> {
         .keep_state(pfctl::StatePolicy::Keep)
         .build()?;
     Ok(vec![rule])
+}
+
+/// After the tunnel verdict, so the open tunnel's resolver still answers; before the LAN passes, so LAN resolvers do not.
+fn dns_rules() -> Result<Vec<pfctl::FilterRule>, Error> {
+    let mut rules = vec![];
+    for proto in [pfctl::Proto::Tcp, pfctl::Proto::Udp] {
+        for port in DNS_PORTS {
+            rules.push(
+                pfctl::FilterRuleBuilder::default()
+                    .action(FilterRuleAction::Drop(DropAction::Drop))
+                    .quick(true)
+                    .direction(pfctl::Direction::Out)
+                    .proto(proto)
+                    .to(pfctl::Port::from(port))
+                    .build()?,
+            );
+        }
+    }
+    Ok(rules)
 }
 
 fn dhcp_rules() -> Result<Vec<pfctl::FilterRule>, Error> {

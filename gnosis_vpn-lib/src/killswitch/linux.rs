@@ -14,7 +14,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use ipnetwork::{IpNetwork, Ipv6Network};
 
-use super::{LAN_MULTICAST_NETS, LAN_NETS, PfWasEnabled, TunnelAccess};
+use super::{DNS_PORTS, LAN_MULTICAST_NETS, LAN_NETS, PfWasEnabled, TunnelAccess};
 use crate::worker_identity::WORKER_MARK;
 use nftnl::{
     Batch, Chain, FinalizedBatch, Hook, MsgType, Policy, ProtoFamily, Rule, Table,
@@ -62,6 +62,7 @@ enum End {
 
 #[derive(Clone, Copy)]
 enum Protocol {
+    Tcp,
     Udp,
 }
 
@@ -188,6 +189,7 @@ impl<'a> PolicyBatch<'a> {
             TunnelAccess::GatewayOnly { interface, gateway } => self.add_gateway_rules(interface, *gateway),
             TunnelAccess::Open { interface } => self.add_tunnel_rules(interface),
         }
+        self.add_dns_drop_rules();
         self.add_dhcp_client_rules();
         self.add_ndp_rules();
         if !lan_lockdown {
@@ -222,6 +224,20 @@ impl<'a> PolicyBatch<'a> {
         in_rule.add_expr(&nft_expr!(cmp == WORKER_MARK));
         in_rule.add_expr(&Verdict::Accept);
         self.batch.add(&in_rule, MsgType::Add);
+    }
+
+    /// After the tunnel verdict, so the open tunnel's resolver still answers; before the LAN accepts, so LAN resolvers do not.
+    fn add_dns_drop_rules(&mut self) {
+        for chain in &[&self.out_chain, &self.forward_chain] {
+            for protocol in [Protocol::Tcp, Protocol::Udp] {
+                for port in DNS_PORTS {
+                    let mut rule = Rule::new(chain);
+                    check_port(&mut rule, protocol, End::Dst, port);
+                    rule.add_expr(&Verdict::Drop);
+                    self.batch.add(&rule, MsgType::Add);
+                }
+            }
+        }
     }
 
     fn add_dhcp_client_rules(&mut self) {
@@ -469,6 +485,8 @@ fn check_net(rule: &mut Rule<'_>, end: End, net: impl Into<IpNetwork>) {
 fn check_port(rule: &mut Rule<'_>, protocol: Protocol, end: End, port: u16) {
     check_l4proto(rule, protocol);
     rule.add_expr(&match (protocol, end) {
+        (Protocol::Tcp, End::Src) => nft_expr!(payload tcp sport),
+        (Protocol::Tcp, End::Dst) => nft_expr!(payload tcp dport),
         (Protocol::Udp, End::Src) => nft_expr!(payload udp sport),
         (Protocol::Udp, End::Dst) => nft_expr!(payload udp dport),
     });
@@ -499,6 +517,7 @@ fn check_l3proto(rule: &mut Rule<'_>, ip: IpAddr) {
 
 fn check_l4proto(rule: &mut Rule<'_>, protocol: Protocol) {
     let proto = match protocol {
+        Protocol::Tcp => libc::IPPROTO_TCP as u8,
         Protocol::Udp => libc::IPPROTO_UDP as u8,
     };
     rule.add_expr(&nft_expr!(meta l4proto));
@@ -566,23 +585,30 @@ mod tests {
 
     const TEST_NET_IFACE: &str = "gvpntest0";
     const PUBLIC_HOST: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 7);
+    const LAN_IFACE: &str = "gvpnlan0";
+    const LAN_HOST: Ipv4Addr = Ipv4Addr::new(192, 168, 77, 1);
+    const TUNNEL_HOST: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 1);
 
-    /// Routes 198.51.100.0/24 into a dummy link, so a send reaches the output hook; dropping it deletes the link.
-    struct TestNet;
+    /// Routes `net` into a dummy link, so a send reaches the output hook; dropping it deletes the link.
+    struct DummyNet {
+        iface: String,
+    }
 
-    fn route_test_net() -> TestNet {
-        ip(&["link", "add", TEST_NET_IFACE, "type", "dummy"]);
-        let net = TestNet;
-        ip(&["link", "set", TEST_NET_IFACE, "up"]);
-        ip(&["route", "replace", "198.51.100.0/24", "dev", TEST_NET_IFACE]);
-        net
+    fn route_into_dummy(iface: &str, net: &str) -> DummyNet {
+        ip(&["link", "add", iface, "type", "dummy"]);
+        let dummy = DummyNet {
+            iface: iface.to_string(),
+        };
+        ip(&["link", "set", iface, "up"]);
+        ip(&["route", "replace", net, "dev", iface]);
+        dummy
     }
 
     // Later tests in the same namespace, root's routing tests among them, must not route through this link.
-    impl Drop for TestNet {
+    impl Drop for DummyNet {
         fn drop(&mut self) {
             let _ = std::process::Command::new("ip")
-                .args(["link", "del", TEST_NET_IFACE])
+                .args(["link", "del", self.iface.as_str()])
                 .status();
         }
     }
@@ -592,13 +618,106 @@ mod tests {
         assert!(status.success(), "ip {args:?}");
     }
 
+    fn route_test_net() -> DummyNet {
+        route_into_dummy(TEST_NET_IFACE, "198.51.100.0/24")
+    }
+
+    fn route_lan_net() -> DummyNet {
+        route_into_dummy(LAN_IFACE, "192.168.77.0/24")
+    }
+
+    fn route_tunnel_net() -> DummyNet {
+        route_into_dummy("wg0_gnosisvpn", "203.0.113.0/24")
+    }
+
     fn send_udp(to: Ipv4Addr, mark: Option<u32>) -> std::io::Result<usize> {
+        send_udp_to_port(to, 9, mark)
+    }
+
+    fn send_udp_to_port(to: Ipv4Addr, port: u16, mark: Option<u32>) -> std::io::Result<usize> {
         let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::DGRAM, None)?;
         if let Some(mark) = mark {
             socket.set_mark(mark).expect("set SO_MARK");
         }
-        let address = std::net::SocketAddrV4::new(to, 9);
+        let address = std::net::SocketAddrV4::new(to, port);
         socket.send_to(b"probe", &address.into())
+    }
+
+    fn assert_dropped(sent: std::io::Result<usize>, what: &str) {
+        let error = sent.expect_err(what);
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied, "{what}");
+    }
+
+    // Needs CAP_NET_ADMIN: unshare -rn <test binary> --ignored --test-threads=1 netns_
+    #[test]
+    #[ignore]
+    fn netns_lan_lockdown_drops_unmarked_lan_traffic() {
+        let _net = route_lan_net();
+        let mut firewall = Firewall::new().expect("firewall");
+        for tunnel in [TunnelAccess::Closed, open_tunnel()] {
+            firewall.apply_policy(&tunnel, true).expect("apply policy");
+            let sent = send_udp(LAN_HOST, None);
+            firewall.reset_policy().expect("reset policy");
+            assert_dropped(sent, "unmarked LAN send passed under LAN lockdown");
+        }
+    }
+
+    // Needs CAP_NET_ADMIN: unshare -rn <test binary> --ignored --test-threads=1 netns_
+    #[test]
+    #[ignore]
+    fn netns_marked_worker_reaches_the_lan_under_lan_lockdown() {
+        let _net = route_lan_net();
+        let mut firewall = Firewall::new().expect("firewall");
+        firewall
+            .apply_policy(&TunnelAccess::Closed, true)
+            .expect("apply policy");
+        let sent = send_udp(LAN_HOST, Some(WORKER_MARK));
+        firewall.reset_policy().expect("reset policy");
+        sent.expect("marked LAN send was dropped");
+    }
+
+    // Needs CAP_NET_ADMIN: unshare -rn <test binary> --ignored --test-threads=1 netns_
+    #[test]
+    #[ignore]
+    fn netns_lan_traffic_passes_without_lan_lockdown() {
+        let _net = route_lan_net();
+        let mut firewall = Firewall::new().expect("firewall");
+        firewall
+            .apply_policy(&TunnelAccess::Closed, false)
+            .expect("apply policy");
+        let sent = send_udp(LAN_HOST, None);
+        firewall.reset_policy().expect("reset policy");
+        sent.expect("unmarked LAN send was dropped with LAN allowed");
+    }
+
+    // Needs CAP_NET_ADMIN: unshare -rn <test binary> --ignored --test-threads=1 netns_
+    #[test]
+    #[ignore]
+    fn netns_dns_to_a_lan_resolver_is_dropped_with_lan_allowed() {
+        let _net = route_lan_net();
+        let mut firewall = Firewall::new().expect("firewall");
+        firewall
+            .apply_policy(&TunnelAccess::Closed, false)
+            .expect("apply policy");
+        let plain = send_udp_to_port(LAN_HOST, 53, None);
+        let encrypted = send_udp_to_port(LAN_HOST, 853, None);
+        let worker = send_udp_to_port(LAN_HOST, 53, Some(WORKER_MARK));
+        firewall.reset_policy().expect("reset policy");
+        assert_dropped(plain, "DNS to a LAN resolver passed");
+        assert_dropped(encrypted, "DNS over TLS to a LAN resolver passed");
+        worker.expect("the worker's DNS was dropped");
+    }
+
+    // Needs CAP_NET_ADMIN: unshare -rn <test binary> --ignored --test-threads=1 netns_
+    #[test]
+    #[ignore]
+    fn netns_dns_through_the_open_tunnel_passes() {
+        let _net = route_tunnel_net();
+        let mut firewall = Firewall::new().expect("firewall");
+        firewall.apply_policy(&open_tunnel(), true).expect("apply policy");
+        let sent = send_udp_to_port(TUNNEL_HOST, 53, None);
+        firewall.reset_policy().expect("reset policy");
+        sent.expect("DNS through the open tunnel was dropped");
     }
 
     // Needs CAP_NET_ADMIN: unshare -rn <test binary> --ignored --test-threads=1 netns_

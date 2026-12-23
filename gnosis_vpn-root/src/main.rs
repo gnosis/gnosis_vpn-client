@@ -34,7 +34,8 @@ use gnosis_vpn_lib::worker_identity;
 use gnosis_vpn_lib::{dirs, hopr, logging, ping, socket};
 
 use killswitch_policy::{
-    Markers, PersistedKillswitch, Secured, StartupPlan, StopOutcome, StopSignal, SystemState, WorkerExitAction,
+    LockdownEffect, Markers, PersistedKillswitch, Secured, StartupPlan, StopOutcome, StopSignal, SystemState,
+    WorkerExitAction,
 };
 use routing_actor::ExitFirewall;
 
@@ -584,6 +585,7 @@ async fn daemon(args: cli::Cli) -> Result<(), exitcode::ExitCode> {
         tracing::error!(%error, "persisted killswitch state is unreadable - staying blocked until Disconnect");
     }
     let startup_plan = killswitch_policy::startup_plan(&loaded);
+    let lan_lockdown = killswitch_policy::lan_lockdown_in_force(&loaded);
     let persisted = loaded.ok().flatten().unwrap_or_default();
     // After a reboot on macOS no firewall is left, so traffic flows until root blocks.
     let keeps_block = startup_plan.keeps_block();
@@ -597,10 +599,9 @@ async fn daemon(args: cli::Cli) -> Result<(), exitcode::ExitCode> {
     // without tearing down its tunnel.
     let mut recovery_state = routing::sweep::startup_sweep(leftover_killswitch).await;
     if keeps_block {
-        // The config is not read yet; the startup plan applies its LAN setting once it is.
         recovery_state = block_now(
             recovery_state,
-            true,
+            lan_lockdown,
             #[cfg(target_os = "macos")]
             worker_gid,
         )
@@ -652,6 +653,7 @@ async fn daemon(args: cli::Cli) -> Result<(), exitcode::ExitCode> {
         network_change_tx,
         recovery_state,
         leftover_killswitch,
+        lan_lockdown,
         #[cfg(target_os = "macos")]
         worker_gid,
     )
@@ -917,8 +919,8 @@ async fn main() {
     let args = match cli::parse() {
         cli::Invocation::Service(args) => *args,
         #[cfg(target_os = "linux")]
-        cli::Invocation::EarlyBootBlock(args) => {
-            if let Err(code) = early_boot_block(&args.config_path).await {
+        cli::Invocation::EarlyBootBlock => {
+            if let Err(code) = early_boot_block().await {
                 process::exit(code);
             }
             return;
@@ -937,7 +939,7 @@ async fn main() {
 
 /// Runs before `network-pre.target`: no socket, no worker; the service start takes the table over.
 #[cfg(target_os = "linux")]
-async fn early_boot_block(config_path: &Path) -> Result<(), exitcode::ExitCode> {
+async fn early_boot_block() -> Result<(), exitcode::ExitCode> {
     logging::setup_stdout();
     let loaded = killswitch_policy::load_at(&killswitch_policy::state_dir());
     if let Err(error) = &loaded {
@@ -947,14 +949,7 @@ async fn early_boot_block(config_path: &Path) -> Result<(), exitcode::ExitCode> 
         tracing::info!("killswitch not secured - leaving the firewall alone");
         return Ok(());
     }
-    // An unreadable config must not open the LAN.
-    let lan_lockdown = match config::read(config_path).await {
-        Ok(config) => config.connection.lan_lockdown,
-        Err(error) => {
-            tracing::error!(?error, "unable to read configuration - blocking the LAN too");
-            true
-        }
-    };
+    let lan_lockdown = killswitch_policy::lan_lockdown_in_force(&loaded);
     block_now(None, lan_lockdown).map_err(|error| {
         tracing::error!(%error, "failed to apply the early-boot block");
         exitcode::OSERR
@@ -1192,12 +1187,18 @@ impl DaemonState {
             }
             CommandRoute::Root(root_cmd) => {
                 let is_stop = matches!(root_cmd, RootCommand::StopClient);
-                let response = self.incoming_root_command(root_cmd, peer_uid).await?;
-                let switched_mode = matches!(response, Response::SetMode(ipc::SetModeResponse::Switching));
+                let reply = self.incoming_root_command(root_cmd, peer_uid).await?;
+                let switched_mode = matches!(
+                    reply,
+                    Reply::Ok {
+                        response: Response::SetMode(ipc::SetModeResponse::Switching)
+                    }
+                );
+                // SetKillswitch is left out: it saves the whole state and its reply already reports a failed write.
                 let changes_intent = is_stop || switched_mode;
-                let reply = match self.unsaved_state_error() {
-                    Some(error) if changes_intent => Reply::Err { error },
-                    _ => Reply::Ok { response },
+                let reply = match (reply, self.unsaved_state_error()) {
+                    (Reply::Ok { .. }, Some(error)) if changes_intent => Reply::Err { error },
+                    (reply, _) => reply,
                 };
                 let _ = resp.send(reply).map_err(|error| {
                     tracing::error!(?error, "socket command response channel closed");
@@ -1300,12 +1301,12 @@ impl DaemonState {
         let mut status = self
             .effective_config()
             .offline_status(run_mode, self.target_dest_id.as_deref());
-        status.killswitch.policy = self.policy.clone();
+        status.killswitch = self.killswitch_status();
         Response::Status(Box::new(status))
     }
 
-    async fn incoming_root_command(&mut self, cmd: RootCommand, peer_uid: u32) -> Result<Response, exitcode::ExitCode> {
-        match cmd {
+    async fn incoming_root_command(&mut self, cmd: RootCommand, peer_uid: u32) -> Result<Reply, exitcode::ExitCode> {
+        let response = match cmd {
             RootCommand::Ping => Ok(Response::Pong),
             RootCommand::Info => {
                 let package_version = fs::read_to_string("/etc/gnosisvpn/version.txt")
@@ -1331,7 +1332,7 @@ impl DaemonState {
             }
             RootCommand::StartClient(keepalive) => match (self.shutdown_ongoing, &self.worker_child) {
                 (Shutdown::None, Some(_)) => {
-                    self.remember_keepalive(keepalive);
+                    self.remember_keepalive(keepalive).await;
                     let _ = self
                         .keep_alive_instruction_sender
                         .send(KeepAliveInstruction::SetDuration(keepalive))
@@ -1343,9 +1344,10 @@ impl DaemonState {
                         Ok(owner) => owner,
                         Err(error) => {
                             tracing::warn!(%error, peer_uid, "cannot start a worker for this caller");
-                            return Ok(Response::StartClient(ipc::StartClientResponse::SpawnFailed {
+                            let response = Response::StartClient(ipc::StartClientResponse::SpawnFailed {
                                 reason: error.to_string(),
-                            }));
+                            });
+                            return Ok(Reply::Ok { response });
                         }
                     };
                     // Clients repeat StartClient while a permanent failure lasts.
@@ -1357,7 +1359,8 @@ impl DaemonState {
                     self.worker_owner = Some(owner);
                     if let Err(reason) = self.setup_worker().await {
                         self.worker_failed(ipc::WorkerFailure::StartFailed).await;
-                        return Ok(Response::StartClient(ipc::StartClientResponse::SpawnFailed { reason }));
+                        let response = Response::StartClient(ipc::StartClientResponse::SpawnFailed { reason });
+                        return Ok(Reply::Ok { response });
                     }
                     self.ignite_idle_countdown(keepalive).await;
                     Ok(Response::StartClient(ipc::StartClientResponse::Started))
@@ -1418,6 +1421,15 @@ impl DaemonState {
             },
 
             RootCommand::SetMode(mode) => Ok(Response::SetMode(self.set_mode(mode).await)),
+            RootCommand::SetKillswitch { lockdown, lan_lockdown } => {
+                let reply = match self.set_killswitch(lockdown, lan_lockdown).await {
+                    Ok(change) => Reply::Ok {
+                        response: Response::SetKillswitch(change),
+                    },
+                    Err(error) => Reply::Err { error },
+                };
+                return Ok(reply);
+            }
 
             RootCommand::TrafficInterfaces => Ok(Response::TrafficInterfaces(self.traffic.interfaces())),
             RootCommand::TrafficStart(request) => {
@@ -1429,7 +1441,8 @@ impl DaemonState {
             }
             RootCommand::TrafficRead(request) => Ok(Response::TrafficRead(self.traffic.read(request))),
             RootCommand::TrafficStop(request) => Ok(Response::TrafficStop(self.traffic.stop(request))),
-        }
+        }?;
+        Ok(Reply::Ok { response })
     }
 
     async fn incoming_worker_line(&mut self, line: String) -> Result<(), exitcode::ExitCode> {
@@ -1459,7 +1472,7 @@ impl DaemonState {
     async fn incoming_worker_response(&mut self, id: u64, mut resp: Response) -> Result<(), exitcode::ExitCode> {
         tracing::debug!(?resp, "received worker response");
         if let Response::Status(status) = &mut resp {
-            status.killswitch.policy = self.policy.clone();
+            status.killswitch = self.killswitch_status();
         }
         // Only an accepted connect sets the target, and as the connect id, not the typed token.
         let issued_before_lift = id <= self.lifted_through_id;
@@ -1481,7 +1494,7 @@ impl DaemonState {
                             mode: self.mode,
                             keepalive: self.keepalive,
                         };
-                        self.set_secured(Some(secured));
+                        self.set_secured(Some(secured)).await;
                     }
                     self.target_dest_id = Some(target);
                 }
@@ -1514,13 +1527,22 @@ impl DaemonState {
             .routing_actor_sender
             .send(routing_actor::Msg::ApplyPolicy {
                 tunnel,
-                lan_lockdown: self.config.connection.lan_lockdown,
                 reply: reply_tx,
             })
             .await;
         match reply_rx.await {
             Ok(res) => res,
             Err(_) => Err("killswitch actor dropped reply channel".to_string()),
+        }
+    }
+
+    /// A stopping worker never reads the answer.
+    async fn answer_killswitch_request(&mut self, request_id: u64, res: Result<(), String>) {
+        if matches!(self.shutdown_ongoing, Shutdown::None)
+            && let Some(ref mut child) = self.worker_child
+        {
+            let answer = ResponseFromRoot::KillswitchLockdown { request_id, res };
+            send_to_worker_lossy(RootToWorker::ResponseFromRoot(answer), &mut child.socket_writer).await;
         }
     }
 
@@ -1545,6 +1567,21 @@ impl DaemonState {
         res
     }
 
+    /// Lifting: what Disconnect and StopClient do; lockdown lowers only to Blocked.
+    async fn disable_killswitch(&mut self) {
+        self.lifted_through_id = self.pending_response_counter;
+        // A Disconnect ends the unreadable state even when the write below fails.
+        self.end_unreadable_state().await;
+        self.killswitch_holder = None;
+        self.respawn_at = None;
+        self.set_secured(None).await;
+        if self.persisted.settings.lockdown {
+            self.block(ipc::BlockReason::Lockdown).await;
+        } else {
+            self.lift_to_off().await;
+        }
+    }
+
     /// Closed rules that no worker asked for, so no holder; Status never says Blocked without them.
     async fn block(&mut self, reason: ipc::BlockReason) {
         if let Err(error) = self.send_policy(TunnelAccess::Closed).await {
@@ -1559,49 +1596,86 @@ impl DaemonState {
         self.policy != ipc::Policy::Off
     }
 
-    /// Lifting: what Disconnect and StopClient do, and what a lifting service stop persists.
-    async fn disable_killswitch(&mut self) {
-        self.lifted_through_id = self.pending_response_counter;
-        self.state_unreadable = false;
-        self.killswitch_holder = None;
+    async fn lift_to_off(&mut self) {
         self.policy = ipc::Policy::Off;
-        self.respawn_at = None;
-        self.set_secured(None);
         let _ = self
             .routing_actor_sender
             .send(routing_actor::Msg::DisableKillswitch)
             .await;
     }
 
+    fn killswitch_status(&self) -> ipc::KillswitchStatus {
+        ipc::KillswitchStatus {
+            policy: self.policy.clone(),
+            settings: self.persisted.settings,
+        }
+    }
+
+    /// Persisted before it takes effect: a setting the next start would not see is not in force.
+    async fn set_killswitch(
+        &mut self,
+        lockdown: Option<bool>,
+        lan_lockdown: Option<bool>,
+    ) -> Result<ipc::SetKillswitchResponse, ServiceError> {
+        // Rewriting an untrusted file would end the block at the next start; only a Disconnect or a saved Connect may replace it.
+        if self.state_unreadable {
+            tracing::warn!("refusing a killswitch settings change while the persisted state is unreadable");
+            return Ok(ipc::SetKillswitchResponse::StateUnreadable);
+        }
+        let current = self.persisted.settings;
+        let settings = killswitch_policy::changed_settings(current, lockdown, lan_lockdown);
+        if settings == current {
+            return Ok(ipc::SetKillswitchResponse::Applied { settings });
+        }
+        let changed = PersistedKillswitch {
+            settings,
+            ..self.persisted.clone()
+        };
+        // Nothing changed, so only this reply reports the failure; state_not_saved means in force but unsaved.
+        if let Err(error) = killswitch_policy::store_at(&self.state_dir, &changed) {
+            tracing::error!(%error, "failed to persist killswitch settings - keeping the previous ones");
+            return Err(ServiceError::StateNotSaved {
+                reason: error.to_string(),
+            });
+        }
+        self.state_not_saved = None;
+        self.persisted = changed;
+        tracing::info!(
+            lockdown = settings.lockdown,
+            lan_lockdown = settings.lan_lockdown,
+            "killswitch settings changed"
+        );
+        let _ = self
+            .routing_actor_sender
+            .send(routing_actor::Msg::SetLanLockdown {
+                lan_lockdown: settings.lan_lockdown,
+            })
+            .await;
+        match killswitch_policy::lockdown_effect(&self.policy, settings.lockdown) {
+            LockdownEffect::Block => self.block(ipc::BlockReason::Lockdown).await,
+            LockdownEffect::Lift => self.lift_to_off().await,
+            LockdownEffect::Keep => {}
+        }
+        Ok(ipc::SetKillswitchResponse::Applied { settings })
+    }
+
     async fn incoming_worker_request(&mut self, request: RequestToRoot) -> Result<(), exitcode::ExitCode> {
         tracing::debug!(?request, "received worker request to root");
         match request {
             RequestToRoot::KillswitchLockdown { request_id, tunnel } => {
-                // A stop may have lifted the killswitch while this request was in flight; never re-arm after it.
-                if !matches!(self.shutdown_ongoing, Shutdown::None) {
-                    tracing::info!(request_id, "ignoring killswitch lockdown during worker shutdown");
+                // A Disconnect or stop may have lifted the killswitch while this request was in flight; never re-arm after it.
+                let connect_since_lift = self.connect_issued_id > self.lifted_through_id;
+                let connect_in_force = self.target_dest_id.is_some() || connect_since_lift;
+                if !killswitch_policy::arm_request_is_current(self.shutdown_ongoing, connect_in_force) {
+                    tracing::info!(request_id, shutdown = ?self.shutdown_ongoing, connect_in_force, "ignoring killswitch arm request from a superseded connect");
+                    let refused = Err("the connect was superseded".to_string());
+                    self.answer_killswitch_request(request_id, refused).await;
                     return Ok(());
                 }
-                // A Disconnect may have lifted while this was in flight; only a target or a later Connect may arm.
-                let connect_since_lift = self.connect_issued_id > self.lifted_through_id;
-                let may_arm = self.target_dest_id.is_some() || connect_since_lift;
-                let res = if may_arm {
-                    // Each connect starts here, so the worker's lookups for it see the current WAN.
-                    self.refresh_wan().await;
-                    self.apply_killswitch(tunnel).await
-                } else {
-                    tracing::info!(request_id, "refusing killswitch lockdown after a lift");
-                    Err("the killswitch was lifted".to_string())
-                };
-                if matches!(self.shutdown_ongoing, Shutdown::None)
-                    && let Some(ref mut child) = self.worker_child
-                {
-                    send_to_worker_lossy(
-                        RootToWorker::ResponseFromRoot(ResponseFromRoot::KillswitchLockdown { request_id, res }),
-                        &mut child.socket_writer,
-                    )
-                    .await;
-                }
+                // Each connect starts here, so the worker's lookups for it see the current WAN.
+                self.refresh_wan().await;
+                let res = self.apply_killswitch(tunnel).await;
+                self.answer_killswitch_request(request_id, res).await;
                 Ok(())
             }
             RequestToRoot::SetupTunnel {
@@ -1796,12 +1870,12 @@ impl DaemonState {
     }
 
     /// Always writes, so a lift also replaces an unreadable file.
-    fn set_secured(&mut self, secured: Option<Secured>) {
+    async fn set_secured(&mut self, secured: Option<Secured>) {
         self.persisted.secured = secured;
         match killswitch_policy::store_at(&self.state_dir, &self.persisted) {
             Ok(()) => {
                 self.state_not_saved = None;
-                self.state_unreadable = false;
+                self.end_unreadable_state().await;
             }
             Err(error) => {
                 tracing::error!(%error, "failed to persist killswitch state");
@@ -1810,13 +1884,27 @@ impl DaemonState {
         }
     }
 
+    /// Startup locked the LAN for the untrusted file; from here the persisted settings decide.
+    async fn end_unreadable_state(&mut self) {
+        if !self.state_unreadable {
+            return;
+        }
+        self.state_unreadable = false;
+        let _ = self
+            .routing_actor_sender
+            .send(routing_actor::Msg::SetLanLockdown {
+                lan_lockdown: self.persisted.settings.lan_lockdown,
+            })
+            .await;
+    }
+
     /// A command that changes what a restart resumes must not be acknowledged while the disk lags behind.
     fn unsaved_state_error(&self) -> Option<ServiceError> {
         let reason = self.state_not_saved.clone()?;
         Some(ServiceError::StateNotSaved { reason })
     }
 
-    /// Blocked again through the routing actor with the configured LAN setting, then the persisted owner's worker reconnects to its target.
+    /// Blocked again through the routing actor, which re-asserts it on network changes, then the persisted owner's worker reconnects to its target.
     async fn apply_startup_plan(&mut self, plan: StartupPlan) {
         let StartupPlan::Block { reason, resume } = plan else {
             return;
@@ -1876,16 +1964,16 @@ impl DaemonState {
             StopOutcome::Keep => {
                 // Retries an earlier failed write, so the next root resumes what this one held.
                 if self.state_not_saved.is_some() {
-                    self.set_secured(self.persisted.secured.clone());
+                    self.set_secured(self.persisted.secured.clone()).await;
                 }
                 ExitFirewall::Keep
             }
             StopOutcome::LiftToOff => {
-                self.set_secured(None);
+                self.set_secured(None).await;
                 ExitFirewall::Reset
             }
             StopOutcome::LiftToBlocked => {
-                self.set_secured(None);
+                self.set_secured(None).await;
                 self.block(ipc::BlockReason::Lockdown).await;
                 ExitFirewall::Keep
             }
@@ -2195,7 +2283,7 @@ impl DaemonState {
 
     /// Ignite runs the countdown, so a carried target must suspend it again right away.
     async fn ignite_idle_countdown(&mut self, keepalive: Duration) {
-        self.remember_keepalive(keepalive);
+        self.remember_keepalive(keepalive).await;
         let _ = self
             .keep_alive_instruction_sender
             .send(KeepAliveInstruction::Ignite(keepalive))
@@ -2205,7 +2293,7 @@ impl DaemonState {
     }
 
     /// A secured target saves the new duration, so a resume after a restart idles out the same.
-    fn remember_keepalive(&mut self, keepalive: Duration) {
+    async fn remember_keepalive(&mut self, keepalive: Duration) {
         self.keepalive = keepalive;
         let Some(secured) = &self.persisted.secured else {
             return;
@@ -2220,7 +2308,7 @@ impl DaemonState {
             keepalive,
             ..secured.clone()
         };
-        self.set_secured(Some(updated));
+        self.set_secured(Some(updated)).await;
     }
 
     /// A target or a user probe holds the idle countdown; Suspend/Resume go out only on change.
@@ -2237,7 +2325,7 @@ impl DaemonState {
         let _ = self.keep_alive_instruction_sender.send(instruction).await;
     }
 
-    /// True when this Disconnect lowered a block or an armed policy.
+    /// True when this Disconnect changed the policy; under lockdown it may keep the block as it was.
     async fn handle_disconnect_cmd(&mut self, cmd: &WorkerCommand) -> bool {
         if !matches!(cmd, WorkerCommand::Disconnect) {
             return false;
@@ -2245,7 +2333,7 @@ impl DaemonState {
         tracing::debug!("clearing target destination from disconnect command");
         let policy_before = self.policy.clone();
         self.disconnect_now().await;
-        let lifted = policy_before != ipc::Policy::Off;
+        let lifted = policy_before != self.policy;
         if lifted {
             tracing::info!(?policy_before, policy_after = ?self.policy, "disconnect lifted the killswitch");
         }
@@ -2430,6 +2518,10 @@ mod tests {
                 destination: "x".into(),
             },
             Request::StopClient,
+            Request::SetKillswitch {
+                lockdown: Some(false),
+                lan_lockdown: None,
+            },
             start_client(),
         ] {
             assert_eq!(
@@ -2698,7 +2790,7 @@ mod tests {
         Ok(())
     }
 
-    // The block never applied, so Status stays Off, yet the unreadable file must still survive the stop.
+    // The block never applied, so Status stays Off, yet the unreadable file must survive settings changes and the stop.
     #[tokio::test(flavor = "current_thread")]
     async fn an_unreadable_state_is_kept_when_its_startup_block_fails() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
@@ -2723,6 +2815,8 @@ mod tests {
         assert_eq!(state.policy, ipc::Policy::Off);
         let outcome = state.decide_stop(StopSignal::Terminate, SystemState::Running, Markers::default());
         assert_eq!(outcome, StopOutcome::Keep);
+        let change = state.set_killswitch(Some(true), None).await?;
+        assert_eq!(change, ipc::SetKillswitchResponse::StateUnreadable);
         state.disable_killswitch().await;
         let outcome = state.decide_stop(StopSignal::Terminate, SystemState::Running, Markers::default());
         assert_eq!(outcome, StopOutcome::LiftToOff, "a Disconnect replaced the file");
@@ -2744,11 +2838,87 @@ mod tests {
         state.worker_owner = Some(WorkerOwner::from_uid(dir.path().metadata()?.uid())?);
         state.worker_mode = Some(ipc::Mode::Normal);
 
+        let refused = state.set_killswitch(None, Some(true)).await?;
         let _ = state.incoming_worker_response(1, connecting_to("exit-a")).await;
 
         assert!(state.unsaved_state_error().is_none());
         let outcome = state.decide_stop(StopSignal::Terminate, SystemState::Running, Markers::default());
         assert_eq!(outcome, StopOutcome::LiftToOff);
+        assert_eq!(refused, ipc::SetKillswitchResponse::StateUnreadable);
+        let change = state.set_killswitch(None, Some(true)).await?;
+        assert!(
+            matches!(change, ipc::SetKillswitchResponse::Applied { .. }),
+            "{change:?}"
+        );
+        assert!(state.persisted.settings.lan_lockdown);
+        Ok(())
+    }
+
+    // Startup locked the LAN for the untrusted file; the replacement's settings must reach the firewall.
+    #[tokio::test(flavor = "current_thread")]
+    async fn replacing_an_unreadable_state_syncs_lan_lockdown() -> anyhow::Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        for replace_with_connect in [false, true] {
+            let dir = tempfile::tempdir()?;
+            let (mut state, _applied) = daemon_state(dir.path());
+            let (recording_sender, mut recording_actor) = mpsc::channel(32);
+            let (lan_tx, mut lan_rx) = mpsc::unbounded_channel();
+            tokio::spawn(async move {
+                while let Some(msg) = recording_actor.recv().await {
+                    match msg {
+                        routing_actor::Msg::ApplyPolicy { reply, .. } => {
+                            let _ = reply.send(Ok(()));
+                        }
+                        routing_actor::Msg::SetLanLockdown { lan_lockdown } => {
+                            let _ = lan_tx.send(lan_lockdown);
+                        }
+                        _ => {}
+                    }
+                }
+            });
+            state.routing_actor_sender = recording_sender;
+            state
+                .apply_startup_plan(StartupPlan::Block {
+                    reason: ipc::BlockReason::StateUnreadable,
+                    resume: None,
+                })
+                .await;
+
+            if replace_with_connect {
+                state.worker_owner = Some(WorkerOwner::from_uid(dir.path().metadata()?.uid())?);
+                state.worker_mode = Some(ipc::Mode::Normal);
+                let _ = state.incoming_worker_response(1, connecting_to("exit-a")).await;
+            } else {
+                state.disable_killswitch().await;
+            }
+
+            tokio::task::yield_now().await;
+            assert_eq!(lan_rx.try_recv().ok(), Some(false), "connect: {replace_with_connect}");
+        }
+        Ok(())
+    }
+
+    // Lockdown lowers a lift only to Blocked; without it the firewall goes Off.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_disconnect_under_lockdown_returns_to_blocked() -> anyhow::Result<()> {
+        for lockdown in [true, false] {
+            let dir = tempfile::tempdir()?;
+            let (mut state, mut applied) = daemon_state(dir.path());
+            accepted_connect_without_rules(&mut state);
+            state.persisted.settings.lockdown = lockdown;
+
+            state.disable_killswitch().await;
+
+            let expected = match lockdown {
+                true => ipc::Policy::Blocked {
+                    reason: ipc::BlockReason::Lockdown,
+                },
+                false => ipc::Policy::Off,
+            };
+            assert_eq!(state.policy, expected, "lockdown: {lockdown}");
+            let closed = last_applied(&mut applied) == Some(TunnelAccess::Closed);
+            assert_eq!(closed, lockdown, "lockdown: {lockdown}");
+        }
         Ok(())
     }
 
@@ -2788,12 +2958,14 @@ mod tests {
         );
         std::fs::write(&state.config_path, config)?;
         state.mode = ipc::Mode::Bootstrap;
-        state.set_secured(Some(Secured {
-            owner_uid: ALICE,
-            target: ipc::DestinationId::from("exit-a".to_string()),
-            mode: ipc::Mode::Bootstrap,
-            keepalive: Duration::from_secs(60),
-        }));
+        state
+            .set_secured(Some(Secured {
+                owner_uid: ALICE,
+                target: ipc::DestinationId::from("exit-a".to_string()),
+                mode: ipc::Mode::Bootstrap,
+                keepalive: Duration::from_secs(60),
+            }))
+            .await;
         state.policy = ipc::Policy::Connected;
         state.target_dest_id = Some("exit-a".to_string());
 
@@ -3042,6 +3214,69 @@ mod tests {
         ));
     }
 
+    // A setting the disk did not take is not in force, so the caller must not see success.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_killswitch_setting_that_could_not_be_saved_is_reported() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (mut state, _applied) = daemon_state(dir.path());
+        state.state_dir = unwritable_state_dir(dir.path());
+        let (resp, reply) = oneshot::channel();
+
+        let socket_cmd = SocketCmd {
+            request: Request::SetKillswitch {
+                lockdown: Some(true),
+                lan_lockdown: None,
+            },
+            resp,
+            peer_uid: 0,
+        };
+        let _ = state.incoming_socket_command(socket_cmd).await;
+
+        let reply = reply.await;
+        assert!(
+            matches!(
+                reply,
+                Ok(Reply::Err {
+                    error: ServiceError::StateNotSaved { .. }
+                })
+            ),
+            "{reply:?}"
+        );
+        assert!(!state.persisted.settings.lockdown);
+    }
+
+    // The failed setting never took effect, so once the disk is back nothing is left unsaved.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_failed_setting_does_not_fail_later_commands() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (mut state, _applied) = daemon_state(dir.path());
+        state.state_dir = unwritable_state_dir(dir.path());
+        let _ = state.set_killswitch(Some(true), None).await;
+        state.state_dir = dir.path().to_path_buf();
+        let (resp, reply) = oneshot::channel();
+
+        let socket_cmd = SocketCmd {
+            request: Request::SetKillswitch {
+                lockdown: Some(false),
+                lan_lockdown: None,
+            },
+            resp,
+            peer_uid: 0,
+        };
+        let _ = state.incoming_socket_command(socket_cmd).await;
+
+        let reply = reply.await;
+        assert!(
+            matches!(
+                reply,
+                Ok(Reply::Ok {
+                    response: Response::SetKillswitch(ipc::SetKillswitchResponse::Applied { .. })
+                })
+            ),
+            "{reply:?}"
+        );
+    }
+
     // An acknowledged connect that the disk did not take would not survive a restart.
     #[tokio::test(flavor = "current_thread")]
     async fn a_connect_that_could_not_be_saved_is_reported() -> anyhow::Result<()> {
@@ -3155,6 +3390,34 @@ mod tests {
         Ok(())
     }
 
+    // The lockdown block stays as it was, so nothing was lifted for root to report.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_disconnect_that_keeps_the_lockdown_block_without_a_worker_is_not_a_lift() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (mut state, _applied) = daemon_state(dir.path());
+        state.persisted.settings.lockdown = true;
+        state.block(ipc::BlockReason::Lockdown).await;
+
+        let reply = disconnect_without_a_worker(&mut state).await?;
+
+        assert!(
+            matches!(
+                reply,
+                Reply::Err {
+                    error: ServiceError::WorkerOffline
+                }
+            ),
+            "{reply:?}"
+        );
+        assert_eq!(
+            state.policy,
+            ipc::Policy::Blocked {
+                reason: ipc::BlockReason::Lockdown
+            }
+        );
+        Ok(())
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn a_disconnect_that_lifts_a_failed_worker_block_without_a_worker_is_done() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
@@ -3243,7 +3506,7 @@ mod tests {
         let (mut state, _applied) = daemon_state(dir.path());
         accepted_connect_without_rules(&mut state);
 
-        state.remember_keepalive(Duration::from_secs(900));
+        state.remember_keepalive(Duration::from_secs(900)).await;
 
         let saved = killswitch_policy::load_at(dir.path())?.and_then(|persisted| persisted.secured);
         assert_eq!(saved.map(|secured| secured.keepalive), Some(Duration::from_secs(900)));
@@ -3257,10 +3520,10 @@ mod tests {
         accepted_connect_without_rules(&mut state);
         let writable_dir = state.state_dir.clone();
         state.state_dir = unwritable_state_dir(dir.path());
-        state.remember_keepalive(Duration::from_secs(900));
+        state.remember_keepalive(Duration::from_secs(900)).await;
         state.state_dir = writable_dir;
 
-        state.remember_keepalive(Duration::from_secs(900));
+        state.remember_keepalive(Duration::from_secs(900)).await;
 
         let saved = killswitch_policy::load_at(dir.path())?.and_then(|persisted| persisted.secured);
         assert_eq!(saved.map(|secured| secured.keepalive), Some(Duration::from_secs(900)));

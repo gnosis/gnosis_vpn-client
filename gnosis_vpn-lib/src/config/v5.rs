@@ -103,7 +103,6 @@ impl From<Option<Connection>> for super::v7::Connection {
                     ..h
                 }
             }),
-            lan_lockdown: None,
             probe_local_addresses: None,
             path_planner_min_ack_rate: None,
             path_planner: None,
@@ -198,7 +197,7 @@ pub fn wrong_keys(table: &toml::Table) -> Vec<String> {
         if key == "connection" {
             if let Some(connection) = value.as_table() {
                 for (k, v) in connection.iter() {
-                    if k == "http_timeout" || k == "lan_lockdown" {
+                    if k == "http_timeout" {
                         continue;
                     }
                     if k == "bridge" || k == "wg" {

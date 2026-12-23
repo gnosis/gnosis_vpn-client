@@ -25,14 +25,19 @@ use std::os::fd::{AsFd, BorrowedFd};
 
 use super::route_ops::{self, RouteOps, WanRoute};
 use super::route_ops_linux::NetlinkRouteOps;
-use super::{Error, RFC1918_BYPASS_NETS, Routing, VPN_TUNNEL_SUBNET, dns, ipv6_blackhole, resolv_conf, sweep, tun};
+use super::{Error, Routing, VPN_TUNNEL_SUBNET, bypass_nets, dns, ipv6_blackhole, resolv_conf, sweep, tun};
 
 /// VPN split routes: two /1 halves cover all IPv4 space.
 /// More specific than the WAN /0 default, routing all non-bypass internet traffic into the tunnel.
 const VPN_SPLIT_ROUTES: &[(&str, u8)] = &[("0.0.0.0", 1), ("128.0.0.0", 1)];
 
 /// Builds a static Linux router.
-pub fn static_router(interface_address: String, mtu: u32, dns: Option<String>) -> Result<impl Routing, Error> {
+pub fn static_router(
+    interface_address: String,
+    mtu: u32,
+    dns: Option<String>,
+    lan_lockdown: bool,
+) -> Result<impl Routing, Error> {
     let (conn, handle, _) = rtnetlink::new_connection()?;
     tokio::task::spawn(conn);
     let route_ops = NetlinkRouteOps::new(handle.clone());
@@ -42,6 +47,7 @@ pub fn static_router(interface_address: String, mtu: u32, dns: Option<String>) -
         dns,
         dns_mechanism: None,
         dns_guard: None,
+        lan_lockdown,
         handle,
         route_ops,
         wan_info: None,
@@ -68,6 +74,7 @@ struct StaticRouter {
     dns_mechanism: Option<dns::Mechanism>,
     /// Hands `/etc/resolv.conf` back when dropped, covering the paths that never reach teardown.
     dns_guard: Option<resolv_conf::Managed>,
+    lan_lockdown: bool,
     /// Netlink handle used for address + link-state assignment on the TUN.
     handle: rtnetlink::Handle,
     route_ops: NetlinkRouteOps,
@@ -260,7 +267,7 @@ impl Routing for StaticRouter {
             self.rollback_wan_routes().await;
             return Err(e);
         }
-        for (net, prefix) in RFC1918_BYPASS_NETS {
+        for (net, prefix) in bypass_nets(self.lan_lockdown) {
             let cidr = format!("{}/{}", net, prefix);
             let _ = self.route_ops.route_del(&cidr, &device).await;
             match self.route_ops.route_add(&cidr, gateway.as_deref(), &device).await {

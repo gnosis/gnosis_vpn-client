@@ -49,6 +49,8 @@ stateDiagram-v2
     Blocked --> Connecting: respawned worker asks Closed
     Connected --> Off: Disconnect, lockdown off
     Connected --> Blocked: Disconnect, lockdown on
+    Off --> Blocked: lockdown on
+    Blocked --> Off: lockdown off, not secured
 ```
 
 | Transition             | Trigger                                                                           | Who                       |
@@ -58,6 +60,7 @@ stateDiagram-v2
 | any → Blocked          | root start while secured or in lockdown; worker exit while secured                | root alone                |
 | Blocked → Connecting   | the respawned worker's `KillswitchLockdown`                                       | worker asks, root applies |
 | any → Off              | a lifting event (see [lift matrix](#lift-matrix)), lockdown off                   | root alone                |
+| Off ↔ Blocked          | lockdown switched on / off                                                        | owner asks, root applies  |
 
 A failed reconnect stays Blocked and shows in `Status`. The client never disconnects on its own.
 
@@ -85,15 +88,21 @@ struct Secured {
 struct KillswitchSettings { lockdown: bool, lan_lockdown: bool }
 ```
 
-- **Written** on an accepted connect, a new keepalive while secured and every lift: temp file in
-  the same dir, `fsync`, `rename`, `fsync` of the dir, so it survives power loss.
+- **Written** on an accepted connect, a new keepalive while secured, every lift and every settings
+  change: temp file in the same dir, `fsync`, `rename`, `fsync` of the dir, so it survives power
+  loss.
 - **`secured` cleared** by Disconnect, StopClient, a mode switch, a user stop and uninstall. Settings
   stay.
 - **Trusted** only when the file is a regular file owned by root with mode 0600, in a root-owned dir
   that no one else can write.
 - **Missing** means nothing persisted. **Unreadable or untrusted** means Blocked with
   `StateUnreadable` and no worker. Until root writes the file again, by a Disconnect or a saved
-  Connect, every stop except uninstall keeps the block.
+  Connect, every stop except uninstall keeps the block and `SetKillswitch` is refused with
+  `StateUnreadable`, since rewriting the file would end the block at the next start.
+  Replacing it hands the persisted `lan_lockdown` to the firewall in place of the startup's LAN block.
+- **Settings** live only in this file and change only over `SetKillswitch`. The config key
+  `connection.lan_lockdown` is not read; a leftover is reported as an unsupported key.
+  A change the disk does not take stays out of force and is answered `StateNotSaved`.
 
 The teardown record of the routing side effects (LAN bypass routes, the worker's WAN route,
 blackholes, DNS, pf enablement) is separate and lives in the runtime dir: those effects die at
@@ -185,10 +194,11 @@ the table otherwise.
 3. Secured, lockdown or unreadable: keep the firewall the previous root left. Otherwise reset it.
 4. Sweep routing leftovers (LAN bypass routes, the worker's WAN route, blackholes, DNS). They belong
    to a dead tunnel; the reconnect rebuilds them.
-5. Secured, lockdown or unreadable: apply Blocked at once, LAN included. Blocked needs only the
-   state file, the firewall and the worker identity, no config and no network interface.
+5. Secured, lockdown or unreadable: apply Blocked at once. Blocked needs only the state file (LAN
+   rules included), the firewall and the worker identity, no config and no network interface.
 6. Read the config, open the socket, start the routing actor.
-7. Secured, lockdown or unreadable: apply Blocked again with the configured LAN rules.
+7. Secured, lockdown or unreadable: hand Blocked to the routing actor, which re-asserts it on network
+   changes.
 8. Secured: restore owner, mode and target, start the idle countdown with the saved keepalive as
    StartClient does, then spawn the owner's worker, which reconnects to the target.
 
@@ -239,7 +249,7 @@ network comes up.
   `network-pre.target`. With a secured, lockdown or unreadable state it applies Blocked and exits
   (its worker rule matches nothing yet: no mark program is attached before the service starts);
   otherwise it touches nothing, so users who never connected see no boot-time block. The LAN rules
-  follow the config's `lan_lockdown`; an unreadable config blocks the LAN too. The unit orders
+  follow the persisted `lan_lockdown`; an unreadable state blocks the LAN too. The unit orders
   before `network-pre.target` but cannot make networking wait for its success: if nft fails at boot,
   root's own startup block fails the same way.
 - **macOS:** there is no early-boot block; launchd has no equivalent of `network-pre.target`. The
@@ -254,6 +264,41 @@ effective gid (macOS). Its routing follows the same identity: the mark selects t
 peer, Blokli or DNS server address. The worker resolves its own names in-process with the WAN link's
 servers. Details in [worker-egress-identity.md](worker-egress-identity.md).
 
+## Lockdown and LAN lockdown
+
+| Setting        | Off             | Blocked       | Connecting    | Connected     |
+| -------------- | --------------- | ------------- | ------------- | ------------- |
+| `lockdown`     | becomes Blocked | a reason      | –             | –             |
+| `lan_lockdown` | –               | LAN rules off | LAN rules off | LAN rules off |
+
+- **Lockdown** is Blocked while disconnected, with the same worker identity, so Connect needs no
+  extra hole: the worker's `KillswitchLockdown` moves it to Connecting. Disconnect, StopClient and a
+  user stop clear `secured` and return to Blocked, not Off. Only switching lockdown off, or
+  uninstall, reaches Off.
+- Switching lockdown on or off leaves a connection, a reconnect and an unreadable state alone.
+- Disconnect under lockdown also clears `WorkerFailed`: the block reason becomes `Lockdown`, and
+  `StartClient` spawns again.
+- **LAN lockdown** drops the LAN accept rules and the RFC1918 bypass routes, on both OSes. Only
+  loopback, the worker, DHCP and NDP reach the LAN outside the tunnel, the gateway included.
+- A LAN lockdown change applies the rules at once (on macOS with a pf state flush, so no LAN flow
+  outlives it) and, while a tunnel is up, reconnects through the network-change path so the routes
+  are rebuilt.
+
+## DNS
+
+- **Port 53/853 drop:** TCP and UDP to ports 53 and 853 are dropped outside the tunnel, after the
+  tunnel verdict and before DHCP, NDP and LAN, in both LAN modes. Loopback (stub resolvers), the
+  open tunnel and the worker still pass, so no resolver but the tunnel's or the worker's is asked.
+- **resolv.conf** on hosts where no resolver manager owns it: root rewrites the file and keeps a
+  backup. Another tool that also backs up and restores the file would cross backups with it, so:
+  1. Restore writes the backup back only while the file still carries our marker line. Otherwise a
+     later writer owns the file: the backup is dropped and the file left alone.
+  2. When another writer replaces the file while connected, its version, minus our lines, becomes
+     the new backup, and root writes the tunnel servers again. A restore hands back the newest
+     original.
+- systemd-resolved needs neither: the tunnel link's `~.` routing domain coexists with other links'
+  domains, and restore is exact.
+
 ## Rule order
 
 Output chain; pf mirrors it with `quick`.
@@ -263,9 +308,10 @@ Output chain; pf mirrors it with `quick`.
    [pf states](worker-egress-identity.md#macos-worker-gid))
 3. tunnel verdict: `Open` accepts the tunnel; `GatewayOnly` accepts the gateway and drops the rest
    of the tunnel
-4. DHCP, NDP
-5. LAN (unless `lan_lockdown`)
-6. policy drop
+4. DNS 53/853 drop
+5. DHCP, NDP
+6. LAN (unless `lan_lockdown`)
+7. policy drop
 
 DHCP, NDP and LAN match any interface, so the tunnel verdict must come first.
 
@@ -274,9 +320,17 @@ DHCP, NDP and LAN match any interface, so the tunnel verdict must come first.
 `PROTOCOL_VERSION` is 12.
 
 ```rust
+// Request, owner-gated like StopClient; changes only the settings given, none just reads them
+SetKillswitch { lockdown: Option<bool>, lan_lockdown: Option<bool> },
+// Response
+SetKillswitch(SetKillswitchResponse),
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum SetKillswitchResponse { Applied { settings: KillswitchSettings }, StateUnreadable }
+
 // Status
 pub killswitch: KillswitchStatus,
-pub struct KillswitchStatus { pub policy: Policy }
+pub struct KillswitchStatus { pub policy: Policy, pub settings: KillswitchSettings }
+pub struct KillswitchSettings { pub lockdown: bool, pub lan_lockdown: bool }
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Policy { Off, Blocked { reason: BlockReason }, Connecting, Connected }
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -293,3 +347,6 @@ pub enum WorkerFailure {
 - Root writes `Status.killswitch` on every Status it forwards from the worker and on every Status it
   answers itself while no worker runs.
 - `Reconnecting`: a connect is in force and no worker serves it yet.
+- `SetKillswitch` takes optional fields, so two callers never overwrite each other's change and ctl
+  needs no Status read first.
+- ctl: `gnosis_vpn-ctl killswitch [--lockdown on|off] [--lan-lockdown on|off]`.

@@ -61,6 +61,11 @@ pub enum Request {
     SetMode {
         mode: Mode,
     },
+    /// Changes only the killswitch settings given; none just reads them back.
+    SetKillswitch {
+        lockdown: Option<bool>,
+        lan_lockdown: Option<bool>,
+    },
     /// List interfaces the service may capture traffic on
     TrafficInterfaces,
     /// Begin capturing on one interface, replacing any current capture
@@ -123,6 +128,7 @@ pub enum Response {
     FundPixPool(FundPixPoolResponse),
     Refuel(RefuelResponse),
     SetMode(SetModeResponse),
+    SetKillswitch(SetKillswitchResponse),
     TrafficInterfaces(Vec<traffic::Interface>),
     TrafficStart(traffic::StartReply),
     TrafficRead(traffic::ReadResponse),
@@ -161,6 +167,16 @@ pub struct Status {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KillswitchStatus {
     pub policy: Policy,
+    pub settings: KillswitchSettings,
+}
+
+/// Root keeps these in its own state, never in the config file.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KillswitchSettings {
+    /// Blocked instead of Off while disconnected.
+    pub lockdown: bool,
+    /// No LAN access outside the tunnel while the killswitch is up.
+    pub lan_lockdown: bool,
 }
 
 /// The firewall policy root holds.
@@ -926,6 +942,15 @@ pub enum SetModeResponse {
     Unchanged,
     /// The configuration has no bootstrap node set.
     Unavailable,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum SetKillswitchResponse {
+    /// The settings now in force.
+    Applied { settings: KillswitchSettings },
+    /// Root cannot trust its persisted state; only Disconnect rewrites it.
+    StateUnreadable,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

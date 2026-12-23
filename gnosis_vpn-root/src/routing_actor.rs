@@ -35,8 +35,11 @@ pub enum Msg {
     },
     ApplyPolicy {
         tunnel: TunnelAccess,
-        lan_lockdown: bool,
         reply: oneshot::Sender<Result<(), String>>,
+    },
+    /// Fire-and-forget: rules follow at once, a live tunnel reconnects to rebuild its routes.
+    SetLanLockdown {
+        lan_lockdown: bool,
     },
     DisableKillswitch,
     WorkerStarted,
@@ -73,13 +76,8 @@ pub struct NetworkChange {
 #[derive(Debug, PartialEq, Eq)]
 pub enum SessionAction {
     Keep,
-    /// The tunnel or the WAN under it changed.
+    /// The tunnel, the WAN under it or the routes it needs changed.
     Reconnect,
-}
-
-struct AppliedPolicy {
-    tunnel: TunnelAccess,
-    lan_lockdown: bool,
 }
 
 /// Source of truth for routing state: owns the static router and the firewall.
@@ -88,7 +86,12 @@ struct AppliedPolicy {
 struct Actor {
     firewall: Firewall,
     router: Option<Box<dyn Routing + Send>>,
-    applied_policy: Option<AppliedPolicy>,
+    /// The tunnel access of the armed killswitch; None while it is down.
+    applied_policy: Option<TunnelAccess>,
+    /// Shapes both the firewall and the routes.
+    lan_lockdown: bool,
+    /// Tells root about network changes and asks for the one reconnect path.
+    network_change_tx: mpsc::UnboundedSender<NetworkChange>,
     /// The only gid the killswitch lets out.
     #[cfg(target_os = "macos")]
     worker_gid: u32,
@@ -106,6 +109,8 @@ struct SetupRequest {
     interface_address: String,
     mtu: u32,
     dns: Option<String>,
+    /// The LAN bypass routes exist only without LAN lockdown.
+    lan_lockdown: bool,
 }
 
 /// Reuse is only sound when the live device matches and the WAN its bypass routes use is unchanged.
@@ -117,6 +122,8 @@ impl Actor {
     fn new(
         kept_recovery_state: Option<PfWasEnabled>,
         leftover: ExitFirewall,
+        lan_lockdown: bool,
+        network_change_tx: mpsc::UnboundedSender<NetworkChange>,
         #[cfg(target_os = "macos")] worker_gid: u32,
     ) -> Result<Self, String> {
         let mut firewall = Firewall::new().map_err(|e| e.to_string())?;
@@ -128,6 +135,8 @@ impl Actor {
             firewall,
             router: None,
             applied_policy: None,
+            lan_lockdown,
+            network_change_tx,
             #[cfg(target_os = "macos")]
             worker_gid,
             wg_interface_name: None,
@@ -155,14 +164,11 @@ impl Actor {
                 self.teardown_routing().await;
                 let _ = reply.send(());
             }
-            Msg::ApplyPolicy {
-                tunnel,
-                lan_lockdown,
-                reply,
-            } => {
-                let result = self.apply_policy(tunnel, lan_lockdown);
+            Msg::ApplyPolicy { tunnel, reply } => {
+                let result = self.apply_policy(tunnel);
                 let _ = reply.send(result);
             }
+            Msg::SetLanLockdown { lan_lockdown } => self.set_lan_lockdown(lan_lockdown),
             Msg::DisableKillswitch => {
                 self.applied_policy = None;
                 if let Err(error) = self.firewall.reset_policy() {
@@ -256,6 +262,7 @@ impl Actor {
             interface_address,
             mtu,
             dns,
+            lan_lockdown: self.lan_lockdown,
         };
         if let Some(reused) = self.reuse_live_device(&request).await {
             return Ok(reused);
@@ -268,8 +275,9 @@ impl Actor {
             interface_address,
             mtu,
             dns,
+            lan_lockdown,
         } = request.clone();
-        let built = routing::static_router(interface_address, mtu, dns);
+        let built = routing::static_router(interface_address, mtu, dns, lan_lockdown);
         let mut router = match built {
             Ok(router) => router,
             Err(error) => {
@@ -356,18 +364,17 @@ impl Actor {
         self.last_setup = None;
     }
 
-    fn apply_policy(&mut self, tunnel: TunnelAccess, lan_lockdown: bool) -> Result<(), String> {
+    fn apply_policy(&mut self, tunnel: TunnelAccess) -> Result<(), String> {
         let recovery_state = self
             .firewall
             .capture_recovery_state()
             .map_err(|error| error.to_string())?;
         routing::sweep::record_killswitch(recovery_state);
-        let policy = AppliedPolicy { tunnel, lan_lockdown };
         // Flushing PF states again would cut the HOPR flows opened while the killswitch was already up.
         let is_first_arm = self.applied_policy.is_none();
-        match self.send_rules(&policy, is_first_arm) {
+        match self.send_rules(&tunnel, is_first_arm) {
             Ok(()) => {
-                self.applied_policy = Some(policy);
+                self.applied_policy = Some(tunnel);
                 Ok(())
             }
             Err(error) => {
@@ -378,33 +385,53 @@ impl Actor {
     }
 
     fn reapply_policy(&mut self) {
-        let Some(policy) = self.applied_policy.take() else {
+        let Some(tunnel) = self.applied_policy.take() else {
             return;
         };
         tracing::info!("re-applying killswitch after network change");
-        if let Err(error) = self.send_rules(&policy, false) {
+        if let Err(error) = self.send_rules(&tunnel, false) {
             tracing::warn!(%error, "failed to re-apply killswitch after network change");
         }
-        self.applied_policy = Some(policy);
+        self.applied_policy = Some(tunnel);
+    }
+
+    fn set_lan_lockdown(&mut self, lan_lockdown: bool) {
+        if self.lan_lockdown == lan_lockdown {
+            return;
+        }
+        self.lan_lockdown = lan_lockdown;
+        if let Some(tunnel) = self.applied_policy.take() {
+            if let Err(error) = self.send_rules(&tunnel, false) {
+                tracing::warn!(%error, lan_lockdown, "failed to apply the LAN lockdown change");
+            }
+            self.applied_policy = Some(tunnel);
+        }
+        if self.router.is_some() {
+            tracing::info!(
+                lan_lockdown,
+                "LAN lockdown changed - reconnecting to rebuild the routes"
+            );
+            let _ = self.network_change_tx.send(NetworkChange {
+                wan: WanLink::default(),
+                session: SessionAction::Reconnect,
+            });
+        }
     }
 
     #[cfg(target_os = "linux")]
-    fn send_rules(&mut self, policy: &AppliedPolicy, first_arm: bool) -> Result<(), killswitch::Error> {
+    fn send_rules(&mut self, tunnel: &TunnelAccess, first_arm: bool) -> Result<(), killswitch::Error> {
         if first_arm {
-            return self.firewall.apply_policy(&policy.tunnel, policy.lan_lockdown);
+            return self.firewall.apply_policy(tunnel, self.lan_lockdown);
         }
-        self.firewall.reapply_policy(&policy.tunnel, policy.lan_lockdown)
+        self.firewall.reapply_policy(tunnel, self.lan_lockdown)
     }
 
     #[cfg(target_os = "macos")]
-    fn send_rules(&mut self, policy: &AppliedPolicy, first_arm: bool) -> Result<(), killswitch::Error> {
+    fn send_rules(&mut self, tunnel: &TunnelAccess, first_arm: bool) -> Result<(), killswitch::Error> {
         if first_arm {
-            return self
-                .firewall
-                .apply_policy(&policy.tunnel, self.worker_gid, policy.lan_lockdown);
+            return self.firewall.apply_policy(tunnel, self.worker_gid, self.lan_lockdown);
         }
-        self.firewall
-            .reapply_policy(&policy.tunnel, self.worker_gid, policy.lan_lockdown)
+        self.firewall.reapply_policy(tunnel, self.worker_gid, self.lan_lockdown)
     }
 
     async fn teardown(&mut self, firewall: ExitFirewall) {
@@ -426,37 +453,30 @@ pub fn start(
     network_change_tx: mpsc::UnboundedSender<NetworkChange>,
     kept_recovery_state: Option<PfWasEnabled>,
     leftover: ExitFirewall,
+    lan_lockdown: bool,
     #[cfg(target_os = "macos")] worker_gid: u32,
 ) -> Result<(mpsc::Sender<Msg>, tokio::task::JoinHandle<()>), String> {
     let actor = Actor::new(
         kept_recovery_state,
         leftover,
+        lan_lockdown,
+        network_change_tx,
         #[cfg(target_os = "macos")]
         worker_gid,
     )?;
     let (sender, receiver) = mpsc::channel(32);
-    let handle = tokio::spawn(run(actor, receiver, cancel, network_change_tx));
+    let handle = tokio::spawn(run(actor, receiver, cancel));
     Ok((sender, handle))
 }
 
-async fn run(
-    mut actor: Actor,
-    receiver: mpsc::Receiver<Msg>,
-    cancel: CancellationToken,
-    network_change_tx: mpsc::UnboundedSender<NetworkChange>,
-) {
+async fn run(mut actor: Actor, receiver: mpsc::Receiver<Msg>, cancel: CancellationToken) {
     tracing::info!("routing actor started");
-    let exit_firewall = serve(&mut actor, receiver, cancel, network_change_tx).await;
+    let exit_firewall = serve(&mut actor, receiver, cancel).await;
     actor.teardown(exit_firewall).await;
 }
 
 /// Runs until root stops it; the outcome is the firewall root asked for.
-async fn serve(
-    actor: &mut Actor,
-    mut receiver: mpsc::Receiver<Msg>,
-    cancel: CancellationToken,
-    network_change_tx: mpsc::UnboundedSender<NetworkChange>,
-) -> ExitFirewall {
+async fn serve(actor: &mut Actor, mut receiver: mpsc::Receiver<Msg>, cancel: CancellationToken) -> ExitFirewall {
     let (network_tx, mut network_rx) = mpsc::unbounded_channel::<NetworkEvent>();
     let mut monitor_cancel: Option<CancellationToken> = None;
 
@@ -539,7 +559,7 @@ async fn serve(
                 let change = actor.settle(removed_link.take()).await;
                 tracing::debug!(?change, "network change settled");
                 // Unbounded: root may be awaiting this actor's reply, so a bounded send could deadlock.
-                let _ = network_change_tx.send(change);
+                let _ = actor.network_change_tx.send(change);
             }
         }
     }
@@ -593,7 +613,18 @@ mod tests {
             interface_address: address.to_string(),
             mtu: 1280,
             dns: Some("10.128.0.1".to_string()),
+            lan_lockdown: false,
         }
+    }
+
+    #[test]
+    fn a_lan_lockdown_change_rebuilds_the_device() {
+        let live = request("10.128.0.5/32");
+        let locked = SetupRequest {
+            lan_lockdown: true,
+            ..request("10.128.0.5/32")
+        };
+        assert!(!can_reuse(Some(&live), &locked, false));
     }
 
     #[test]
@@ -610,9 +641,9 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn a_queued_stop_decides_the_exit_firewall_even_when_cancelled() {
         for _ in 0..64 {
-            let mut actor = Actor::new(None, ExitFirewall::Reset).expect("actor");
-            let (sender, receiver) = mpsc::channel(1);
             let (network_change_tx, _network_change_rx) = mpsc::unbounded_channel();
+            let mut actor = Actor::new(None, ExitFirewall::Reset, true, network_change_tx).expect("actor");
+            let (sender, receiver) = mpsc::channel(1);
             let cancel = CancellationToken::new();
             sender
                 .send(Msg::Stop {
@@ -622,10 +653,7 @@ mod tests {
                 .expect("send");
             cancel.cancel();
 
-            assert_eq!(
-                serve(&mut actor, receiver, cancel, network_change_tx).await,
-                ExitFirewall::Reset
-            );
+            assert_eq!(serve(&mut actor, receiver, cancel).await, ExitFirewall::Reset);
         }
     }
 
@@ -633,7 +661,8 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test(flavor = "current_thread")]
     async fn the_device_monitor_watches_while_a_worker_runs_or_rules_hold() {
-        let mut actor = Actor::new(None, ExitFirewall::Reset).expect("actor");
+        let (network_change_tx, _network_change_rx) = mpsc::unbounded_channel();
+        let mut actor = Actor::new(None, ExitFirewall::Reset, false, network_change_tx).expect("actor");
         assert!(!actor.wants_monitor());
 
         actor.handle(Msg::WorkerStarted).await;
@@ -641,10 +670,7 @@ mod tests {
         actor.handle(Msg::WorkerExited).await;
         assert!(!actor.wants_monitor());
 
-        actor.applied_policy = Some(AppliedPolicy {
-            tunnel: TunnelAccess::Closed,
-            lan_lockdown: false,
-        });
+        actor.applied_policy = Some(TunnelAccess::Closed);
         assert!(actor.wants_monitor());
     }
 
@@ -652,14 +678,14 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test(flavor = "current_thread")]
     async fn a_device_monitor_start_reports_a_network_change_without_a_tunnel() {
-        let mut actor = Actor::new(None, ExitFirewall::Reset).expect("actor");
+        let (network_change_tx, mut network_change_rx) = mpsc::unbounded_channel();
+        let mut actor = Actor::new(None, ExitFirewall::Reset, false, network_change_tx).expect("actor");
         let (sender, receiver) = mpsc::channel(4);
-        let (change_tx, mut change_rx) = mpsc::unbounded_channel();
         let cancel = CancellationToken::new();
         sender.send(Msg::WorkerStarted).await.expect("send");
-        let serving = tokio::spawn(async move { serve(&mut actor, receiver, cancel, change_tx).await });
+        let serving = tokio::spawn(async move { serve(&mut actor, receiver, cancel).await });
 
-        let change = time::timeout(Duration::from_secs(5), change_rx.recv())
+        let change = time::timeout(Duration::from_secs(5), network_change_rx.recv())
             .await
             .expect("a network change within the debounce")
             .expect("channel open");
