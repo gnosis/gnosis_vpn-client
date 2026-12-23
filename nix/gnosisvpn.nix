@@ -36,6 +36,8 @@ let
       "sha256-LY6xaXsIHjnjtQAFX4nXwKzD6GBuLR+y5p8P+4coHzg=";
     "git+https://github.com/hoprnet/hoprnet?branch=master#d83aa28ff902a3770ddb955fe1ba6a0305be4042" =
       "sha256-5F5GnxqKkL18dhizlQfHmr9IQVQe+3rdwFilRwVhQ6o=";
+    "git+https://github.com/esterlus/pfctl-rs?rev=52a0489d4b16f790c0bf0bbfa961ca273518fc3d#52a0489d4b16f790c0bf0bbfa961ca273518fc3d" =
+      "sha256-5MCjjVgrjg6xabPGI9MecwJZP/62UVZNlnt5t6RxZfE=";
     "git+https://github.com/hoprnet/rust-libp2p?rev=bb7ce112ec42d7c0065a417eb1271dac916020c2#bb7ce112ec42d7c0065a417eb1271dac916020c2" =
       "sha256-+aAsqvjis4N3eL3uwXU46VkDnGpKbZHf8ozlv+exBRY=";
   };

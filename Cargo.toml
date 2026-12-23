@@ -102,6 +102,7 @@ gnosis_vpn-lib = { path = "gnosis_vpn-lib", default-features = false }
 [patch.crates-io]
 blokli-client      = { git = "https://github.com/hoprnet/blokli-client", rev = "f0c01ecd16b9178b67a628b5b293a0bc6101ab6a" }
 hopr-transport-p2p = { git = "https://github.com/hoprnet/hopr-impls", rev = "9dbb2f2324d0a52ec973f4611bc945df834639f2" }
+pfctl              = { git = "https://github.com/esterlus/pfctl-rs", rev = "52a0489d4b16f790c0bf0bbfa961ca273518fc3d" }
 
 # this profile focuses on the best runtime performance and the smallest binary size
 [profile.release]
