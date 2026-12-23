@@ -311,6 +311,10 @@ impl Routing for StaticRouter {
         self.tun.as_ref().map(AsFd::as_fd)
     }
 
+    fn wan_device(&self) -> Option<String> {
+        self.wan_info.as_ref().map(|wan| wan.device.clone())
+    }
+
     async fn wan_changed(&mut self) -> Result<bool, Error> {
         let Some(ref snapshot) = self.wan_info else {
             return Ok(true);

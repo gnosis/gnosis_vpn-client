@@ -96,6 +96,9 @@ pub trait Routing {
     /// endless reconnect loop).
     async fn wan_changed(&mut self) -> Result<bool, Error>;
 
+    /// The WAN interface captured at setup; `None` before setup or after teardown.
+    fn wan_device(&self) -> Option<String>;
+
     /// Add a /32 bypass route for a dynamically-discovered peer IP.
     /// Called by the routing actor during periodic allowlist refresh.
     /// Should be a no-op (return Ok) if routing is not yet set up.

@@ -2155,7 +2155,8 @@ impl DaemonState {
 
     /// Asks the routing actor to tear down any active routing and waits for completion,
     /// so callers (disconnect, worker cleanup, shutdown) don't proceed mid-teardown.
-    async fn teardown_any_routing(&self) {
+    async fn teardown_any_routing(&mut self) {
+        self.traffic.set_wan_device(None);
         let (reply_tx, reply_rx) = oneshot::channel();
         let _ = self
             .routing_actor_sender
@@ -2190,7 +2191,7 @@ impl DaemonState {
     }
 
     async fn setup_static_routing(
-        &self,
+        &mut self,
         interface_address: String,
         mtu: u32,
         dns: Option<String>,
@@ -2220,10 +2221,12 @@ impl DaemonState {
                 reply: reply_tx,
             })
             .await;
-        match reply_rx.await {
-            Ok(res) => res,
-            Err(_) => Err("routing actor dropped reply channel".to_string()),
-        }
+        let tunnel = match reply_rx.await {
+            Ok(res) => res?,
+            Err(_) => return Err("routing actor dropped reply channel".to_string()),
+        };
+        self.traffic.set_wan_device(tunnel.wan_device);
+        Ok((tunnel.interface, tunnel.fd))
     }
 
     /// Ignite runs the countdown, so a carried target must suspend it again right away.

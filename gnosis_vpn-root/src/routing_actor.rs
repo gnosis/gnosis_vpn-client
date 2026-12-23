@@ -37,7 +37,7 @@ pub enum Msg {
         /// Peers, Blokli and the WAN DNS servers, routed via the WAN.
         #[cfg(target_os = "macos")]
         worker_remotes: Vec<Ipv4Addr>,
-        reply: oneshot::Sender<Result<(String, OwnedFd), String>>,
+        reply: oneshot::Sender<Result<Tunnel, String>>,
     },
     TeardownRouting {
         reply: oneshot::Sender<()>,
@@ -60,6 +60,14 @@ pub enum Msg {
     Stop {
         firewall: ExitFirewall,
     },
+}
+
+/// A ready tunnel device, handed to root.
+pub struct Tunnel {
+    pub interface: String,
+    pub fd: OwnedFd,
+    /// The WAN interface the router set up on.
+    pub wan_device: Option<String>,
 }
 
 /// A killswitch that outlives a root: kept for the next one, or reset by name.
@@ -285,7 +293,7 @@ impl Actor {
         interface_address: String,
         mtu: u32,
         dns: Option<String>,
-    ) -> Result<(String, OwnedFd), String> {
+    ) -> Result<Tunnel, String> {
         let request = SetupRequest {
             interface_address,
             mtu,
@@ -321,6 +329,7 @@ impl Actor {
             .tun_fd()
             .map(|fd| rustix::io::fcntl_dupfd_cloexec(fd, 0))
             .transpose();
+        let wan_device = router.wan_device();
         // store the router even on setup error so partial state can be torn down
         self.router = Some(Box::new(router));
         match res_setup {
@@ -333,7 +342,11 @@ impl Actor {
                         "duplicated TUN fd for worker handoff"
                     );
                     tracing::info!("static routing setup successfully");
-                    Ok((interface_name, fd))
+                    Ok(Tunnel {
+                        interface: interface_name,
+                        fd,
+                        wan_device,
+                    })
                 }
                 Ok(None) => {
                     tracing::error!("routing setup reported success but produced no TUN fd");
@@ -355,7 +368,7 @@ impl Actor {
     }
 
     /// A dup of the live TUN fd keeps the interface, its address and routes - established flows survive.
-    async fn reuse_live_device(&mut self, request: &SetupRequest) -> Option<(String, OwnedFd)> {
+    async fn reuse_live_device(&mut self, request: &SetupRequest) -> Option<Tunnel> {
         let (Some(router), Some(interface_name)) = (self.router.as_mut(), self.wg_interface_name.clone()) else {
             return None;
         };
@@ -372,7 +385,11 @@ impl Actor {
             None => return None,
         };
         tracing::info!(interface = %interface_name, "reusing live tunnel device");
-        Some((interface_name, fd))
+        Some(Tunnel {
+            interface: interface_name,
+            fd,
+            wan_device: router.wan_device(),
+        })
     }
 
     async fn teardown_routing(&mut self) {
