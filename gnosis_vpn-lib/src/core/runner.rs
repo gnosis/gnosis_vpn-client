@@ -531,7 +531,7 @@ pub(crate) async fn surb_ramp_loop(ramp: connection::options::SurbRampOptions, s
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) async fn tailnet_servers_loop(resolver: WanResolver, sender: mpsc::Sender<Results>) {
+pub(crate) async fn tailnet_servers_loop(resolver: crate::wan_resolver::WanResolver, sender: mpsc::Sender<Results>) {
     loop {
         let servers = crate::tailnet::control::servers(&resolver).await;
         if sender.send(Results::TailnetServers { servers }).await.is_err() {
