@@ -15,6 +15,10 @@ The identity rules are part of every policy root builds, Blocked included, right
 They are in place before the worker spawns and before the tunnel routes, so no worker flow starts on
 the wrong path.
 
+The CoW orderbook client is the one worker socket bound to the tunnel while connected
+(`SO_BINDTODEVICE` / `IP_BOUND_IF`), since api.cow.fi is a third party; outside that it keeps the
+WAN binding below. The refuel's Blokli calls stay on the WAN.
+
 ## Linux: BPF socket mark and fwmark routing
 
 - **Worker cgroup.** Root derives `<service cgroup>/worker` from the single `0::` line of
@@ -59,11 +63,12 @@ process can take as its effective gid.
   kept.
 - **Routing.** The tunnel's `/1` routes take the routing table over, so every worker socket is bound
   to the WAN interface (`IP_BOUND_IF`): edgli binds the node's sockets through
-  `EdgliOptions.network_egress`, the Blokli and CoW clients through their `interface` settings, and
-  the worker binds its own DNS sockets. A bound socket routes only by a default scoped to its
-  interface, so root adds `route add -ifscope <wan> default <gateway>` before the tunnel routes,
-  unless the system already holds one, records it for the startup sweep and removes it on
-  teardown. Other apps keep the tunnel for every address, including a resolver the WAN hands out.
+  `EdgliOptions.network_egress`, the Blokli client and, outside a connection, the CoW client through
+  their `interface` settings, and the worker binds its own DNS sockets. A bound socket routes only
+  by a default scoped to its interface, so root adds `route add -ifscope <wan> default <gateway>`
+  before the tunnel routes, unless the system already holds one, records it for the startup sweep
+  and removes it on teardown. Other apps keep the tunnel for every address, including a resolver the
+  WAN hands out.
 - **WAN change.** edgli binds its sockets once, so a new WAN interface makes the worker exit and root
   respawn it on the new one. New WAN servers alone apply in place (`set_egress_nameservers`).
 
