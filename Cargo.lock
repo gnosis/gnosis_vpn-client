@@ -7798,13 +7798,14 @@ dependencies = [
 [[package]]
 name = "pfctl"
 version = "0.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "944d2c073758b6bda57f517cff54cf69d74eae3593fe1e9aa9918666543456a9"
+source = "git+https://github.com/esterlus/pfctl-rs?rev=52a0489d4b16f790c0bf0bbfa961ca273518fc3d#52a0489d4b16f790c0bf0bbfa961ca273518fc3d"
 dependencies = [
+ "bitflags",
  "derive_builder",
  "ioctl-sys",
  "ipnetwork 0.21.1",
  "libc",
+ "zerocopy",
 ]
 
 [[package]]
