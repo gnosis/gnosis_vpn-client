@@ -31,6 +31,59 @@ fn route_add_args(dest: &str, gateway: Option<&str>, device: &str) -> Vec<String
     args
 }
 
+/// `route` arguments for the WAN default scoped to `device`, which sockets bound to it (`IP_BOUND_IF`) route by.
+fn scoped_default_add_args(gateway: Option<&str>, device: &str) -> Vec<String> {
+    let mut args: Vec<String> = ["-n", "add", "-inet", "default"].map(String::from).to_vec();
+    match gateway {
+        Some(gateway) => args.push(gateway.to_string()),
+        None => args.extend(["-interface".to_string(), device.to_string()]),
+    }
+    args.extend(["-ifscope".to_string(), device.to_string()]);
+    args
+}
+
+/// Without `-ifscope` this would delete the main default route.
+fn scoped_default_delete_args(device: &str) -> Vec<String> {
+    ["-n", "delete", "-inet", "default", "-ifscope", device]
+        .map(String::from)
+        .to_vec()
+}
+
+/// Whether `netstat -rn -f inet` lists a default scoped (`I` flag) to `device`.
+fn has_scoped_default(netstat_output: &str, device: &str) -> bool {
+    netstat_output.lines().any(|line| {
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+        let [dest, _, flags, netif, ..] = tokens[..] else {
+            return false;
+        };
+        dest == "default" && netif == device && flags.contains('I')
+    })
+}
+
+/// Adds the scoped WAN default unless the system already holds one; true when it is ours to delete.
+pub async fn add_scoped_default(gateway: Option<&str>, device: &str) -> Result<bool, Error> {
+    let routes = Command::new("netstat")
+        .args(["-rn", "-f", "inet"])
+        .run_stdout(Logs::Suppress)
+        .await?;
+    if has_scoped_default(&routes, device) {
+        return Ok(false);
+    }
+    Command::new("route")
+        .args(scoped_default_add_args(gateway, device))
+        .run_stdout(Logs::Print)
+        .await?;
+    Ok(true)
+}
+
+pub async fn delete_scoped_default(device: &str) -> Result<(), Error> {
+    Command::new("route")
+        .args(scoped_default_delete_args(device))
+        .run_stdout(Logs::Suppress)
+        .await?;
+    Ok(())
+}
+
 /// Production [`RouteOps`] for macOS backed by the `route` command.
 pub struct DarwinRouteOps;
 
@@ -185,6 +238,50 @@ mod tests {
             args,
             vec!["-n", "add", "-inet", "192.168.0.0/16", "192.168.88.1", "-ifp", "en0"]
         );
+    }
+
+    #[test]
+    fn scoped_default_is_added_and_deleted_with_ifscope() {
+        assert_eq!(
+            scoped_default_add_args(Some("192.168.1.1"), "en0"),
+            vec!["-n", "add", "-inet", "default", "192.168.1.1", "-ifscope", "en0"]
+        );
+        assert_eq!(
+            scoped_default_add_args(None, "ppp0"),
+            vec![
+                "-n",
+                "add",
+                "-inet",
+                "default",
+                "-interface",
+                "ppp0",
+                "-ifscope",
+                "ppp0"
+            ]
+        );
+        assert_eq!(
+            scoped_default_delete_args("en0"),
+            vec!["-n", "delete", "-inet", "default", "-ifscope", "en0"]
+        );
+    }
+
+    #[test]
+    fn scoped_default_already_held_is_seen() {
+        assert!(has_scoped_default(NETSTAT_OUTPUT, "utun5"));
+        assert!(!has_scoped_default(NETSTAT_OUTPUT, "en0"));
+        assert!(!has_scoped_default(NETSTAT_OUTPUT, "en1"));
+    }
+
+    #[test]
+    fn our_scoped_default_is_never_the_wan_default() {
+        let output = "\
+default            192.168.1.1        UGScIg              en0
+default            192.168.1.1        UGScg               en0
+";
+        let result = parse_netstat_default_excluding(output, "utun5");
+        assert_eq!(result.unwrap(), ("en0".to_string(), Some("192.168.1.1".to_string())));
+        let only_ours = "default            192.168.1.1        UGScIg              en0\n";
+        assert!(parse_netstat_default_excluding(only_ours, "utun5").is_err());
     }
 
     #[test]

@@ -45,9 +45,9 @@ pub struct TeardownState {
     /// to empty when reading a state file written before this field existed.
     #[serde(default)]
     pub bypass_routes: Vec<(String, String)>,
-    /// Whether the worker's fwmark rule and table may be installed (Linux).
+    /// The WAN device of the worker's own route: Linux's fwmark table, macOS's scoped default.
     #[serde(default)]
-    pub worker_routing: bool,
+    pub worker_wan_route: Option<String>,
     /// Whether the named killswitch policy needs to be reset.
     #[serde(default)]
     pub killswitch_active: bool,
@@ -61,7 +61,7 @@ impl TeardownState {
         self.dns_mechanism_applied.is_none()
             && !self.blackholes_added
             && self.bypass_routes.is_empty()
-            && !self.worker_routing
+            && self.worker_wan_route.is_none()
             && !self.killswitch_active
     }
 }
@@ -138,9 +138,10 @@ pub async fn startup_sweep(leftover_killswitch: ExitFirewall) -> Option<PfWasEna
         tracing::warn!("cannot restore leftover DNS because its interface name was not recorded");
     }
     state.bypass_routes = remove_bypass_routes(&state.bypass_routes).await;
-    #[cfg(target_os = "linux")]
-    if state.worker_routing && remove_worker_routing().await {
-        state.worker_routing = false;
+    if let Some(device) = &state.worker_wan_route
+        && remove_worker_wan_route(device).await
+    {
+        state.worker_wan_route = None;
     }
     if state.is_empty() {
         clear_at(&paths);
@@ -211,8 +212,9 @@ async fn remove_bypass_routes(routes: &[(String, String)]) -> Vec<(String, Strin
     failed
 }
 
+/// The rule and table go by the mark, whatever the device.
 #[cfg(target_os = "linux")]
-async fn remove_worker_routing() -> bool {
+async fn remove_worker_wan_route(_device: &str) -> bool {
     let (connection, handle, _) = match rtnetlink::new_connection() {
         Ok(conn) => conn,
         Err(e) => {
@@ -226,6 +228,17 @@ async fn remove_worker_routing() -> bool {
         Ok(()) => true,
         Err(e) => {
             tracing::warn!(%e, "failed to remove leftover worker routing (continuing)");
+            false
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+async fn remove_worker_wan_route(device: &str) -> bool {
+    match super::route_ops_macos::delete_scoped_default(device).await {
+        Ok(()) => true,
+        Err(e) => {
+            tracing::warn!(%e, %device, "failed to remove leftover scoped WAN default (continuing)");
             false
         }
     }
@@ -273,7 +286,7 @@ fn record_routing_at(paths: &[PathBuf], routing: &TeardownState) {
         state.dns_mechanism_applied = routing.dns_mechanism_applied;
         state.blackholes_added = routing.blackholes_added;
         state.bypass_routes.clone_from(&routing.bypass_routes);
-        state.worker_routing = routing.worker_routing;
+        state.worker_wan_route.clone_from(&routing.worker_wan_route);
     });
 }
 
@@ -287,7 +300,7 @@ fn clear_routing_at(paths: &[PathBuf]) {
         state.dns_mechanism_applied = None;
         state.blackholes_added = false;
         state.bypass_routes.clear();
-        state.worker_routing = false;
+        state.worker_wan_route = None;
     });
 }
 
@@ -376,7 +389,7 @@ mod tests {
             dns_mechanism_applied: Some(dns::Mechanism::Scutil),
             blackholes_added: true,
             bypass_routes: vec![("192.168.0.0/16".to_string(), "en0".to_string())],
-            worker_routing: true,
+            worker_wan_route: Some("en0".to_string()),
             killswitch_active: true,
             pf_was_enabled: Some(PfWasEnabled(false)),
         }
@@ -402,7 +415,7 @@ mod tests {
             dns_mechanism_applied: None,
             blackholes_added: false,
             bypass_routes: Vec::new(),
-            worker_routing: false,
+            worker_wan_route: None,
             killswitch_active: false,
             pf_was_enabled: None,
         };
@@ -473,7 +486,17 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    // The post-crash sweep removes the worker's fwmark rule and table only if the record says so.
+    // The worker's WAN route outlives a crashed root: Linux's rule and table, macOS's scoped default.
+    #[test]
+    fn the_worker_wan_route_alone_needs_a_sweep() {
+        let state = TeardownState {
+            worker_wan_route: Some("en0".to_string()),
+            ..TeardownState::default()
+        };
+        assert!(!state.is_empty());
+    }
+
+    // The post-crash sweep removes the worker's WAN route only if the record says so.
     #[test]
     fn recorded_routing_round_trips_every_routing_effect() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;

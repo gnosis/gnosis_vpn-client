@@ -23,7 +23,7 @@ use std::net::Ipv4Addr;
 use std::os::fd::{AsFd, BorrowedFd};
 
 use super::route_ops::{RouteOps, WanRoute};
-use super::route_ops_macos::DarwinRouteOps;
+use super::route_ops_macos::{self, DarwinRouteOps};
 use super::{Error, RFC1918_BYPASS_NETS, Routing, VPN_TUNNEL_SUBNET, dns, ipv6_blackhole, sweep, tun};
 
 /// VPN split routes: two /1 halves cover all IPv4 space.
@@ -49,6 +49,7 @@ pub fn static_router(
         tun: None,
         wg_interface_name: None,
         wan_info: None,
+        scoped_wan_default: None,
     })
 }
 
@@ -78,6 +79,8 @@ struct StaticRouter {
     wg_interface_name: Option<String>,
     /// WAN route snapshot captured at setup time, for `wan_changed()`.
     wan_info: Option<WanRoute>,
+    /// The WAN device whose scoped default we added; the system's own is left alone.
+    scoped_wan_default: Option<String>,
 }
 
 impl StaticRouter {
@@ -96,6 +99,7 @@ impl StaticRouter {
             dns_mechanism_applied: self.dns_mechanism,
             blackholes_added: self.blackholes_added,
             bypass_routes: self.active_bypass_routes.clone(),
+            worker_wan_route: self.scoped_wan_default.clone(),
             ..sweep::TeardownState::default()
         });
     }
@@ -123,7 +127,7 @@ impl StaticRouter {
         }
     }
 
-    async fn rollback_bypass_routes(&mut self) {
+    async fn rollback_wan_routes(&mut self) {
         let mut failed = Vec::new();
         for (dest, device) in self.active_bypass_routes.drain(..) {
             if let Err(e) = self.route_ops.route_del(&dest, &device).await {
@@ -132,7 +136,32 @@ impl StaticRouter {
             }
         }
         self.active_bypass_routes = failed;
+        self.remove_scoped_wan_default().await;
         self.persist_teardown_state();
+    }
+
+    /// Sockets bound to the WAN (`IP_BOUND_IF`) route only by a default scoped to it; without one they get ENETUNREACH.
+    async fn add_scoped_wan_default(&mut self, gateway: Option<&str>, device: &str) -> Result<(), Error> {
+        // Recorded first so a crash between add and persist is still swept.
+        self.scoped_wan_default = Some(device.to_string());
+        self.persist_teardown_state();
+        let ours = route_ops_macos::add_scoped_default(gateway, device).await?;
+        if !ours {
+            tracing::debug!(%device, "scoped WAN default already present");
+            self.scoped_wan_default = None;
+            self.persist_teardown_state();
+        }
+        Ok(())
+    }
+
+    async fn remove_scoped_wan_default(&mut self) {
+        let Some(device) = self.scoped_wan_default.clone() else {
+            return;
+        };
+        match route_ops_macos::delete_scoped_default(&device).await {
+            Ok(()) => self.scoped_wan_default = None,
+            Err(error) => tracing::warn!(%error, %device, "failed to remove the scoped WAN default"),
+        }
     }
 }
 
@@ -191,12 +220,18 @@ impl Routing for StaticRouter {
         let gateway = wan_route.gateway.clone();
         tracing::debug!(device = %device, gateway = ?gateway, src_ip = ?wan_route.src_ip, "WAN interface for bypass routes");
 
+        if let Err(e) = self.add_scoped_wan_default(gateway.as_deref(), &device).await {
+            self.remove_scoped_wan_default().await;
+            self.persist_teardown_state();
+            return Err(e);
+        }
+
         // Phase 1: bypass routes before the TUN (avoids race with HOPR p2p connections)
         for ip in self.peer_ips.clone() {
             let dest = ip.to_string();
             let _ = self.route_ops.route_del(&dest, &device).await;
             if let Err(e) = self.route_ops.route_add(&dest, gateway.as_deref(), &device).await {
-                self.rollback_bypass_routes().await;
+                self.rollback_wan_routes().await;
                 return Err(e);
             }
             self.active_bypass_routes.push((dest, device.clone()));
@@ -218,13 +253,13 @@ impl Routing for StaticRouter {
         let tun_device = match tun::Tun::create("utun") {
             Ok(t) => t,
             Err(e) => {
-                self.rollback_bypass_routes().await;
+                self.rollback_wan_routes().await;
                 return Err(e);
             }
         };
         let interface_name = tun_device.name().to_string();
         if let Err(e) = configure_interface(&interface_name, &self.interface_address, self.mtu).await {
-            self.rollback_bypass_routes().await;
+            self.rollback_wan_routes().await;
             return Err(e);
         }
         self.wg_interface_name = Some(interface_name.clone());
@@ -235,7 +270,7 @@ impl Routing for StaticRouter {
         if let Err(e) = self.setup_vpn_routes(&interface_name).await {
             self.remove_vpn_routes().await;
             self.tun = None;
-            self.rollback_bypass_routes().await;
+            self.rollback_wan_routes().await;
             return Err(e);
         }
 
@@ -248,7 +283,7 @@ impl Routing for StaticRouter {
                     tracing::error!(%e, "refusing to connect without DNS diversion");
                     self.remove_vpn_routes().await;
                     self.tun = None;
-                    self.rollback_bypass_routes().await;
+                    self.rollback_wan_routes().await;
                     return Err(e);
                 }
             },
@@ -301,6 +336,7 @@ impl Routing for StaticRouter {
             }
         }
         self.active_bypass_routes = failed;
+        self.remove_scoped_wan_default().await;
         self.wan_info = None;
         self.persist_teardown_state();
         self.wg_interface_name = None;

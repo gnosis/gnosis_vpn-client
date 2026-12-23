@@ -46,7 +46,7 @@ pub fn static_router(interface_address: String, mtu: u32, dns: Option<String>) -
         route_ops,
         wan_info: None,
         active_bypass_routes: Vec::new(),
-        worker_routing: false,
+        worker_wan_route: None,
         blackholes_added: false,
         tun: None,
     })
@@ -75,8 +75,8 @@ struct StaticRouter {
     wan_info: Option<WanRoute>,
     /// Bypass routes currently installed: (dest_cidr, wan_device).
     active_bypass_routes: Vec<(String, String)>,
-    /// Whether the worker's ip rule and table may be installed.
-    worker_routing: bool,
+    /// The WAN device of the worker's ip rule and table, while they may be installed.
+    worker_wan_route: Option<String>,
     /// Whether IPv6 blackhole cleanup is still required.
     blackholes_added: bool,
     /// The created TUN device; holding it keeps root's fd (and the interface) alive.
@@ -93,7 +93,7 @@ impl StaticRouter {
             dns_mechanism_applied: self.dns_mechanism,
             blackholes_added: self.blackholes_added,
             bypass_routes: self.active_bypass_routes.clone(),
-            worker_routing: self.worker_routing,
+            worker_wan_route: self.worker_wan_route.clone(),
             ..sweep::TeardownState::default()
         });
     }
@@ -116,7 +116,7 @@ impl StaticRouter {
 
     /// Marked worker traffic leaves via the WAN even once the split routes take `main` over.
     async fn install_worker_routing(&mut self, device: &str, gateway: Option<&str>) -> Result<(), Error> {
-        self.worker_routing = true;
+        self.worker_wan_route = Some(device.to_string());
         self.persist_teardown_state();
         self.route_ops.remove_worker_routing().await?;
         self.route_ops.add_worker_rule().await?;
@@ -125,7 +125,7 @@ impl StaticRouter {
 
     async fn remove_worker_routing(&mut self) {
         match self.route_ops.remove_worker_routing().await {
-            Ok(()) => self.worker_routing = false,
+            Ok(()) => self.worker_wan_route = None,
             Err(e) => tracing::warn!(%e, "failed to remove the worker routing table"),
         }
         self.persist_teardown_state();
