@@ -504,14 +504,8 @@ impl Actor {
                 .firewall
                 .apply_policy(&policy.tunnel, self.worker_gid, policy.lan_lockdown);
         }
-        let worker_remotes: Vec<std::net::IpAddr> = self
-            .setup_remotes
-            .iter()
-            .chain(&self.active_bypass)
-            .map(|ip| std::net::IpAddr::V4(*ip))
-            .collect();
         self.firewall
-            .reapply_policy(&policy.tunnel, self.worker_gid, policy.lan_lockdown, &worker_remotes)
+            .reapply_policy(&policy.tunnel, self.worker_gid, policy.lan_lockdown)
     }
 
     async fn teardown(&mut self, firewall: ExitFirewall) {
