@@ -31,11 +31,15 @@ fn route_add_args(dest: &str, gateway: Option<&str>, device: &str) -> Vec<String
     args
 }
 
-/// `route` arguments for the WAN default scoped to `device`, which tailscaled's interface-bound sockets need.
-fn scoped_default_add_args(gateway: &str, device: &str) -> Vec<String> {
-    ["-n", "add", "-inet", "default", gateway, "-ifscope", device]
-        .map(String::from)
-        .to_vec()
+/// `route` arguments for the WAN default scoped to `device`, which sockets bound to it (`IP_BOUND_IF`) route by.
+fn scoped_default_add_args(gateway: Option<&str>, device: &str) -> Vec<String> {
+    let mut args: Vec<String> = ["-n", "add", "-inet", "default"].map(String::from).to_vec();
+    match gateway {
+        Some(gateway) => args.push(gateway.to_string()),
+        None => args.extend(["-interface".to_string(), device.to_string()]),
+    }
+    args.extend(["-ifscope".to_string(), device.to_string()]);
+    args
 }
 
 /// Without `-ifscope` this would delete the main default route.
@@ -57,7 +61,7 @@ fn has_scoped_default(netstat_output: &str, device: &str) -> bool {
 }
 
 /// Adds the scoped WAN default unless the system already holds one; true when it is ours to delete.
-pub async fn add_scoped_default(gateway: &str, device: &str) -> Result<bool, Error> {
+pub async fn add_scoped_default(gateway: Option<&str>, device: &str) -> Result<bool, Error> {
     let routes = Command::new("netstat")
         .args(["-rn", "-f", "inet"])
         .run_stdout(Logs::Suppress)
@@ -105,7 +109,7 @@ impl RouteOps for DarwinRouteOps {
         Ok(())
     }
 
-    async fn get_route_via_device(&self, _dest: Ipv4Addr, device: &str) -> Result<Option<WanRoute>, Error> {
+    async fn default_route_via(&self, device: &str) -> Result<Option<WanRoute>, Error> {
         // Use netstat rather than `route get -ifscope` because the VPN split routes
         // (0/1, 128/1) shadow the scoped FIB lookup for public destinations while
         // the tunnel is up, causing the command to error and falsely appear as if
@@ -130,7 +134,7 @@ impl RouteOps for DarwinRouteOps {
         }))
     }
 
-    async fn get_wan_route_for(&self, _dest: Ipv4Addr, exclude_iface: &str) -> Result<Option<WanRoute>, Error> {
+    async fn wan_default_route(&self, exclude_iface: &str) -> Result<Option<WanRoute>, Error> {
         let output = Command::new("netstat")
             .arg("-rn")
             .arg("-f")
@@ -155,7 +159,7 @@ impl RouteOps for DarwinRouteOps {
 
 /// Parses `netstat -rn -f inet` output, returning the gateway for entries whose `netif` matches `device`.
 /// Returns `Some(gateway)` when the device has a default route, `None` when it does not.
-/// Used by `get_route_via_device` to check whether the captured WAN device is still viable.
+/// Used by `default_route_via` to check whether the captured WAN device is still viable.
 fn parse_netstat_default_for_device(output: &str, device: &str) -> Option<Option<String>> {
     for line in output.lines() {
         let tokens: Vec<&str> = line.split_whitespace().collect();
@@ -168,7 +172,7 @@ fn parse_netstat_default_for_device(output: &str, device: &str) -> Option<Option
         // Do NOT filter out 'I'-scoped routes here. When a higher-priority interface
         // is added (e.g. cable while WiFi VPN is up), macOS demotes the original
         // interface's default route to interface-scoped ('I' flag) but the interface
-        // is still connected and its bypass routes remain valid — we should not reconnect.
+        // is still connected and its routes remain valid — we should not reconnect.
         let gateway = if gateway.starts_with("link#") {
             None
         } else {
@@ -180,7 +184,7 @@ fn parse_netstat_default_for_device(output: &str, device: &str) -> Option<Option
 }
 
 /// Parses `netstat -rn -f inet` output, returning device and gateway of the WAN default route,
-/// skipping entries whose `netif` matches `exclude_iface`. Used by `get_wan_route_for` to skip the VPN tunnel interface.
+/// skipping entries whose `netif` matches `exclude_iface`. Used by `wan_default_route` to skip the VPN tunnel interface.
 fn parse_netstat_default_excluding(output: &str, exclude_iface: &str) -> Result<(String, Option<String>), Error> {
     for line in output.lines() {
         let tokens: Vec<&str> = line.split_whitespace().collect();
@@ -229,18 +233,31 @@ mod tests {
 
     #[test]
     fn route_add_args_with_gateway() {
-        let args = route_add_args("35.213.7.172", Some("192.168.88.1"), "en0");
+        let args = route_add_args("192.168.0.0/16", Some("192.168.88.1"), "en0");
         assert_eq!(
             args,
-            vec!["-n", "add", "-inet", "35.213.7.172", "192.168.88.1", "-ifp", "en0"]
+            vec!["-n", "add", "-inet", "192.168.0.0/16", "192.168.88.1", "-ifp", "en0"]
         );
     }
 
     #[test]
     fn scoped_default_is_added_and_deleted_with_ifscope() {
         assert_eq!(
-            scoped_default_add_args("192.168.1.1", "en0"),
+            scoped_default_add_args(Some("192.168.1.1"), "en0"),
             vec!["-n", "add", "-inet", "default", "192.168.1.1", "-ifscope", "en0"]
+        );
+        assert_eq!(
+            scoped_default_add_args(None, "ppp0"),
+            vec![
+                "-n",
+                "add",
+                "-inet",
+                "default",
+                "-interface",
+                "ppp0",
+                "-ifscope",
+                "ppp0"
+            ]
         );
         assert_eq!(
             scoped_default_delete_args("en0"),
@@ -253,6 +270,18 @@ mod tests {
         assert!(has_scoped_default(NETSTAT_OUTPUT, "utun5"));
         assert!(!has_scoped_default(NETSTAT_OUTPUT, "en0"));
         assert!(!has_scoped_default(NETSTAT_OUTPUT, "en1"));
+    }
+
+    #[test]
+    fn our_scoped_default_is_never_the_wan_default() {
+        let output = "\
+default            192.168.1.1        UGScIg              en0
+default            192.168.1.1        UGScg               en0
+";
+        let result = parse_netstat_default_excluding(output, "utun5");
+        assert_eq!(result.unwrap(), ("en0".to_string(), Some("192.168.1.1".to_string())));
+        let only_ours = "default            192.168.1.1        UGScIg              en0\n";
+        assert!(parse_netstat_default_excluding(only_ours, "utun5").is_err());
     }
 
     #[test]

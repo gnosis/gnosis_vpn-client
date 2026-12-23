@@ -1,15 +1,15 @@
 # Worker egress identity
 
-The worker passes the killswitch because of who sends, never because of where it sends. Every other
-process stays held to the [killswitch policy](killswitch-policy.md), whatever address it targets.
-No firewall rule names a peer, Blokli or DNS server address.
+The worker passes the killswitch and leaves the tunnel because of who sends, never because of where
+it sends. Every other process stays held to the [killswitch policy](killswitch-policy.md), whatever
+address it targets. No firewall rule or route names a peer, Blokli or DNS server address.
 
-| Layer    | Linux                         | macOS                                      |
-| -------- | ----------------------------- | ------------------------------------------ |
-| Identity | socket mark `0x6776`          | worker gid                                 |
-| Firewall | nft accepts the mark          | pf `pass out quick group <gid> keep state` |
-| Routing  | fwmark rule to table `0x6776` | `/32` routes to the worker's remotes       |
-| DNS      | in-process resolver           | in-process resolver                        |
+| Layer    | Linux                         | macOS                                                  |
+| -------- | ----------------------------- | ------------------------------------------------------ |
+| Identity | socket mark `0x6776`          | worker gid                                             |
+| Firewall | nft accepts the mark          | pf `pass out quick group <gid> keep state`             |
+| Routing  | fwmark rule to table `0x6776` | sockets bound to the WAN interface, scoped WAN default |
+| DNS      | in-process resolver           | in-process resolver, edgli's resolver for peer `/dns*` |
 
 The identity rules are part of every policy root builds, Blocked included, right after loopback.
 They are in place before the worker spawns and before the tunnel routes, so no worker flow starts on
@@ -51,21 +51,36 @@ process can take as its effective gid.
   gid and verifies: egid equals gid, `getgroups` holds nothing else, `setegid(0)` and `seteuid(0)`
   fail. Otherwise it exits 77 (`identity_rejected`).
 - **pf.** `pass out quick group <gid> keep state`, no destination list.
-- **Routing.** pf passes by gid, but routing still goes by address: root adds `/32` WAN routes for
-  the worker's remotes (peers, Blokli, the WAN DNS servers) when the tunnel comes up and for each
-  new peer. Other apps cannot reach those addresses while connected: their packets take the WAN
-  route and pf drops them. That includes a public resolver the WAN hands out, such as `1.1.1.1`: an
-  app that queries it directly gets no answer while connected.
+- **pf states.** States carry no gid, only the anchor whose rule admitted them. The worker's pass
+  rule therefore sits in its own anchor, `gnosis_vpn_ks_worker`, added ahead of `gnosis_vpn_ks`.
+  When the tunnel closes, root clears only the main anchor's states, so flows the open tunnel
+  admitted end and the worker's survive. The first arm flushes every non-loopback state. The main
+  anchor repeats the worker rule, so the worker still passes behind a main anchor an older root
+  kept.
+- **Routing.** The tunnel's `/1` routes take the routing table over, so every worker socket is bound
+  to the WAN interface (`IP_BOUND_IF`): edgli binds the node's sockets through
+  `EdgliOptions.network_egress`, the Blokli and CoW clients through their `interface` settings, and
+  the worker binds its own DNS sockets. A bound socket routes only by a default scoped to its
+  interface, so root adds `route add -ifscope <wan> default <gateway>` before the tunnel routes,
+  unless the system already holds one, records it for the startup sweep and removes it on
+  teardown. Other apps keep the tunnel for every address, including a resolver the WAN hands out.
+- **WAN change.** edgli binds its sockets once, so a new WAN interface makes the worker exit and root
+  respawn it on the new one. New WAN servers alone apply in place (`set_egress_nameservers`).
 
 ## Worker DNS
 
 System resolvers (systemd-resolved, mDNSResponder) send from their own identity, so their queries
-never carry the worker's mark or gid. The worker resolves Blokli and the peers' `/dns4` names with
-an in-process resolver and the WAN link's servers.
+never carry the worker's mark or gid. The worker resolves Blokli, and the announced peer hostnames
+for destination geo and the traffic view, with an in-process resolver and the WAN link's servers.
+On macOS edgli resolves the peers' `/dns*` addresses itself, with the same servers through sockets
+bound to the WAN. On Linux edgli runs without `network_egress`: the mark already routes it, and
+binding would add `SO_BINDTODEVICE` for nothing.
 
-Root reads the WAN servers before each spawn and each connect, and after each settled network change
-while a worker runs or the killswitch holds, including the network coming up after root. It sends
-them in `SpawnParams`, and as `RootToWorker::WanDns` only when they differ from the last ones sent:
+Root reads the WAN link, its interface and servers, before each spawn and each connect, and after
+each settled network change while a worker runs or the killswitch holds, including the network
+coming up after root. The interface is the default route's that is not the tunnel; on macOS the
+unscoped default, which the tunnel's `/1` routes leave in place. Root sends the link in
+`SpawnParams`, and as `RootToWorker::Wan` only when it differs from the last one sent:
 
 | OS    | Source, first match wins                                                                |
 | ----- | --------------------------------------------------------------------------------------- |
@@ -73,8 +88,9 @@ them in `SpawnParams`, and as `RootToWorker::WanDns` only when they differ from 
 | macOS | the scoped `scutil --dns` resolvers of the WAN interface                                |
 
 Loopback stubs and the tunnel subnet are dropped: a stub forwards outside the worker's identity, and
-the tunnel subnet is the exit's. An empty read keeps the servers the worker has. The host's original
-`resolv.conf` is the backup root or Tailscale keeps while either owns the file, else the file itself.
+the tunnel subnet is the exit's. A read without servers keeps the link the worker has. The host's
+original `resolv.conf` is the backup root or Tailscale keeps while either owns the file, else the
+file itself.
 
 The worker learns from `SpawnParams` whether it spawned with the killswitch armed, so payment traffic
 stays gated.

@@ -14,6 +14,8 @@ pub enum Error {
 }
 
 const ANCHOR_NAME: &str = "gnosis_vpn_ks";
+/// Holds only the worker's pass: PF states carry no gid, but they do carry the anchor that admitted them.
+const WORKER_ANCHOR_NAME: &str = "gnosis_vpn_ks_worker";
 
 /// Tailscale control and DERP over HTTPS; the DERP map's own ports are not trusted.
 const TAILNET_CONTROL_PORT: u16 = 443;
@@ -66,7 +68,7 @@ impl Openings {
 ///
 /// Applies a default-drop policy via a named PF anchor (`gnosis_vpn_ks`).
 /// All traffic is blocked unless it matches loopback, DHCP, NDP, the
-/// WireGuard tunnel interface, or an explicitly listed IP.
+/// WireGuard tunnel interface, or the worker's group.
 pub struct Firewall {
     pf: pfctl::PfCtl,
     // Saved so reset_policy can restore PF to its original state.
@@ -90,11 +92,11 @@ fn passed_control_servers(openings: Openings, tailnet: Option<&Tailnet>) -> Vec<
     }
 }
 
-/// Control/DERP addresses whose pass rule goes away; a worker remote among them keeps its states.
-fn dropped_servers(before: &[IpAddr], after: &[IpAddr], worker_remotes: &[IpAddr]) -> Vec<IpAddr> {
+/// Control/DERP addresses whose pass rule goes away; a worker flow to one only redials, through its own anchor.
+fn dropped_servers(before: &[IpAddr], after: &[IpAddr]) -> Vec<IpAddr> {
     before
         .iter()
-        .filter(|server| !after.contains(server) && !worker_remotes.contains(server))
+        .filter(|server| !after.contains(server))
         .copied()
         .collect()
 }
@@ -160,20 +162,19 @@ impl Firewall {
         self.enable()?;
         self.add_anchor()?;
         self.set_rules(tunnel, worker_gid, lan_lockdown, tailnet)?;
-        self.flush_states(&[]);
+        self.flush_states();
         self.openings = Openings::of(tunnel, lan_lockdown, tailnet);
         self.control_servers = passed_control_servers(self.openings, tailnet);
         Ok(())
     }
 
-    /// Flushes PF states only when the tunnel, the LAN or the tailnet closes; states carry no gid, so `worker_remotes` keeps the worker's.
+    /// Clears PF states only when the tunnel, the LAN or the tailnet closes, and only the main anchor's, so the worker's flows survive.
     pub fn reapply_policy(
         &mut self,
         tunnel: &TunnelAccess,
         worker_gid: u32,
         lan_lockdown: bool,
         tailnet: Option<&Tailnet>,
-        worker_remotes: &[IpAddr],
     ) -> Result<(), Error> {
         self.enable()?;
         self.add_anchor()?;
@@ -182,9 +183,9 @@ impl Firewall {
         let control_servers = passed_control_servers(openings, tailnet);
         // PF states bypass the rules, so flows the old rules admitted would outlive the change.
         if must_flush(self.openings, openings) {
-            self.flush_states(worker_remotes);
+            self.clear_main_anchor_states();
         } else {
-            let dropped = dropped_servers(&self.control_servers, &control_servers, worker_remotes);
+            let dropped = dropped_servers(&self.control_servers, &control_servers);
             self.kill_states_to(&dropped);
         }
         self.openings = openings;
@@ -215,7 +216,9 @@ impl Firewall {
         Ok(self.pf.try_enable()?)
     }
 
+    /// The worker's anchor first, so its flows are admitted there.
     fn add_anchor(&mut self) -> Result<(), Error> {
+        self.pf.try_add_anchor(WORKER_ANCHOR_NAME, pfctl::AnchorKind::Filter)?;
         self.pf.try_add_anchor(ANCHOR_NAME, pfctl::AnchorKind::Scrub)?;
         self.pf.try_add_anchor(ANCHOR_NAME, pfctl::AnchorKind::Filter)?;
         Ok(())
@@ -228,6 +231,9 @@ impl Firewall {
         lan_lockdown: bool,
         tailnet: Option<&Tailnet>,
     ) -> Result<(), Error> {
+        let mut worker_change = pfctl::AnchorChange::new();
+        worker_change.set_filter_rules(vec![worker_rule(worker_gid)?]);
+        self.pf.set_rules(WORKER_ANCHOR_NAME, worker_change)?;
         let mut anchor_change = pfctl::AnchorChange::new();
         anchor_change.set_scrub_rules(scrub_rules()?);
         anchor_change.set_filter_rules(filter_rules(tunnel, worker_gid, lan_lockdown, tailnet)?);
@@ -237,12 +243,15 @@ impl Firewall {
     fn remove_rules(&mut self) -> Result<(), Error> {
         self.pf.flush_rules(ANCHOR_NAME, pfctl::RulesetKind::Filter)?;
         self.pf.flush_rules(ANCHOR_NAME, pfctl::RulesetKind::Scrub)?;
+        self.pf.flush_rules(WORKER_ANCHOR_NAME, pfctl::RulesetKind::Filter)?;
         Ok(())
     }
 
     fn remove_anchor(&mut self) -> Result<(), Error> {
         self.pf.try_remove_anchor(ANCHOR_NAME, pfctl::AnchorKind::Scrub)?;
         self.pf.try_remove_anchor(ANCHOR_NAME, pfctl::AnchorKind::Filter)?;
+        self.pf
+            .try_remove_anchor(WORKER_ANCHOR_NAME, pfctl::AnchorKind::Filter)?;
         Ok(())
     }
 
@@ -273,8 +282,8 @@ impl Firewall {
         }
     }
 
-    /// Kill non-loopback PF states so new rules bind existing connections; `keep` remotes (HOPR peers) survive.
-    fn flush_states(&mut self, keep: &[IpAddr]) {
+    /// Kill non-loopback PF states so new rules bind existing connections.
+    fn flush_states(&mut self) {
         let states = match self.pf.get_states() {
             Ok(s) => s,
             Err(e) => {
@@ -284,13 +293,16 @@ impl Firewall {
         };
         for state in states {
             let is_loopback = state.local_address().map(|a| a.ip().is_loopback()).unwrap_or(true); // keep state if we can't parse it
-            let is_kept_peer = state.remote_address().is_ok_and(|a| keep.contains(&a.ip()));
-            if !is_loopback
-                && !is_kept_peer
-                && let Err(e) = self.pf.kill_state(&state)
-            {
+            if !is_loopback && let Err(e) = self.pf.kill_state(&state) {
                 tracing::warn!(?e, "failed to kill PF state");
             }
+        }
+    }
+
+    fn clear_main_anchor_states(&mut self) {
+        match self.pf.clear_states(ANCHOR_NAME, pfctl::AnchorKind::Filter) {
+            Ok(cleared) => tracing::debug!(cleared, "cleared the tunnel's PF states"),
+            Err(error) => tracing::warn!(?error, "failed to clear the tunnel's PF states"),
         }
     }
 }
@@ -374,13 +386,10 @@ mod lan_and_dns_tests {
     #[test]
     fn a_shrinking_control_set_kills_states_to_the_dropped_servers() {
         let ip = |text: &str| -> IpAddr { text.parse().expect("ip") };
-        let (kept, dropped, worker) = (ip("1.1.1.1"), ip("2606:4700:4700::1111"), ip("8.8.8.8"));
-        assert_eq!(
-            dropped_servers(&[kept, dropped, worker], &[kept], &[worker]),
-            vec![dropped]
-        );
+        let (kept, dropped) = (ip("1.1.1.1"), ip("2606:4700:4700::1111"));
+        assert_eq!(dropped_servers(&[kept, dropped], &[kept]), vec![dropped]);
         assert!(
-            dropped_servers(&[kept], &[kept, dropped], &[]).is_empty(),
+            dropped_servers(&[kept], &[kept, dropped]).is_empty(),
             "a growing set kills nothing"
         );
     }
@@ -624,6 +633,7 @@ fn filter_rules(
     let mut rules = vec![];
 
     rules.append(&mut loopback_rules()?);
+    // Also here: a main anchor kept by an older root sits before the worker's.
     rules.push(worker_rule(worker_gid)?);
     // The DHCP and NDP exceptions match any interface, so the tunnel verdict must come first.
     match tunnel {

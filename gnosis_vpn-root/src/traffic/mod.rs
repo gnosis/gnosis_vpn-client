@@ -41,11 +41,6 @@ impl HoprPeers {
         *peers = ips.iter().copied().collect();
     }
 
-    fn snapshot(&self) -> Vec<IpAddr> {
-        let peers = self.0.read();
-        peers.iter().copied().collect()
-    }
-
     fn mark(&self, deltas: &mut [traffic::Delta]) {
         let peers = self.0.read();
         for delta in deltas {
@@ -177,6 +172,8 @@ pub struct TrafficService {
     current: Option<ActiveSession>,
     last_session_id: u64,
     hopr_peers: HoprPeers,
+    /// The WAN device our router set up on; `None` while no tunnel of ours is up.
+    wan_device: Option<String>,
 }
 
 impl Default for TrafficService {
@@ -191,6 +188,7 @@ impl TrafficService {
             current: None,
             last_session_id: 0,
             hopr_peers: HoprPeers::default(),
+            wan_device: None,
         }
     }
 
@@ -199,8 +197,12 @@ impl TrafficService {
         self.hopr_peers.replace(&ips);
     }
 
+    pub fn set_wan_device(&mut self, wan_device: Option<String>) {
+        self.wan_device = wan_device;
+    }
+
     pub fn interfaces(&self) -> Vec<Interface> {
-        capture::discover(&self.hopr_peers.snapshot())
+        capture::discover(self.wan_device.as_deref())
             .into_iter()
             .map(|candidate| candidate.descriptor)
             .collect()
@@ -218,7 +220,7 @@ impl TrafficService {
             });
         }
 
-        let candidate = capture::discover(&self.hopr_peers.snapshot())
+        let candidate = capture::discover(self.wan_device.as_deref())
             .into_iter()
             .find(|candidate| candidate.descriptor.id == request.interface_id)
             .ok_or_else(|| format!("Interface {} is not available", request.interface_id))?;
@@ -548,7 +550,7 @@ mod tests {
         use std::net::UdpSocket;
         use std::time::Duration;
 
-        let candidate = capture::discover(&[])
+        let candidate = capture::discover(None)
             .into_iter()
             .find(|candidate| candidate.descriptor.is_default)
             .expect("an egress interface");
@@ -643,7 +645,7 @@ mod tests {
         let mut service = TrafficService::new();
         // With a VPN owning the default route no public interface is the default.
         let wire_name = std::env::var("GVPN_WIRE_INTERFACE").unwrap_or_else(|_| "en0".to_string());
-        let wire = capture::discover(&[])
+        let wire = capture::discover(None)
             .into_iter()
             .find(|candidate| candidate.descriptor.id == wire_name)
             .expect("the public interface")

@@ -1,6 +1,6 @@
 use bytesize::ByteSize;
 use edgli::multiaddr;
-use edgli::{BlockchainConnectorConfig, BlokliEndpoint, EdgeNodeApi, EdgliInitState};
+use edgli::{BlokliEndpoint, EdgeNodeApi, EdgliInitState, EdgliOptions, NetworkEgress};
 use edgli::{
     Edgli,
     hopr_lib::{
@@ -38,14 +38,13 @@ use tracing::instrument;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::{
     net::{Ipv4Addr, SocketAddr},
-    path::PathBuf,
     sync::Arc,
     time::{Duration, SystemTime},
 };
 
 use crate::peer::Peer;
 use crate::route_health::RouteWalk;
-use crate::wan_resolver::WanResolver;
+use crate::wan_resolver::{WanLink, WanResolver};
 use crate::{
     balance::{self, Balances},
     hopr::{
@@ -60,6 +59,25 @@ use crate::{
 /// Bounded, since a resolver behind the armed killswitch never answers.
 const PEER_HOST_RESOLVE_TIMEOUT: Duration = Duration::from_secs(3);
 
+/// How a running node follows a new WAN link.
+#[derive(Debug, PartialEq, Eq)]
+pub enum WanFollow {
+    InPlace,
+    NewNode,
+}
+
+/// The node's sockets leave like the worker's own: bound to the WAN interface where [`WanLink::bound_interface`] says so.
+pub fn network_egress(wan: &WanLink) -> Option<NetworkEgress> {
+    let interface = wan.bound_interface()?.to_string();
+    if wan.servers.is_empty() {
+        return None;
+    }
+    Some(NetworkEgress {
+        interface,
+        nameservers: wan.servers.clone(),
+    })
+}
+
 /// The packet payload size hopr-strategy converts a data capacity with.
 struct PacketPayload;
 
@@ -71,6 +89,8 @@ impl PacketTransport for PacketPayload {
 
 pub struct Hopr {
     edgli: Arc<edgli::Edgli>,
+    /// The interface edgli bound its sockets to; `None` follows the routing table.
+    egress_interface: Option<String>,
     open_listeners: Arc<ListenerJoinHandles>,
     pix_chunks: PixChunks,
     pix_chunk_bytes: u64,
@@ -100,23 +120,14 @@ impl Hopr {
         cfg: edgli::hopr_lib::config::HoprLibConfig,
         keys: edgli::hopr_lib::HoprKeys,
         blokli_endpoint: BlokliEndpoint,
-        blokli_config: BlockchainConnectorConfig,
-        probe_local_addresses: bool,
-        ticket_store_file: PathBuf,
+        options: EdgliOptions,
         init_visitor: impl Fn(EdgliInitState) + Send + 'static,
     ) -> Result<Self, HoprError> {
         tracing::debug!("running hopr edge node");
-        let edge_node = Edgli::new(
-            cfg,
-            keys,
-            blokli_endpoint,
-            Some(blokli_config),
-            probe_local_addresses,
-            Some(ticket_store_file),
-            init_visitor,
-        )
-        .await
-        .map_err(HoprError::Start)?;
+        let egress_interface = options.network_egress.as_ref().map(|egress| egress.interface.clone());
+        let edge_node = Edgli::new(cfg, keys, blokli_endpoint, options, init_visitor)
+            .await
+            .map_err(HoprError::Start)?;
 
         tracing::debug!("hopr edge node finished setup");
         let pix_params = edge_node
@@ -128,6 +139,7 @@ impl Hopr {
             .map_err(|e| HoprError::Construction(format!("no local port for the relayer side-car: {e}")))?;
         Ok(Self {
             edgli: Arc::new(edge_node),
+            egress_interface,
             open_listeners: Default::default(),
             pix_chunks,
             pix_chunk_bytes: edgli::strategy::quota_per_ssa(&pix_params),
@@ -141,6 +153,21 @@ impl Hopr {
 
     pub fn pix_chunks(&self) -> &PixChunks {
         &self.pix_chunks
+    }
+
+    /// New nameservers apply in place; edgli binds its sockets once, so another interface needs a new node.
+    pub fn follow_wan(&self, wan: &WanLink) -> WanFollow {
+        let wanted = network_egress(wan);
+        let wanted_interface = wanted.as_ref().map(|egress| egress.interface.clone());
+        if wanted_interface != self.egress_interface {
+            return WanFollow::NewNode;
+        }
+        if let Some(egress) = wanted
+            && let Err(error) = self.edgli.set_egress_nameservers(&egress.nameservers)
+        {
+            tracing::warn!(%error, "failed to hand the new WAN nameservers to the node");
+        }
+        WanFollow::InPlace
     }
 
     /// What one deposit buys; exits ask for chunks of this size.
@@ -852,12 +879,7 @@ fn wire_count(count: usize) -> u32 {
     u32::try_from(count).unwrap_or(u32::MAX)
 }
 
-/// Extract the peer's IPv4 addresses that may carry a WAN bypass route.
-///
-/// Walks each multiaddr from right to left (via `pop`), collecting
-/// `Protocol::Ip4` components, and keeps only globally routable unicast addresses
-/// (see [`is_bypass_routable`]). The result is deduplicated and sorted
-/// via `BTreeSet`, then returned as a `Vec`.
+/// The peer's public IPv4 addresses, deduplicated and sorted.
 fn extract_ipv4_addrs(multiaddrs: &[multiaddr::Multiaddr]) -> Vec<Ipv4Addr> {
     multiaddrs
         .iter()
@@ -871,7 +893,7 @@ fn extract_ipv4_addrs(multiaddrs: &[multiaddr::Multiaddr]) -> Vec<Ipv4Addr> {
             }
             found
         })
-        .filter(|ipv4| is_bypass_routable(*ipv4))
+        .filter(|ipv4| is_public_unicast(*ipv4))
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect()
@@ -889,15 +911,10 @@ fn extract_dns_hosts(multiaddrs: &[multiaddr::Multiaddr]) -> BTreeSet<String> {
         .collect()
 }
 
-/// The announced host's addresses that may carry a WAN bypass route; none when the lookup fails.
+/// The announced host's public addresses; none when the lookup fails.
 pub(crate) async fn resolve_peer_host(resolver: &WanResolver, host: &str) -> Option<Vec<Ipv4Addr>> {
     match resolver.ipv4(host, PEER_HOST_RESOLVE_TIMEOUT).await {
-        Ok(ipv4_addrs) => Some(
-            ipv4_addrs
-                .into_iter()
-                .filter(|ipv4| is_bypass_routable(*ipv4))
-                .collect(),
-        ),
+        Ok(ipv4_addrs) => Some(ipv4_addrs.into_iter().filter(|ipv4| is_public_unicast(*ipv4)).collect()),
         Err(error) => {
             tracing::warn!(%host, %error, "announced peer host not resolvable");
             None
@@ -905,8 +922,8 @@ pub(crate) async fn resolve_peer_host(resolver: &WanResolver, host: &str) -> Opt
     }
 }
 
-/// Every kept address becomes a WAN host route, e.g. an announced `127.0.0.1` would break loopback.
-fn is_bypass_routable(ipv4: Ipv4Addr) -> bool {
+/// Only a public address places a peer for geo; an announced LAN or loopback address would mark local traffic as HOPR.
+fn is_public_unicast(ipv4: Ipv4Addr) -> bool {
     let octets = ipv4.octets();
     let is_shared = octets[0] == 100 && (64..=127).contains(&octets[1]); // 100.64.0.0/10, CGNAT
     let is_benchmarking = octets[0] == 198 && (18..=19).contains(&octets[1]); // 198.18.0.0/15

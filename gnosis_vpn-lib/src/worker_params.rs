@@ -1,8 +1,8 @@
 use backon::BackoffBuilder;
+use edgli::BlokliEndpoint;
 use edgli::blokli::{IncentiveOperations, make_incentive_operations};
 use edgli::hopr_lib::HoprKeys;
 use edgli::hopr_lib::config::HoprLibConfig;
-use edgli::{BlokliDnsOverride, BlokliEndpoint};
 use gnosis_vpn_ipc::StartupIssueKind;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -10,7 +10,7 @@ use tokio::fs;
 use tokio::io::AsyncWriteExt;
 use url::Url;
 
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::Ipv4Addr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -20,7 +20,7 @@ use crate::dirs::{self, UserDirs};
 use crate::hopr::blokli_config::BlokliConfig;
 use crate::hopr::{config, identity};
 use crate::remote_data;
-use crate::wan_resolver::WanResolver;
+use crate::wan_resolver::{WanLink, WanResolver};
 
 const TICKET_STORE_FILE: &str = "tickets.redb";
 
@@ -49,8 +49,8 @@ pub struct SpawnParams {
     cow_api_url: Url,
     /// Root's killswitch is armed, so the worker must keep payment traffic off the WAN.
     killswitch_armed: bool,
-    /// The WAN link's DNS servers, which the worker resolves its WAN names with.
-    wan_dns: Vec<IpAddr>,
+    /// The WAN link the worker resolves its WAN names with and, on macOS, binds its sockets to.
+    wan: WanLink,
     /// Root's `allow_tailnet` at spawn; changes follow as `RootToWorker::AllowTailnet`.
     allow_tailnet: bool,
     user_dirs: UserDirs,
@@ -109,7 +109,7 @@ impl SpawnParams {
             blokli_url,
             cow_api_url,
             killswitch_armed: false,
-            wan_dns: Vec::new(),
+            wan: WanLink::default(),
             allow_tailnet: false,
             user_dirs,
         }
@@ -127,8 +127,8 @@ impl SpawnParams {
         self.allow_tailnet
     }
 
-    pub fn with_wan_dns(self, wan_dns: Vec<IpAddr>) -> Self {
-        Self { wan_dns, ..self }
+    pub fn with_wan(self, wan: WanLink) -> Self {
+        Self { wan, ..self }
     }
 
     pub fn armed(self) -> Self {
@@ -146,8 +146,8 @@ impl SpawnParams {
         self.killswitch_armed
     }
 
-    pub fn wan_dns(&self) -> Vec<IpAddr> {
-        self.wan_dns.clone()
+    pub fn wan(&self) -> WanLink {
+        self.wan.clone()
     }
 
     /// Retries until Blokli names a usable network; every failure goes to `on_failure` for status.
@@ -179,7 +179,8 @@ impl SpawnParams {
     ) -> Result<WorkerParams, NetworkLookupError> {
         let ips = remote_data::resolve_blokli_ips(wan_resolver, &self.blokli_url, resolve_timeout).await?;
         let blokli_ip = ips.first().copied().ok_or(remote_data::Error::NoIpv4)?;
-        let network = remote_data::query_blokli_network(&self.blokli_url, blokli_ip, request_timeout).await?;
+        let endpoint = remote_data::blokli_endpoint(&self.blokli_url, blokli_ip, request_timeout, &wan_resolver.link());
+        let network = remote_data::query_blokli_network(&endpoint).await?;
         Ok(WorkerParams::new(
             self.clone(),
             wan_resolver.clone(),
@@ -206,7 +207,7 @@ impl WorkerParams {
             blokli_url,
             cow_api_url,
             killswitch_armed,
-            wan_dns: _,
+            wan: _,
             allow_tailnet,
             user_dirs,
         } = spawn;
@@ -337,11 +338,6 @@ impl WorkerParams {
         self.cow_api_url.clone()
     }
 
-    /// The address edgli's clients are built with; root routes it via the WAN.
-    pub fn blokli_ip(&self) -> Ipv4Addr {
-        self.blokli_ip
-    }
-
     pub fn spawned_armed(&self) -> bool {
         self.spawned_armed
     }
@@ -384,10 +380,12 @@ impl WorkerParams {
     /// [`WorkerParams`] is built from CLI arguments in the root process - hence a parameter
     /// rather than a stored field.
     pub fn blokli_endpoint(&self, request_timeout: Duration) -> BlokliEndpoint {
-        // A `None` port keeps the endpoint URL's port, which is what the IP was resolved for.
-        BlokliEndpoint::new(self.blokli_url())
-            .with_request_timeout(request_timeout)
-            .with_dns_override(BlokliDnsOverride::new(IpAddr::V4(self.blokli_ip), None))
+        remote_data::blokli_endpoint(
+            &self.blokli_url,
+            self.blokli_ip,
+            request_timeout,
+            &self.wan_resolver.link(),
+        )
     }
 
     pub fn network(&self) -> &str {
@@ -453,6 +451,8 @@ fn log_path_diagnostics(path: &std::path::Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use edgli::BlokliDnsOverride;
+    use std::net::IpAddr;
 
     const BLOKLI_IP: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 7);
 
@@ -509,20 +509,23 @@ mod tests {
 
     /// Root hands `SpawnParams` to the worker serialized.
     #[test]
-    fn the_armed_flag_and_wan_dns_survive_a_serde_roundtrip() {
-        let wan_dns = vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 53))];
+    fn the_armed_flag_and_wan_link_survive_a_serde_roundtrip() {
+        let wan = WanLink {
+            interface: Some("en0".to_string()),
+            servers: vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 53))],
+        };
         let spawn = spawn(
             url("https://blokli.example.com/"),
             dirs::user_dirs(std::path::Path::new("/tmp")),
         )
         .armed()
-        .with_wan_dns(wan_dns.clone());
+        .with_wan(wan.clone());
 
         let json = serde_json::to_string(&spawn).unwrap();
         let mut restored: SpawnParams = serde_json::from_str(&json).unwrap();
 
         assert!(restored.killswitch_armed());
-        assert_eq!(restored.wan_dns(), wan_dns);
+        assert_eq!(restored.wan(), wan);
         restored.lift_killswitch();
         assert!(!restored.killswitch_armed());
     }
@@ -548,7 +551,6 @@ mod tests {
         let params = params(url("https://blokli.example.com/"));
 
         assert!(params.spawned_armed());
-        assert_eq!(params.blokli_ip(), BLOKLI_IP);
     }
 
     /// An IP literal host resolves without DNS, so these run offline.

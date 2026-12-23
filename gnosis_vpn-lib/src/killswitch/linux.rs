@@ -640,19 +640,6 @@ mod tests {
         assert_eq!(count(&with), count(&without));
     }
 
-    #[test]
-    fn policy_batch_carries_no_ip_set() {
-        let table = Table::new(TABLE_NAME, ProtoFamily::Inet);
-        let batch = PolicyBatch::new(&table).finalize(&open_tunnel(), false, None);
-        let bytes: Vec<u8> = batch.iter().flatten().copied().collect();
-
-        for set_name in [c"allowed_v4", c"allowed_v6"] {
-            let name = set_name.to_bytes_with_nul();
-            let carries_set = bytes.windows(name.len()).any(|window| window == name);
-            assert!(!carries_set, "batch carries set {set_name:?}");
-        }
-    }
-
     const TEST_NET_IFACE: &str = "gvpntest0";
     const PUBLIC_HOST: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 7);
     const LAN_IFACE: &str = "gvpnlan0";

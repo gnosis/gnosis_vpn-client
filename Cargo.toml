@@ -21,7 +21,7 @@ bytesize = "~2.7.0"
 cfg-if = "~1.0.5"
 clap = { version = "~4.6.7", features = ["derive", "env"] }
 clap_complete = "~4.6.11"
-edgli = { git = "https://github.com/hoprnet/edge-client.git", branch = "main", default-features = false, features = [
+edgli = { git = "https://github.com/hoprnet/edge-client.git", branch = "feature/core-1581-let-embedders-bind-every-node-socket-to-main", default-features = false, features = [
   # No PIX deposit pool here: edgli's `pix-test` and `pix-curvy` are mutually exclusive, and a
   # feature listed on a workspace dependency cannot be switched off by a member. Every crate
   # forwards one, `pix-curvy` by default; see the `pix-test` build in nix/gnosisvpn.nix.
@@ -35,8 +35,8 @@ edgli = { git = "https://github.com/hoprnet/edge-client.git", branch = "main", d
 exitcode = "~1.1.2"
 futures = "~0.3.34"
 futures-util = "~0.3.34"
-# only for the feature: edgli's `telemetry` doesn't forward `hopr-strategy/telemetry`
-hopr-strategy = { version = "~13.0.0", default-features = false, features = [
+# only for the feature: edgli's `telemetry` doesn't forward `hopr-strategy/telemetry`; edgli's rev, or two hopr-api majors meet
+hopr-strategy = { git = "https://github.com/hoprnet/hopr-strategy", rev = "fa9ea73b1f1c9b91f9da847e633a9e681b120df2", default-features = false, features = [
   "telemetry",
 ] }
 # Pinned by BRANCH to match edgli's own `hopr-lib` pin: cargo treats `?branch=X#sha` and
@@ -97,6 +97,17 @@ objc2-foundation = { version = "~0.3.2", features = [
 
 gnosis_vpn-ipc = { path = "gnosis_vpn-ipc" }
 gnosis_vpn-lib = { path = "gnosis_vpn-lib", default-features = false }
+
+# edgli's interface binding needs these unreleased forks; same revs as edgli's own patch.
+[patch.crates-io]
+blokli-client        = { git = "https://github.com/hoprnet/blokli-client", rev = "ee9bf4f20fade79f7e4e9af1514495f8a7095e3c" }
+hopr-chain-connector = { git = "https://github.com/hoprnet/hopr-impls", rev = "5c78db6927803c5e8fab1e3253b2cd1f05046e8f" }
+hopr-transport-p2p   = { git = "https://github.com/hoprnet/hopr-impls", rev = "5c78db6927803c5e8fab1e3253b2cd1f05046e8f" }
+libp2p               = { git = "https://github.com/hoprnet/rust-libp2p", rev = "f426e9a0a0b90e67f19a9dbb5c2f198fff39280d" }
+libp2p-core          = { git = "https://github.com/hoprnet/rust-libp2p", rev = "f426e9a0a0b90e67f19a9dbb5c2f198fff39280d" }
+libp2p-quic          = { git = "https://github.com/hoprnet/rust-libp2p", rev = "f426e9a0a0b90e67f19a9dbb5c2f198fff39280d" }
+libp2p-swarm         = { git = "https://github.com/hoprnet/rust-libp2p", rev = "f426e9a0a0b90e67f19a9dbb5c2f198fff39280d" }
+libp2p-tcp           = { git = "https://github.com/hoprnet/rust-libp2p", rev = "f426e9a0a0b90e67f19a9dbb5c2f198fff39280d" }
 
 # this profile focuses on the best runtime performance and the smallest binary size
 [profile.release]
