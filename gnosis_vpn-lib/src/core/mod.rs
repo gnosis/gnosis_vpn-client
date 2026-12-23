@@ -1271,6 +1271,11 @@ impl Core {
                     self.unfunded_retries = None;
                     self.connect_issue = None;
                     conn.connected();
+                    if self.config.cowswap.wxhopr2xdai.enabled && tunnel_nameservers(&conn).is_empty() {
+                        tracing::warn!(
+                            "tunnel has no DNS servers - refuel waits rather than resolve api.cow.fi outside it"
+                        );
+                    }
                     self.phase = Phase::Connected(conn.clone());
                     self.recent_exits.remember_connected(conn.destination.key());
                     let route = format!(
@@ -2113,14 +2118,14 @@ impl Core {
         let Some(safe_address) = self.refuel_safe else {
             return;
         };
-        let interface = self.current_refuel_interface();
+        let egress = self.current_refuel_egress();
         self.refuel = RefuelState::InFlight {
             forced: false,
-            interface: interface.clone(),
+            egress: egress.clone(),
         };
         self.refuel_attempt += 1;
-        tracing::info!(%node_xdai, ?interface, "gas below the refuel line - refueling via cow protocol");
-        self.spawn_refuel_runner(safe_address, false, interface, results_sender);
+        tracing::info!(%node_xdai, ?egress, "gas below the refuel line - refueling via cow protocol");
+        self.spawn_refuel_runner(safe_address, false, egress, results_sender);
     }
 
     /// Asked for by hand, so neither the cooldown nor an earlier permanent failure holds it back.
@@ -2141,45 +2146,45 @@ impl Core {
                 ipc::RefuelResponse::NotConnected
             };
         }
-        let interface = self.current_refuel_interface();
+        let egress = self.current_refuel_egress();
         self.refuel = RefuelState::InFlight {
             forced: force,
-            interface: interface.clone(),
+            egress: egress.clone(),
         };
         self.refuel_attempt += 1;
-        tracing::info!(force, ?interface, "refueling via cow protocol on request");
-        self.spawn_refuel_runner(safe_address, true, interface, results_sender);
+        tracing::info!(force, ?egress, "refueling via cow protocol on request");
+        self.spawn_refuel_runner(safe_address, true, egress, results_sender);
         ipc::RefuelResponse::Started
     }
 
     /// `forced` leaves only the armed killswitch in the way, which blocks the call anyway.
     fn refuel_reaches_cow(&self, forced: bool) -> bool {
         match (&self.phase, forced, self.config.cowswap.wxhopr2xdai.only_when_connected) {
-            // Without the device name the call could not be bound to the tunnel.
-            (Phase::Connected(conn), ..) => conn.tunnel_interface.is_some(),
+            // Without the device name or its DNS servers the call or its lookup could leave outside the tunnel.
+            (Phase::Connected(conn), ..) => tunnel_refuel_egress(conn).is_some(),
             (_, true, _) => !self.killswitch_armed,
             (_, false, true) => false,
             (phase, false, false) => refuel_reaches_cow_directly(phase, self.killswitch_armed, self.target.is_some()),
         }
     }
 
-    fn current_refuel_interface(&self) -> Option<String> {
-        refuel_interface(&self.phase, &self.worker_params.wan_resolver().link())
+    fn current_refuel_egress(&self) -> Option<cowswap::RefuelEgress> {
+        refuel_egress(&self.phase, &self.worker_params.wan_resolver().link())
     }
 
     /// An attempt bound to the tunnel must not outlive it, and a WAN-bound one must not run into a connection.
     fn sync_refuel_reach(&mut self) {
-        let RefuelState::InFlight { forced, interface } = &self.refuel else {
+        let RefuelState::InFlight { forced, egress } = &self.refuel else {
             return;
         };
         let reaches_cow = self.refuel_reaches_cow(*forced);
-        let same_interface = *interface == self.current_refuel_interface();
-        if reaches_cow && same_interface {
+        let same_egress = *egress == self.current_refuel_egress();
+        if reaches_cow && same_egress {
             return;
         }
         tracing::info!(
             reaches_cow,
-            same_interface,
+            same_egress,
             "refuel can no longer reach cow as bound - attempt stopped until it can"
         );
         self.cancel_refuel_attempt();
@@ -2223,7 +2228,7 @@ impl Core {
         &self,
         safe_address: Address,
         manual: bool,
-        interface: Option<String>,
+        egress: Option<cowswap::RefuelEgress>,
         results_sender: &mpsc::Sender<Results>,
     ) {
         let cancel = self.cancel_refuel.clone();
@@ -2236,7 +2241,7 @@ impl Core {
         } else {
             self.config.cowswap.refuel_attempt(api_url)
         };
-        let cfg = cowswap::RefuelConfig { interface, ..cfg };
+        let cfg = cowswap::RefuelConfig { egress, ..cfg };
         let results_sender = results_sender.clone();
         tokio::spawn(async move {
             cancel
@@ -4257,8 +4262,8 @@ enum RefuelState {
     /// `forced` was asked for by hand to run outside the tunnel.
     InFlight {
         forced: bool,
-        /// The interface the attempt's CoW calls are bound to.
-        interface: Option<String>,
+        /// Where the attempt's CoW calls are bound.
+        egress: Option<cowswap::RefuelEgress>,
     },
     /// Since when; set after a failed or expired attempt, a fill does not wait.
     CoolingDown(Instant),
@@ -4275,12 +4280,35 @@ impl RefuelState {
     }
 }
 
-/// The interface the CoW calls leave through: api.cow.fi is a third party, so while connected it must not see the WAN.
-fn refuel_interface(phase: &Phase, wan: &WanLink) -> Option<String> {
+/// Where the CoW calls leave: api.cow.fi is a third party, so while connected it must not see the WAN, its lookups included.
+fn refuel_egress(phase: &Phase, wan: &WanLink) -> Option<cowswap::RefuelEgress> {
     match phase {
-        Phase::Connected(conn) => conn.tunnel_interface.clone(),
-        _ => wan.bound_interface().map(String::from),
+        Phase::Connected(conn) => tunnel_refuel_egress(conn),
+        _ => wan
+            .bound_interface()
+            .map(|interface| cowswap::RefuelEgress::Interface(interface.to_string())),
     }
+}
+
+/// The tunnel with its DNS servers, as the system resolver's sockets carry the worker's WAN binding.
+fn tunnel_refuel_egress(conn: &connection::up::Up) -> Option<cowswap::RefuelEgress> {
+    let interface = conn.tunnel_interface.clone()?;
+    let nameservers = tunnel_nameservers(conn);
+    if nameservers.is_empty() {
+        return None;
+    }
+    Some(cowswap::RefuelEgress::InterfaceWithDns { interface, nameservers })
+}
+
+/// The servers root points the system DNS at for this tunnel; none when the config leaves DNS alone.
+fn tunnel_nameservers(conn: &connection::up::Up) -> Vec<net::IpAddr> {
+    let Some(servers) = conn.wireguard.as_ref().and_then(|wg| wg.config.dns.as_deref()) else {
+        return Vec::new();
+    };
+    servers
+        .split(',')
+        .filter_map(|server| server.trim().parse().ok())
+        .collect()
 }
 
 /// Whether a refuel may call api.cow.fi outside a tunnel; asked only with `cowswap.wxhopr2xdai.only_when_connected` off.
@@ -4788,7 +4816,7 @@ mod tests {
         core.refuel_safe = Some(safe_address(&cached_safe()));
         core.refuel = RefuelState::InFlight {
             forced: false,
-            interface: None,
+            egress: None,
         };
         let attempt = core.cancel_refuel.clone();
 
@@ -4816,7 +4844,7 @@ mod tests {
             RefuelState::Idle,
             RefuelState::InFlight {
                 forced: false,
-                interface: None,
+                egress: None,
             },
             RefuelState::Disabled,
         ] {
@@ -4839,7 +4867,7 @@ mod tests {
         core.refuel_safe = Some(safe_address(&cached_safe()));
         core.refuel = RefuelState::InFlight {
             forced: false,
-            interface: None,
+            egress: None,
         };
         core.on_results_refuel(
             safe_address(&cached_safe()),
@@ -4866,7 +4894,7 @@ mod tests {
         core.refuel_safe = Some(safe_address(&cached_safe()));
         core.refuel = RefuelState::InFlight {
             forced: false,
-            interface: None,
+            egress: None,
         };
         let attempt = core.cancel_refuel.clone();
 
@@ -4877,28 +4905,87 @@ mod tests {
         assert!(matches!(core.refuel, RefuelState::Idle));
     }
 
-    fn connected_through(id: &str, tunnel: &str) -> Phase {
+    const TUNNEL_DNS: &str = "10.128.0.1, 2001:db8::53";
+
+    fn tunnel_up(id: &str, tunnel: &str, dns: Option<&str>) -> Up {
         let mut up = attempt(id, UpPhase::AdjustToMain);
         up.tunnel_interface = Some(tunnel.to_string());
-        Phase::Connected(up)
+        up.wireguard = Some(wireguard::WireGuard::new(
+            wireguard::Config::new(None, dns.map(String::from)),
+            wireguard::KeyPair {
+                priv_key: "priv".into(),
+                public_key: "pub".into(),
+            },
+        ));
+        up
+    }
+
+    fn connected_through(id: &str, tunnel: &str) -> Phase {
+        Phase::Connected(tunnel_up(id, tunnel, Some(TUNNEL_DNS)))
+    }
+
+    fn tunnel_egress(tunnel: &str) -> cowswap::RefuelEgress {
+        cowswap::RefuelEgress::InterfaceWithDns {
+            interface: tunnel.to_string(),
+            nameservers: vec!["10.128.0.1".parse().unwrap(), "2001:db8::53".parse().unwrap()],
+        }
     }
 
     #[test]
-    fn a_refuel_takes_the_tunnel_only_while_connected() {
+    fn a_connected_refuel_takes_the_tunnel_and_its_dns() {
         let wan = WanLink {
             interface: Some("en0".to_string()),
             servers: Vec::new(),
         };
-        let mut connected = attempt("exit", UpPhase::AdjustToMain);
-        connected.tunnel_interface = Some("wg0_gnosisvpn".to_string());
-        let wan_binding = wan.bound_interface().map(String::from);
+        assert_eq!(
+            refuel_egress(&connected_through("exit", "wg0_gnosisvpn"), &wan),
+            Some(tunnel_egress("wg0_gnosisvpn"))
+        );
+    }
+
+    #[test]
+    fn a_refuel_outside_a_connection_keeps_the_wan_binding_and_system_resolver() {
+        let wan = WanLink {
+            interface: Some("en0".to_string()),
+            servers: Vec::new(),
+        };
+        let wan_binding = wan
+            .bound_interface()
+            .map(|interface| cowswap::RefuelEgress::Interface(interface.to_string()));
+        let connecting = tunnel_up("exit", "wg0_gnosisvpn", Some(TUNNEL_DNS));
+
+        assert_eq!(refuel_egress(&Phase::Connecting(connecting), &wan), wan_binding);
+        assert_eq!(refuel_egress(&Phase::HoprRunning, &wan), wan_binding);
+    }
+
+    #[test]
+    fn a_tunnel_without_dns_servers_gives_the_refuel_no_egress() {
+        let wan = WanLink {
+            interface: Some("en0".to_string()),
+            servers: Vec::new(),
+        };
+        for dns in [None, Some(""), Some(" , not-an-ip")] {
+            let connected = Phase::Connected(tunnel_up("exit", "wg0_gnosisvpn", dns));
+            assert_eq!(refuel_egress(&connected, &wan), None, "{dns:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refuel_waits_on_a_connection_without_tunnel_dns() {
+        let TestCore {
+            mut core,
+            results,
+            _state_home,
+            ..
+        } = fresh_core().await;
+        core.refuel_safe = Some(safe_address(&chain_safe()));
+        core.phase = Phase::Connected(tunnel_up("exit", "wg0_gnosisvpn", None));
 
         assert_eq!(
-            refuel_interface(&Phase::Connected(connected.clone()), &wan),
-            Some("wg0_gnosisvpn".to_string())
+            core.refuel_on_request(false, &results),
+            ipc::RefuelResponse::NotConnected
         );
-        assert_eq!(refuel_interface(&Phase::Connecting(connected), &wan), wan_binding);
-        assert_eq!(refuel_interface(&Phase::HoprRunning, &wan), wan_binding);
+        assert!(matches!(core.refuel, RefuelState::Idle));
     }
 
     #[tokio::test]
@@ -4908,7 +4995,7 @@ mod tests {
         } = fresh_core().await;
         core.refuel = RefuelState::InFlight {
             forced: false,
-            interface: Some("wg0_gnosisvpn".to_string()),
+            egress: Some(tunnel_egress("wg0_gnosisvpn")),
         };
         core.phase = connected_through("exit", "wg0_gnosisvpn");
         core.target = Some("exit".to_string());
@@ -4970,7 +5057,7 @@ mod tests {
         core.refuel_safe = Some(safe_address(&chain_safe()));
         core.refuel = RefuelState::InFlight {
             forced: false,
-            interface: None,
+            egress: None,
         };
         core.phase = Phase::HoprRunning;
         core.target = Some("exit".to_string());
@@ -4978,7 +5065,7 @@ mod tests {
         core.sync_refuel_reach();
         core.refuel = RefuelState::InFlight {
             forced: false,
-            interface: None,
+            egress: None,
         };
 
         core.on_results_refuel(
@@ -4997,7 +5084,7 @@ mod tests {
         core.refuel_safe = Some(safe_address(&chain_safe()));
         core.refuel = RefuelState::InFlight {
             forced: false,
-            interface: None,
+            egress: None,
         };
 
         core.on_results_refuel(
@@ -5009,7 +5096,7 @@ mod tests {
 
         core.refuel = RefuelState::InFlight {
             forced: false,
-            interface: None,
+            egress: None,
         };
         core.on_results_refuel(
             safe_address(&chain_safe()),
@@ -5028,7 +5115,7 @@ mod tests {
         core.refuel_safe = Some(safe_address(&chain_safe()));
         core.refuel = RefuelState::InFlight {
             forced: false,
-            interface: None,
+            egress: None,
         };
 
         let unreadable = worker_params::Error::PassFileMissing { dir: "identity".into() };
@@ -5067,7 +5154,7 @@ mod tests {
         core.cancel_on_shutdown.cancel();
         let bound_to_tunnel = RefuelState::InFlight {
             forced: false,
-            interface: Some("wg0_gnosisvpn".to_string()),
+            egress: Some(tunnel_egress("wg0_gnosisvpn")),
         };
         assert_eq!(core.refuel, bound_to_tunnel);
     }
