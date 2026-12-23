@@ -36,7 +36,7 @@ exitcode = "~1.1.2"
 futures = "~0.3.34"
 futures-util = "~0.3.34"
 # only for the feature: edgli's `telemetry` doesn't forward `hopr-strategy/telemetry`; edgli's rev, or two hopr-api majors meet
-hopr-strategy = { git = "https://github.com/hoprnet/hopr-strategy", rev = "fa9ea73b1f1c9b91f9da847e633a9e681b120df2", default-features = false, features = [
+hopr-strategy = { git = "https://github.com/hoprnet/hopr-strategy", rev = "7be2db515ad2ee8121552bba021fd43c07015b70", default-features = false, features = [
   "telemetry",
 ] }
 # Pinned by BRANCH to match edgli's own `hopr-lib` pin: cargo treats `?branch=X#sha` and
@@ -100,14 +100,8 @@ gnosis_vpn-lib = { path = "gnosis_vpn-lib", default-features = false }
 
 # edgli's interface binding needs these unreleased forks; same revs as edgli's own patch.
 [patch.crates-io]
-blokli-client        = { git = "https://github.com/hoprnet/blokli-client", rev = "ee9bf4f20fade79f7e4e9af1514495f8a7095e3c" }
-hopr-chain-connector = { git = "https://github.com/hoprnet/hopr-impls", rev = "5c78db6927803c5e8fab1e3253b2cd1f05046e8f" }
-hopr-transport-p2p   = { git = "https://github.com/hoprnet/hopr-impls", rev = "5c78db6927803c5e8fab1e3253b2cd1f05046e8f" }
-libp2p               = { git = "https://github.com/hoprnet/rust-libp2p", rev = "f426e9a0a0b90e67f19a9dbb5c2f198fff39280d" }
-libp2p-core          = { git = "https://github.com/hoprnet/rust-libp2p", rev = "f426e9a0a0b90e67f19a9dbb5c2f198fff39280d" }
-libp2p-quic          = { git = "https://github.com/hoprnet/rust-libp2p", rev = "f426e9a0a0b90e67f19a9dbb5c2f198fff39280d" }
-libp2p-swarm         = { git = "https://github.com/hoprnet/rust-libp2p", rev = "f426e9a0a0b90e67f19a9dbb5c2f198fff39280d" }
-libp2p-tcp           = { git = "https://github.com/hoprnet/rust-libp2p", rev = "f426e9a0a0b90e67f19a9dbb5c2f198fff39280d" }
+blokli-client      = { git = "https://github.com/hoprnet/blokli-client", rev = "f0c01ecd16b9178b67a628b5b293a0bc6101ab6a" }
+hopr-transport-p2p = { git = "https://github.com/hoprnet/hopr-impls", rev = "9dbb2f2324d0a52ec973f4611bc945df834639f2" }
 
 # this profile focuses on the best runtime performance and the smallest binary size
 [profile.release]
