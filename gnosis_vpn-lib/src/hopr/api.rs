@@ -1,6 +1,6 @@
 use bytesize::ByteSize;
 use edgli::multiaddr;
-use edgli::{BlockchainConnectorConfig, BlokliEndpoint, EdgeNodeApi, EdgliInitState};
+use edgli::{BlockchainConnectorConfig, BlokliEndpoint, EdgeNodeApi, EdgliInitState, EdgliOptions};
 use edgli::{
     Edgli,
     hopr_lib::{
@@ -106,17 +106,15 @@ impl Hopr {
         init_visitor: impl Fn(EdgliInitState) + Send + 'static,
     ) -> Result<Self, HoprError> {
         tracing::debug!("running hopr edge node");
-        let edge_node = Edgli::new(
-            cfg,
-            keys,
-            blokli_endpoint,
-            Some(blokli_config),
+        let options = EdgliOptions {
+            blokli_connector_config: Some(blokli_config),
             probe_local_addresses,
-            Some(ticket_store_file),
-            init_visitor,
-        )
-        .await
-        .map_err(HoprError::Start)?;
+            ticket_store_path: Some(ticket_store_file),
+            network_egress: None,
+        };
+        let edge_node = Edgli::new(cfg, keys, blokli_endpoint, options, init_visitor)
+            .await
+            .map_err(HoprError::Start)?;
 
         tracing::debug!("hopr edge node finished setup");
         let pix_params = edge_node
