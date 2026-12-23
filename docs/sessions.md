@@ -98,7 +98,6 @@ for client-triggered reconnects.
   active destination answers `AlreadyConnected` and keeps it too.
 - `wg_tunnel::Error::Tun`, `PumpExit::TunClosed` and a pump that misses `PUMP_STOP_BUDGET` (5 s)
   drop the device; session and engine errors keep it.
-- Device reuse leaves peer bypass routes to the announced-peers loop.
 - Flows survive a resume if the outage stays under the server's send timeout (about 60 s);
   measured blackouts of 45 s kept a download alive, 75 s killed it.
 
