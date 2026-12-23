@@ -20,7 +20,7 @@ use gnosis_vpn_lib::wireguard;
 
 use std::os::fd::{AsFd, BorrowedFd};
 
-use super::route_ops::{RouteOps, WanRoute};
+use super::route_ops::{self, RouteOps, WanRoute};
 use super::route_ops_macos::{self, DarwinRouteOps};
 use super::{Error, RFC1918_BYPASS_NETS, Routing, VPN_TUNNEL_SUBNET, dns, ipv6_blackhole, sweep, tun};
 
@@ -119,14 +119,8 @@ impl StaticRouter {
     }
 
     async fn rollback_wan_routes(&mut self) {
-        let mut failed = Vec::new();
-        for (dest, device) in self.active_bypass_routes.drain(..) {
-            if let Err(e) = self.route_ops.route_del(&dest, &device).await {
-                tracing::warn!(%e, dest = %dest, "failed to remove bypass route during rollback");
-                failed.push((dest, device));
-            }
-        }
-        self.active_bypass_routes = failed;
+        let routes = std::mem::take(&mut self.active_bypass_routes);
+        self.active_bypass_routes = route_ops::remove_routes(&self.route_ops, routes).await;
         self.remove_scoped_wan_default().await;
         self.persist_teardown_state();
     }
@@ -309,14 +303,8 @@ impl Routing for StaticRouter {
         }
         // Drop root's fd last so routes are removed before the interface can vanish.
         self.tun = None;
-        let mut failed = Vec::new();
-        for (dest, device) in self.active_bypass_routes.drain(..) {
-            if let Err(e) = self.route_ops.route_del(&dest, &device).await {
-                tracing::warn!(%e, dest = %dest, device = %device, "failed to remove bypass route");
-                failed.push((dest, device));
-            }
-        }
-        self.active_bypass_routes = failed;
+        let routes = std::mem::take(&mut self.active_bypass_routes);
+        self.active_bypass_routes = route_ops::remove_routes(&self.route_ops, routes).await;
         self.remove_scoped_wan_default().await;
         self.wan_info = None;
         self.persist_teardown_state();
@@ -333,13 +321,6 @@ impl Routing for StaticRouter {
     }
 
     async fn wan_changed(&mut self) -> Result<bool, Error> {
-        let Some(ref snapshot) = self.wan_info else {
-            return Ok(true);
-        };
-        let current = self.route_ops.default_route_via(&snapshot.device).await?;
-        match current {
-            None => Ok(true),
-            Some(r) => Ok(r.src_ip != snapshot.src_ip || r.gateway != snapshot.gateway),
-        }
+        route_ops::wan_moved(&self.route_ops, self.wan_info.as_ref()).await
     }
 }

@@ -47,3 +47,26 @@ pub trait RouteOps: Send + Sync {
     /// Delete a route by destination and device.
     async fn route_del(&self, dest: &str, device: &str) -> Result<(), Error>;
 }
+
+/// Removes `routes`; the ones that fail are returned so they stay recorded for the sweep.
+pub async fn remove_routes(ops: &impl RouteOps, routes: Vec<(String, String)>) -> Vec<(String, String)> {
+    let mut failed = Vec::new();
+    for (dest, device) in routes {
+        if let Err(error) = ops.route_del(&dest, &device).await {
+            tracing::warn!(%error, %dest, %device, "failed to remove route");
+            failed.push((dest, device));
+        }
+    }
+    failed
+}
+
+/// Watching only the setup's device keeps a second interface coming up from reading as a WAN change.
+pub async fn wan_moved(ops: &impl RouteOps, snapshot: Option<&WanRoute>) -> Result<bool, Error> {
+    let Some(snapshot) = snapshot else {
+        return Ok(true);
+    };
+    let Some(current) = ops.default_route_via(&snapshot.device).await? else {
+        return Ok(true);
+    };
+    Ok(current.src_ip != snapshot.src_ip || current.gateway != snapshot.gateway)
+}

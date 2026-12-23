@@ -168,25 +168,14 @@ fn reset_leftover_killswitch(pf_was_enabled: Option<PfWasEnabled>) -> bool {
     }
 }
 
-/// Remove WAN-scoped bypass routes recorded by a previous root. Best-effort: a route
-/// that is already gone (or whose WAN device changed) just logs a warning.
+/// Remove the bypass routes a previous root recorded; one already gone just logs a warning.
 #[cfg(target_os = "macos")]
 async fn remove_bypass_routes(routes: &[(String, String)]) -> Vec<(String, String)> {
-    use super::route_ops::RouteOps;
-    let ops = super::route_ops_macos::DarwinRouteOps;
-    let mut failed = Vec::new();
-    for (dest, device) in routes {
-        if let Err(e) = ops.route_del(dest, device).await {
-            tracing::warn!(%e, dest = %dest, "failed to remove leftover bypass route (continuing)");
-            failed.push((dest.clone(), device.clone()));
-        }
-    }
-    failed
+    super::route_ops::remove_routes(&super::route_ops_macos::DarwinRouteOps, routes.to_vec()).await
 }
 
 #[cfg(target_os = "linux")]
 async fn remove_bypass_routes(routes: &[(String, String)]) -> Vec<(String, String)> {
-    use super::route_ops::RouteOps;
     if routes.is_empty() {
         return Vec::new();
     }
@@ -199,14 +188,7 @@ async fn remove_bypass_routes(routes: &[(String, String)]) -> Vec<(String, Strin
     };
     tokio::spawn(connection);
     let ops = super::route_ops_linux::NetlinkRouteOps::new(handle);
-    let mut failed = Vec::new();
-    for (dest, device) in routes {
-        if let Err(e) = ops.route_del(dest, device).await {
-            tracing::warn!(%e, dest = %dest, device = %device, "failed to remove leftover bypass route (continuing)");
-            failed.push((dest.clone(), device.clone()));
-        }
-    }
-    failed
+    super::route_ops::remove_routes(&ops, routes.to_vec()).await
 }
 
 /// The rule and table go by the mark, whatever the device.
