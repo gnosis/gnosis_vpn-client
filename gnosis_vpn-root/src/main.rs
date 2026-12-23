@@ -15,7 +15,9 @@ use tokio_util::sync::CancellationToken;
 use std::collections::HashMap;
 use std::fs::File;
 use std::future::Future;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::IpAddr;
+#[cfg(target_os = "macos")]
+use std::net::Ipv4Addr;
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
@@ -1609,7 +1611,6 @@ impl DaemonState {
                 interface_address,
                 mtu,
                 dns,
-                blokli_ip,
                 #[cfg(target_os = "macos")]
                 peer_ips,
             } => {
@@ -1618,7 +1619,6 @@ impl DaemonState {
                         interface_address,
                         mtu,
                         dns,
-                        blokli_ip,
                         #[cfg(target_os = "macos")]
                         peer_ips,
                     )
@@ -2194,7 +2194,6 @@ impl DaemonState {
         interface_address: String,
         mtu: u32,
         dns: Option<String>,
-        blokli_ip: Ipv4Addr,
         #[cfg(target_os = "macos")] peer_ips: Vec<Ipv4Addr>,
     ) -> Result<(String, OwnedFd), String> {
         // macOS still routes the worker's WAN destinations by address; Linux routes it by its mark.
@@ -2204,7 +2203,7 @@ impl DaemonState {
                 IpAddr::V4(v4) => Some(*v4),
                 IpAddr::V6(_) => None,
             });
-            let mut remotes: Vec<Ipv4Addr> = peer_ips.into_iter().chain([blokli_ip]).chain(wan_dns_v4).collect();
+            let mut remotes: Vec<Ipv4Addr> = peer_ips.into_iter().chain(wan_dns_v4).collect();
             remotes.sort();
             remotes.dedup();
             remotes
@@ -2216,7 +2215,6 @@ impl DaemonState {
                 interface_address,
                 mtu,
                 dns,
-                blokli_ip,
                 #[cfg(target_os = "macos")]
                 worker_remotes,
                 reply: reply_tx,

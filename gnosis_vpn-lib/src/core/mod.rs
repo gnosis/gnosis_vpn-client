@@ -1588,9 +1588,12 @@ impl Core {
                         interface_address,
                         mtu,
                         dns,
-                        blokli_ip: self.worker_params.blokli_ip(),
                         #[cfg(target_os = "macos")]
-                        peer_ips: self.peer_ips(),
+                        peer_ips: self
+                            .peer_ips()
+                            .into_iter()
+                            .chain([self.worker_params.blokli_ip()])
+                            .collect(),
                     };
                     let _ = self.outgoing_sender.send(CoreToWorker::RequestToRoot(request)).await;
                 }

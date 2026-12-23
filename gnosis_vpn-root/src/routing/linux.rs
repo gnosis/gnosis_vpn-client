@@ -20,7 +20,7 @@ use rtnetlink::{LinkMessageBuilder, LinkUnspec};
 use gnosis_vpn_lib::shell_command_ext::Logs;
 use gnosis_vpn_lib::wireguard;
 
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::IpAddr;
 use std::os::fd::{AsFd, BorrowedFd};
 
 use super::route_ops::{RouteOps, WanRoute};
@@ -32,12 +32,7 @@ use super::{Error, RFC1918_BYPASS_NETS, Routing, VPN_TUNNEL_SUBNET, dns, ipv6_bl
 const VPN_SPLIT_ROUTES: &[(&str, u8)] = &[("0.0.0.0", 1), ("128.0.0.0", 1)];
 
 /// Builds a static Linux router.
-pub fn static_router(
-    interface_address: String,
-    mtu: u32,
-    dns: Option<String>,
-    blokli_ip: Ipv4Addr,
-) -> Result<impl Routing, Error> {
+pub fn static_router(interface_address: String, mtu: u32, dns: Option<String>) -> Result<impl Routing, Error> {
     let (conn, handle, _) = rtnetlink::new_connection()?;
     tokio::task::spawn(conn);
     let route_ops = NetlinkRouteOps::new(handle.clone());
@@ -47,7 +42,6 @@ pub fn static_router(
         dns,
         dns_mechanism: None,
         dns_guard: None,
-        blokli_ip,
         handle,
         route_ops,
         wan_info: None,
@@ -74,8 +68,6 @@ struct StaticRouter {
     dns_mechanism: Option<dns::Mechanism>,
     /// Hands `/etc/resolv.conf` back when dropped, covering the paths that never reach teardown.
     dns_guard: Option<resolv_conf::Managed>,
-    /// Real WAN-bound destination whose route picks the bypass device; a lookup key, never contacted.
-    blokli_ip: Ipv4Addr,
     /// Netlink handle used for address + link-state assignment on the TUN.
     handle: rtnetlink::Handle,
     route_ops: NetlinkRouteOps,
@@ -262,7 +254,7 @@ impl Routing for StaticRouter {
 
         let wan_route = self
             .route_ops
-            .get_wan_route_for(self.blokli_ip, wireguard::WG_INTERFACE)
+            .wan_default_route(wireguard::WG_INTERFACE)
             .await?
             .ok_or(Error::NoInterface)?;
         let device = wan_route.device.clone();
@@ -378,10 +370,7 @@ impl Routing for StaticRouter {
         let Some(ref snapshot) = self.wan_info else {
             return Ok(true);
         };
-        let current = self
-            .route_ops
-            .get_route_via_device(self.blokli_ip, &snapshot.device)
-            .await?;
+        let current = self.route_ops.default_route_via(&snapshot.device).await?;
         match current {
             None => Ok(true),
             Some(r) => Ok(r.src_ip != snapshot.src_ip || r.gateway != snapshot.gateway),

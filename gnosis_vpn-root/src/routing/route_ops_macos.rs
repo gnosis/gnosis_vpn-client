@@ -56,7 +56,7 @@ impl RouteOps for DarwinRouteOps {
         Ok(())
     }
 
-    async fn get_route_via_device(&self, _dest: Ipv4Addr, device: &str) -> Result<Option<WanRoute>, Error> {
+    async fn default_route_via(&self, device: &str) -> Result<Option<WanRoute>, Error> {
         // Use netstat rather than `route get -ifscope` because the VPN split routes
         // (0/1, 128/1) shadow the scoped FIB lookup for public destinations while
         // the tunnel is up, causing the command to error and falsely appear as if
@@ -81,7 +81,7 @@ impl RouteOps for DarwinRouteOps {
         }))
     }
 
-    async fn get_wan_route_for(&self, _dest: Ipv4Addr, exclude_iface: &str) -> Result<Option<WanRoute>, Error> {
+    async fn wan_default_route(&self, exclude_iface: &str) -> Result<Option<WanRoute>, Error> {
         let output = Command::new("netstat")
             .arg("-rn")
             .arg("-f")
@@ -106,7 +106,7 @@ impl RouteOps for DarwinRouteOps {
 
 /// Parses `netstat -rn -f inet` output, returning the gateway for entries whose `netif` matches `device`.
 /// Returns `Some(gateway)` when the device has a default route, `None` when it does not.
-/// Used by `get_route_via_device` to check whether the captured WAN device is still viable.
+/// Used by `default_route_via` to check whether the captured WAN device is still viable.
 fn parse_netstat_default_for_device(output: &str, device: &str) -> Option<Option<String>> {
     for line in output.lines() {
         let tokens: Vec<&str> = line.split_whitespace().collect();
@@ -119,7 +119,7 @@ fn parse_netstat_default_for_device(output: &str, device: &str) -> Option<Option
         // Do NOT filter out 'I'-scoped routes here. When a higher-priority interface
         // is added (e.g. cable while WiFi VPN is up), macOS demotes the original
         // interface's default route to interface-scoped ('I' flag) but the interface
-        // is still connected and its bypass routes remain valid — we should not reconnect.
+        // is still connected and its routes remain valid — we should not reconnect.
         let gateway = if gateway.starts_with("link#") {
             None
         } else {
@@ -131,7 +131,7 @@ fn parse_netstat_default_for_device(output: &str, device: &str) -> Option<Option
 }
 
 /// Parses `netstat -rn -f inet` output, returning device and gateway of the WAN default route,
-/// skipping entries whose `netif` matches `exclude_iface`. Used by `get_wan_route_for` to skip the VPN tunnel interface.
+/// skipping entries whose `netif` matches `exclude_iface`. Used by `wan_default_route` to skip the VPN tunnel interface.
 fn parse_netstat_default_excluding(output: &str, exclude_iface: &str) -> Result<(String, Option<String>), Error> {
     for line in output.lines() {
         let tokens: Vec<&str> = line.split_whitespace().collect();

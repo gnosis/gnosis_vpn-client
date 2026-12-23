@@ -7,7 +7,9 @@
 
 #[cfg(target_os = "macos")]
 use std::collections::HashSet;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::IpAddr;
+#[cfg(target_os = "macos")]
+use std::net::Ipv4Addr;
 use std::os::fd::OwnedFd;
 use std::time::Duration;
 #[cfg(target_os = "macos")]
@@ -32,8 +34,6 @@ pub enum Msg {
         interface_address: String,
         mtu: u32,
         dns: Option<String>,
-        /// Real WAN-bound destination the router picks and re-checks the WAN route with.
-        blokli_ip: Ipv4Addr,
         /// Peers, Blokli and the WAN DNS servers, routed via the WAN.
         #[cfg(target_os = "macos")]
         worker_remotes: Vec<Ipv4Addr>,
@@ -172,7 +172,6 @@ impl Actor {
                 interface_address,
                 mtu,
                 dns,
-                blokli_ip,
                 #[cfg(target_os = "macos")]
                 worker_remotes,
                 reply,
@@ -181,7 +180,7 @@ impl Actor {
                 {
                     self.setup_remotes = worker_remotes;
                 }
-                let result = self.setup_routing(interface_address, mtu, dns, blokli_ip).await;
+                let result = self.setup_routing(interface_address, mtu, dns).await;
                 let _ = reply.send(result);
             }
             Msg::TeardownRouting { reply } => {
@@ -286,7 +285,6 @@ impl Actor {
         interface_address: String,
         mtu: u32,
         dns: Option<String>,
-        blokli_ip: Ipv4Addr,
     ) -> Result<(String, OwnedFd), String> {
         let request = SetupRequest {
             interface_address,
@@ -306,9 +304,9 @@ impl Actor {
             dns,
         } = request.clone();
         #[cfg(target_os = "linux")]
-        let built = routing::static_router(interface_address, mtu, dns, blokli_ip);
+        let built = routing::static_router(interface_address, mtu, dns);
         #[cfg(target_os = "macos")]
-        let built = routing::static_router(interface_address, mtu, dns, self.setup_remotes.clone(), blokli_ip);
+        let built = routing::static_router(interface_address, mtu, dns, self.setup_remotes.clone());
         let mut router = match built {
             Ok(router) => router,
             Err(error) => {

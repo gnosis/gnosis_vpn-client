@@ -319,7 +319,7 @@ impl WorkerParams {
         self.cow_api_url.clone()
     }
 
-    /// The address edgli's clients are built with; root routes it via the WAN.
+    /// The address edgli's clients are built with; root routes it via the WAN on macOS.
     pub fn blokli_ip(&self) -> Ipv4Addr {
         self.blokli_ip
     }
