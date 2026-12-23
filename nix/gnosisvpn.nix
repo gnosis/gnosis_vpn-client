@@ -28,8 +28,8 @@ let
       "sha256-HTBWQn5pTPjlkEWg7njQzDv0Sa3T6HajyJKg0PnKt5c=";
     "git+https://github.com/hoprnet/blokli-client?rev=f0c01ecd16b9178b67a628b5b293a0bc6101ab6a#f0c01ecd16b9178b67a628b5b293a0bc6101ab6a" =
       "sha256-Wyy6m0uVRvIW7JEclUD3IvX/GB6/3MbyHQ/mIPw57UE=";
-    "git+https://github.com/hoprnet/edge-client.git?branch=feature/core-1581-let-embedders-bind-every-node-socket-to-main#ddf54aa841bd690347e15b36db1ce2834fc248df" =
-      "sha256-+7oZyGAo8C8eLRKTHe49Dzzc5PcOd6NWsaxE35AMrvM=";
+    "git+https://github.com/hoprnet/edge-client.git?branch=feature/core-1581-let-embedders-bind-every-node-socket-to-main#e28a1fcb213a2c0127c305ded349cb04f0f91d50" =
+      "sha256-42ob6rk4WicBIr7JSVBAb7OPKFO8otStvvEJuSfWH40=";
     "git+https://github.com/hoprnet/hopr-impls?rev=9dbb2f2324d0a52ec973f4611bc945df834639f2#9dbb2f2324d0a52ec973f4611bc945df834639f2" =
       "sha256-/mrPw3pLbI4rkNhCIMPwXSTxDlsZGFlYDfIFizKVhTA=";
     "git+https://github.com/hoprnet/hopr-strategy?rev=7be2db515ad2ee8121552bba021fd43c07015b70#7be2db515ad2ee8121552bba021fd43c07015b70" =

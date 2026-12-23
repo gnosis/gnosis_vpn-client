@@ -3639,7 +3639,7 @@ dependencies = [
 [[package]]
 name = "edgli"
 version = "6.0.0"
-source = "git+https://github.com/hoprnet/edge-client.git?branch=feature%2Fcore-1581-let-embedders-bind-every-node-socket-to-main#ddf54aa841bd690347e15b36db1ce2834fc248df"
+source = "git+https://github.com/hoprnet/edge-client.git?branch=feature%2Fcore-1581-let-embedders-bind-every-node-socket-to-main#e28a1fcb213a2c0127c305ded349cb04f0f91d50"
 dependencies = [
  "anyhow",
  "async-signal",
