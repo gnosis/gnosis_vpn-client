@@ -32,7 +32,7 @@ const SOLICITED_NODE_MULTICAST: Ipv6Network =
 ///
 /// Applies a default-drop policy via a named PF anchor (`gnosis_vpn_ks`).
 /// All traffic is blocked unless it matches loopback, DHCP, NDP, the
-/// WireGuard tunnel interface, or an explicitly listed IP.
+/// WireGuard tunnel interface, or the worker's group.
 pub struct Firewall {
     pf: pfctl::PfCtl,
     // Saved so reset_policy can restore PF to its original state.

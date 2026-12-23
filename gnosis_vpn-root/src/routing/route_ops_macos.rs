@@ -180,10 +180,10 @@ mod tests {
 
     #[test]
     fn route_add_args_with_gateway() {
-        let args = route_add_args("35.213.7.172", Some("192.168.88.1"), "en0");
+        let args = route_add_args("192.168.0.0/16", Some("192.168.88.1"), "en0");
         assert_eq!(
             args,
-            vec!["-n", "add", "-inet", "35.213.7.172", "192.168.88.1", "-ifp", "en0"]
+            vec!["-n", "add", "-inet", "192.168.0.0/16", "192.168.88.1", "-ifp", "en0"]
         );
     }
 

@@ -375,7 +375,7 @@ mod tests {
             interface_name: Some("utun8".to_string()),
             dns_mechanism_applied: Some(dns::Mechanism::Scutil),
             blackholes_added: true,
-            bypass_routes: vec![("35.213.7.172".to_string(), "en0".to_string())],
+            bypass_routes: vec![("192.168.0.0/16".to_string(), "en0".to_string())],
             worker_routing: true,
             killswitch_active: true,
             pf_was_enabled: Some(PfWasEnabled(false)),

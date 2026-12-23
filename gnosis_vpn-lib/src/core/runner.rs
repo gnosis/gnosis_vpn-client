@@ -34,7 +34,7 @@ use gnosis_vpn_ipc::StartupIssueKind;
 
 use super::{buy_orders, startup_issue};
 
-/// Announced peers only feed killswitch exemptions, which tolerate a slow refresh.
+/// Announced peers only feed destination geo and the traffic view, which tolerate a slow refresh.
 const ANNOUNCED_PEERS_INTERVAL: Duration = Duration::from_secs(90);
 /// Announced hostnames looked up at the same time.
 const PEER_HOST_RESOLVE_CONCURRENCY: usize = 16;
