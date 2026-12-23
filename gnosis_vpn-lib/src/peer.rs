@@ -9,7 +9,7 @@ use crate::connection::destination::Address;
 pub struct Peer {
     pub address: Address,
     pub ipv4_addrs: Vec<Ipv4Addr>,
-    /// Announced as `/dns4/` or `/dns/`; core resolves them into bypass addresses.
+    /// Announced as `/dns4/` or `/dns/`; core resolves them for geo and the traffic view.
     pub hosts: BTreeSet<String>,
 }
 

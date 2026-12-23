@@ -6,8 +6,6 @@ use thiserror::Error;
 
 use gnosis_vpn_lib::shell_command_ext::{self, Logs};
 
-#[cfg(target_os = "macos")]
-use std::net::Ipv4Addr;
 use std::os::fd::BorrowedFd;
 
 pub(crate) mod dns;
@@ -98,15 +96,4 @@ pub trait Routing {
 
     /// The WAN interface captured at setup; `None` before setup or after teardown.
     fn wan_device(&self) -> Option<String>;
-
-    /// Add a /32 bypass route for a dynamically-discovered peer IP.
-    /// Called by the routing actor during periodic allowlist refresh.
-    /// Should be a no-op (return Ok) if routing is not yet set up.
-    #[cfg(target_os = "macos")]
-    async fn add_peer_bypass_route(&mut self, ip: Ipv4Addr) -> Result<(), Error>;
-
-    /// Remove the /32 bypass route for a peer IP that is no longer alive.
-    /// Should be a no-op (return Ok) if routing is not yet set up.
-    #[cfg(target_os = "macos")]
-    async fn remove_peer_bypass_route(&mut self, ip: Ipv4Addr) -> Result<(), Error>;
 }

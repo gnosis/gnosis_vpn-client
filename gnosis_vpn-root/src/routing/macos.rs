@@ -1,17 +1,16 @@
 //! macOS routing implementation for split-tunnel VPN behavior.
 //!
 //! Provides a [`StaticRouter`] that:
-//! 1. Adds bypass routes for peer IPs and RFC1918 networks BEFORE creating the TUN
-//!    (avoids a race for both HOPR traffic and LAN access)
+//! 1. Adds a WAN default scoped to the WAN interface, which the worker's bound sockets route by,
+//!    and RFC1918 routes via the WAN, BEFORE creating the TUN
 //! 2. Creates a `utun` device and assigns its address + MTU (replaces `wg-quick up`)
 //! 3. Adds VPN split routes (`0.0.0.0/1`, `128.0.0.0/1`) and VPN subnet (`10.128.0.0/9`)
 //!    via the resolved utun interface, then blackholes IPv6 and pushes DNS
 //! 4. On teardown: removes VPN routes + IPv6 blackhole, restores DNS, closes the
-//!    TUN fd, removes bypass routes
+//!    TUN fd, removes the WAN routes
 //!
 //! ## Route Precedence
-//! Route specificity handles all traffic without extra routing tables:
-//! `/32` (peer) > `/12`–`/16` (RFC1918) > `/9` (VPN subnet) > `/8` (RFC1918) > `/1` (VPN default) > `/0` (WAN)
+//! Unbound sockets follow specificity: `/12`–`/16` (RFC1918) > `/9` (VPN subnet) > `/8` (RFC1918) > `/1` (VPN default) > `/0` (WAN)
 
 use async_trait::async_trait;
 use tokio::process::Command;
@@ -19,7 +18,6 @@ use tokio::process::Command;
 use gnosis_vpn_lib::shell_command_ext::{Logs, ShellCommandExt};
 use gnosis_vpn_lib::wireguard;
 
-use std::net::Ipv4Addr;
 use std::os::fd::{AsFd, BorrowedFd};
 
 use super::route_ops::{RouteOps, WanRoute};
@@ -31,18 +29,12 @@ use super::{Error, RFC1918_BYPASS_NETS, Routing, VPN_TUNNEL_SUBNET, dns, ipv6_bl
 const VPN_SPLIT_ROUTES: &[(&str, u8)] = &[("0.0.0.0", 1), ("128.0.0.0", 1)];
 
 /// Builds a static macOS router.
-pub fn static_router(
-    interface_address: String,
-    mtu: u32,
-    dns: Option<String>,
-    peer_ips: Vec<Ipv4Addr>,
-) -> Result<impl Routing, Error> {
+pub fn static_router(interface_address: String, mtu: u32, dns: Option<String>) -> Result<impl Routing, Error> {
     Ok(StaticRouter {
         interface_address,
         mtu,
         dns,
         dns_mechanism: None,
-        peer_ips,
         route_ops: DarwinRouteOps,
         active_bypass_routes: Vec::new(),
         blackholes_added: false,
@@ -56,7 +48,7 @@ pub fn static_router(
 /// macOS static router using route operations via the `route` command.
 ///
 /// All routing is owned explicitly by this struct via `RouteOps`:
-/// - bypass routes (peer IPs + RFC1918) via WAN — added before the TUN is created
+/// - the scoped WAN default and RFC1918 routes via WAN — added before the TUN is created
 /// - VPN split routes (`0.0.0.0/1`, `128.0.0.0/1`) + VPN subnet via utun — static after setup
 struct StaticRouter {
     /// The tunnel interface address (e.g. `10.128.0.5/32`) assigned to the utun.
@@ -67,7 +59,6 @@ struct StaticRouter {
     dns: Option<String>,
     /// Resolver mechanism that took effect at setup; teardown reverses exactly this one.
     dns_mechanism: Option<dns::Mechanism>,
-    peer_ips: Vec<Ipv4Addr>,
     route_ops: DarwinRouteOps,
     /// Bypass routes currently installed: (dest_cidr, wan_device).
     active_bypass_routes: Vec<(String, String)>,
@@ -187,8 +178,8 @@ impl Routing for StaticRouter {
     /// Phase 0 (before anything awaits): install the IPv6 blackhole for leak
     /// protection while the tunnel is IPv4-only
     ///
-    /// Phase 1 (before the TUN): add bypass routes via WAN
-    ///   - Peer IP /32 routes (hard-fail: rollback all on error)
+    /// Phase 1 (before the TUN): add routes via WAN
+    ///   - the scoped WAN default (hard-fail)
     ///   - RFC1918 bypass routes (soft-fail: warn and continue)
     ///
     /// Phase 2: create the utun and assign its address + MTU
@@ -218,25 +209,15 @@ impl Routing for StaticRouter {
             .ok_or(Error::NoInterface)?;
         let device = wan_route.device.clone();
         let gateway = wan_route.gateway.clone();
-        tracing::debug!(device = %device, gateway = ?gateway, src_ip = ?wan_route.src_ip, "WAN interface for bypass routes");
+        tracing::debug!(device = %device, gateway = ?gateway, src_ip = ?wan_route.src_ip, "WAN interface");
 
+        // Phase 1: WAN routes before the TUN, so the worker's bound sockets never lose theirs.
         if let Err(e) = self.add_scoped_wan_default(gateway.as_deref(), &device).await {
             self.remove_scoped_wan_default().await;
             self.persist_teardown_state();
             return Err(e);
         }
 
-        // Phase 1: bypass routes before the TUN (avoids race with HOPR p2p connections)
-        for ip in self.peer_ips.clone() {
-            let dest = ip.to_string();
-            let _ = self.route_ops.route_del(&dest, &device).await;
-            if let Err(e) = self.route_ops.route_add(&dest, gateway.as_deref(), &device).await {
-                self.rollback_wan_routes().await;
-                return Err(e);
-            }
-            self.active_bypass_routes.push((dest, device.clone()));
-            self.persist_teardown_state();
-        }
         for (net, prefix) in RFC1918_BYPASS_NETS {
             let cidr = format!("{}/{}", net, prefix);
             let _ = self.route_ops.route_del(&cidr, &device).await;
@@ -360,31 +341,5 @@ impl Routing for StaticRouter {
             None => Ok(true),
             Some(r) => Ok(r.src_ip != snapshot.src_ip || r.gateway != snapshot.gateway),
         }
-    }
-
-    async fn add_peer_bypass_route(&mut self, ip: Ipv4Addr) -> Result<(), Error> {
-        let Some(ref wan) = self.wan_info else {
-            return Ok(());
-        };
-        let device = wan.device.clone();
-        let gateway = wan.gateway.clone();
-        let dest = ip.to_string();
-        let _ = self.route_ops.route_del(&dest, &device).await;
-        self.route_ops.route_add(&dest, gateway.as_deref(), &device).await?;
-        self.active_bypass_routes.push((dest, device));
-        self.persist_teardown_state();
-        Ok(())
-    }
-
-    async fn remove_peer_bypass_route(&mut self, ip: Ipv4Addr) -> Result<(), Error> {
-        let Some(ref wan) = self.wan_info else {
-            return Ok(());
-        };
-        let dest = ip.to_string();
-        let device = wan.device.clone();
-        self.route_ops.route_del(&dest, &device).await?;
-        self.active_bypass_routes.retain(|(d, _)| d != &dest);
-        self.persist_teardown_state();
-        Ok(())
     }
 }

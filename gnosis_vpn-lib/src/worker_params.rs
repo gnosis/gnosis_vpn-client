@@ -320,11 +320,6 @@ impl WorkerParams {
         self.cow_api_url.clone()
     }
 
-    /// The address edgli's clients are built with; root routes it via the WAN on macOS.
-    pub fn blokli_ip(&self) -> Ipv4Addr {
-        self.blokli_ip
-    }
-
     pub fn spawned_armed(&self) -> bool {
         self.spawned_armed
     }
@@ -514,7 +509,6 @@ mod tests {
         let params = params(url("https://blokli.example.com/"));
 
         assert!(params.spawned_armed());
-        assert_eq!(params.blokli_ip(), BLOKLI_IP);
     }
 
     /// An IP literal host resolves without DNS, so these run offline.

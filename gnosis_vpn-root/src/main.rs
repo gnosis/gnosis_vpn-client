@@ -15,8 +15,6 @@ use tokio_util::sync::CancellationToken;
 use std::collections::HashMap;
 use std::fs::File;
 use std::future::Future;
-#[cfg(target_os = "macos")]
-use std::net::{IpAddr, Ipv4Addr};
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
@@ -1611,19 +1609,8 @@ impl DaemonState {
                 interface_address,
                 mtu,
                 dns,
-                #[cfg(target_os = "macos")]
-                peer_ips,
             } => {
-                let res = match self
-                    .setup_static_routing(
-                        interface_address,
-                        mtu,
-                        dns,
-                        #[cfg(target_os = "macos")]
-                        peer_ips,
-                    )
-                    .await
-                {
+                let res = match self.setup_static_routing(interface_address, mtu, dns).await {
                     Ok((interface, tun_fd)) => match self.worker_child {
                         // Pass the fd out-of-band first; the worker recv_fd's it only
                         // after seeing TunnelReady below (a simple happens-before).
@@ -1700,11 +1687,6 @@ impl DaemonState {
             }
             RequestToRoot::UpdatePeerIps { peer_ips } => {
                 self.traffic.update_hopr_peers(&peer_ips);
-                #[cfg(target_os = "macos")]
-                let _ = self
-                    .routing_actor_sender
-                    .send(routing_actor::Msg::UpdatePeerIps { peer_ips })
-                    .await;
                 Ok(())
             }
         }
@@ -2192,20 +2174,7 @@ impl DaemonState {
         interface_address: String,
         mtu: u32,
         dns: Option<String>,
-        #[cfg(target_os = "macos")] peer_ips: Vec<Ipv4Addr>,
     ) -> Result<(String, OwnedFd), String> {
-        // macOS still routes the worker's WAN destinations by address; Linux routes it by its mark.
-        #[cfg(target_os = "macos")]
-        let worker_remotes = {
-            let wan_dns_v4 = self.wan.servers.iter().filter_map(|ip| match ip {
-                IpAddr::V4(v4) => Some(*v4),
-                IpAddr::V6(_) => None,
-            });
-            let mut remotes: Vec<Ipv4Addr> = peer_ips.into_iter().chain(wan_dns_v4).collect();
-            remotes.sort();
-            remotes.dedup();
-            remotes
-        };
         let (reply_tx, reply_rx) = oneshot::channel();
         let _ = self
             .routing_actor_sender
@@ -2213,8 +2182,6 @@ impl DaemonState {
                 interface_address,
                 mtu,
                 dns,
-                #[cfg(target_os = "macos")]
-                worker_remotes,
                 reply: reply_tx,
             })
             .await;

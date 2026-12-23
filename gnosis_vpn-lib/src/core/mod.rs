@@ -462,7 +462,7 @@ impl Core {
         self.config.destinations.refresh_geo(&announced_ipv4, &self.geoip);
     }
 
-    /// Every announced peer address, for traffic accounting and the macOS bypass routes.
+    /// Every announced peer address, for the traffic view.
     fn peer_ips(&self) -> Vec<net::Ipv4Addr> {
         let Some(peers) = &self.announced_peers else {
             return Vec::new();
@@ -1603,12 +1603,6 @@ impl Core {
                         interface_address,
                         mtu,
                         dns,
-                        #[cfg(target_os = "macos")]
-                        peer_ips: self
-                            .peer_ips()
-                            .into_iter()
-                            .chain([self.worker_params.blokli_ip()])
-                            .collect(),
                     };
                     let _ = self.outgoing_sender.send(CoreToWorker::RequestToRoot(request)).await;
                 }

@@ -3,16 +3,10 @@
 //! Serialises all routing and firewall mutations through a single message queue so that
 //! setup, teardown, and policy changes cannot interleave.
 //!
-//! The killswitch passes the worker by identity; macOS still routes its WAN destinations by `/32`.
+//! The killswitch passes the worker by identity, and its routing follows the same identity.
 
-#[cfg(target_os = "macos")]
-use std::collections::HashSet;
-#[cfg(target_os = "macos")]
-use std::net::Ipv4Addr;
 use std::os::fd::OwnedFd;
 use std::time::Duration;
-#[cfg(target_os = "macos")]
-use std::time::Instant;
 
 use gnosis_vpn_lib::killswitch::{self, Firewall, PfWasEnabled, TunnelAccess};
 use gnosis_vpn_lib::shell_command_ext::Logs;
@@ -34,9 +28,6 @@ pub enum Msg {
         interface_address: String,
         mtu: u32,
         dns: Option<String>,
-        /// Peers, Blokli and the WAN DNS servers, routed via the WAN.
-        #[cfg(target_os = "macos")]
-        worker_remotes: Vec<Ipv4Addr>,
         reply: oneshot::Sender<Result<Tunnel, String>>,
     },
     TeardownRouting {
@@ -50,12 +41,6 @@ pub enum Msg {
     DisableKillswitch,
     WorkerStarted,
     WorkerExited,
-    /// Fire-and-forget: update the peer bypass routes from a snapshot of announced peer IPv4 addresses.
-    /// The actor applies hysteresis and diffs against its current active set.
-    #[cfg(target_os = "macos")]
-    UpdatePeerIps {
-        peer_ips: Vec<Ipv4Addr>,
-    },
     /// Tear down routing and stop; the firewall stays up when root keeps the block.
     Stop {
         firewall: ExitFirewall,
@@ -92,9 +77,6 @@ pub enum SessionAction {
     Reconnect,
 }
 
-#[cfg(target_os = "macos")]
-const PEER_IP_HYSTERESIS_SECS: u64 = 300;
-
 struct AppliedPolicy {
     tunnel: TunnelAccess,
     lan_lockdown: bool,
@@ -110,16 +92,6 @@ struct Actor {
     /// The only gid the killswitch lets out.
     #[cfg(target_os = "macos")]
     worker_gid: u32,
-    /// The worker's WAN destinations of the live router's setup.
-    #[cfg(target_os = "macos")]
-    setup_remotes: Vec<Ipv4Addr>,
-    /// Timestamp of the last `update_peer_ips` observation per IP.
-    /// An IP keeps its route for `PEER_IP_HYSTERESIS_SECS` after last observation.
-    #[cfg(target_os = "macos")]
-    peer_ip_last_seen: std::collections::HashMap<Ipv4Addr, Instant>,
-    /// Peers discovered after the setup, with a bypass route; reset to empty on routing teardown.
-    #[cfg(target_os = "macos")]
-    active_bypass: HashSet<Ipv4Addr>,
     /// Resolved WireGuard interface name (e.g. "utun8" on macOS, "wg0_gnosisvpn" on Linux).
     /// Populated after a successful routing setup; cleared on teardown.
     wg_interface_name: Option<String>,
@@ -158,12 +130,6 @@ impl Actor {
             applied_policy: None,
             #[cfg(target_os = "macos")]
             worker_gid,
-            #[cfg(target_os = "macos")]
-            setup_remotes: Vec::new(),
-            #[cfg(target_os = "macos")]
-            peer_ip_last_seen: std::collections::HashMap::new(),
-            #[cfg(target_os = "macos")]
-            active_bypass: HashSet::new(),
             wg_interface_name: None,
             last_setup: None,
             worker_running: false,
@@ -180,14 +146,8 @@ impl Actor {
                 interface_address,
                 mtu,
                 dns,
-                #[cfg(target_os = "macos")]
-                worker_remotes,
                 reply,
             } => {
-                #[cfg(target_os = "macos")]
-                {
-                    self.setup_remotes = worker_remotes;
-                }
                 let result = self.setup_routing(interface_address, mtu, dns).await;
                 let _ = reply.send(result);
             }
@@ -213,8 +173,6 @@ impl Actor {
             }
             Msg::WorkerStarted => self.worker_running = true,
             Msg::WorkerExited => self.worker_running = false,
-            #[cfg(target_os = "macos")]
-            Msg::UpdatePeerIps { peer_ips } => self.update_peer_ips(peer_ips).await,
             // `run` intercepts it.
             Msg::Stop { .. } => {}
         }
@@ -311,10 +269,7 @@ impl Actor {
             mtu,
             dns,
         } = request.clone();
-        #[cfg(target_os = "linux")]
         let built = routing::static_router(interface_address, mtu, dns);
-        #[cfg(target_os = "macos")]
-        let built = routing::static_router(interface_address, mtu, dns, self.setup_remotes.clone());
         let mut router = match built {
             Ok(router) => router,
             Err(error) => {
@@ -393,68 +348,12 @@ impl Actor {
     }
 
     async fn teardown_routing(&mut self) {
-        #[cfg(target_os = "macos")]
-        self.remove_dynamic_bypass_routes().await;
         if let Some(ref mut router) = self.router {
             router.teardown(Logs::Print).await;
         }
         self.router = None;
         self.wg_interface_name = None;
         self.last_setup = None;
-    }
-
-    #[cfg(target_os = "macos")]
-    async fn remove_dynamic_bypass_routes(&mut self) {
-        if let Some(ref mut router) = self.router {
-            for ip in self.active_bypass.drain().collect::<Vec<_>>() {
-                if let Err(e) = router.remove_peer_bypass_route(ip).await {
-                    tracing::warn!(error = %e, peer_ip = %ip, "failed to remove dynamic bypass route on teardown");
-                }
-            }
-        }
-        self.peer_ip_last_seen.clear();
-        self.active_bypass.clear();
-    }
-
-    #[cfg(target_os = "macos")]
-    async fn update_peer_ips(&mut self, peer_ips: Vec<Ipv4Addr>) {
-        let now = Instant::now();
-        for ip in &peer_ips {
-            self.peer_ip_last_seen.insert(*ip, now);
-        }
-        self.peer_ip_last_seen
-            .retain(|_, t| now.duration_since(*t) < Duration::from_secs(PEER_IP_HYSTERESIS_SECS));
-
-        let alive: HashSet<Ipv4Addr> = self.peer_ip_last_seen.keys().copied().collect();
-
-        if alive == self.active_bypass {
-            return;
-        }
-
-        let mut reconciled = self.active_bypass.clone();
-        if let Some(ref mut router) = self.router {
-            for ip in alive.difference(&self.active_bypass) {
-                match router.add_peer_bypass_route(*ip).await {
-                    Ok(()) => {
-                        reconciled.insert(*ip);
-                    }
-                    Err(error) => {
-                        tracing::warn!(%error, peer_ip = %ip, "failed to add dynamic peer bypass route");
-                    }
-                }
-            }
-            for ip in self.active_bypass.difference(&alive) {
-                match router.remove_peer_bypass_route(*ip).await {
-                    Ok(()) => {
-                        reconciled.remove(ip);
-                    }
-                    Err(error) => {
-                        tracing::warn!(%error, peer_ip = %ip, "failed to remove dynamic peer bypass route");
-                    }
-                }
-            }
-        }
-        self.active_bypass = reconciled;
     }
 
     fn apply_policy(&mut self, tunnel: TunnelAccess, lan_lockdown: bool) -> Result<(), String> {

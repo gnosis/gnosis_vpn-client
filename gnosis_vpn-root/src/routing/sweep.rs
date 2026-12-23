@@ -8,8 +8,8 @@
 //! Several other side effects are NOT tied to the interface and survive: the IPv6
 //! blackhole routes, the DNS diversion
 //! (resolvectl/resolvconf on Linux, the `State:/Network/Service/<utunN>/DNS` scutil
-//! key on macOS), the WAN-scoped bypass routes (peer `/32` + RFC1918, pinned to the
-//! physical device), and the killswitch firewall lockdown. Tunnel setup records the
+//! key on macOS), the RFC1918 bypass routes and the worker's WAN route (both pinned
+//! to the physical device), and the killswitch firewall lockdown. Tunnel setup records the
 //! interface, DNS mechanism, blackhole status, and bypass routes in a small state
 //! file which clean teardown deletes; if the file is still present at the next
 //! daemon start, the recorded side effects are removed best-effort. The killswitch
@@ -39,10 +39,7 @@ pub struct TeardownState {
     /// Whether the IPv6 blackhole routes were added.
     #[serde(default)]
     pub blackholes_added: bool,
-    /// WAN-scoped bypass routes installed at setup and as peers are discovered:
-    /// `(dest_cidr, wan_device)`. Pinned to the physical device, so unlike TUN
-    /// routes they survive an unclean exit and must be removed explicitly. Defaults
-    /// to empty when reading a state file written before this field existed.
+    /// RFC1918 routes via the WAN installed at setup: `(dest_cidr, wan_device)`; unlike TUN routes they survive an unclean exit.
     #[serde(default)]
     pub bypass_routes: Vec<(String, String)>,
     /// The WAN device of the worker's own route: Linux's fwmark table, macOS's scoped default.
@@ -343,7 +340,7 @@ fn write_owner_only(path: &std::path::Path, payload: &[u8]) -> std::io::Result<(
     // upgrade) matters - and there the page cache is intact without an fsync. The
     // temp-file + rename below is what guarantees a reader sees old-or-new, never a
     // torn file. Skipping the fsyncs keeps this off the async routing-actor thread's
-    // critical path (it runs once per bypass route at setup and per reconciliation).
+    // critical path (it runs once per route at setup).
     std::fs::rename(&temporary, path)?;
     Ok(())
 }

@@ -879,12 +879,7 @@ fn wire_count(count: usize) -> u32 {
     u32::try_from(count).unwrap_or(u32::MAX)
 }
 
-/// Extract the peer's IPv4 addresses that may carry a WAN bypass route.
-///
-/// Walks each multiaddr from right to left (via `pop`), collecting
-/// `Protocol::Ip4` components, and keeps only globally routable unicast addresses
-/// (see [`is_bypass_routable`]). The result is deduplicated and sorted
-/// via `BTreeSet`, then returned as a `Vec`.
+/// The peer's public IPv4 addresses, deduplicated and sorted.
 fn extract_ipv4_addrs(multiaddrs: &[multiaddr::Multiaddr]) -> Vec<Ipv4Addr> {
     multiaddrs
         .iter()
@@ -898,7 +893,7 @@ fn extract_ipv4_addrs(multiaddrs: &[multiaddr::Multiaddr]) -> Vec<Ipv4Addr> {
             }
             found
         })
-        .filter(|ipv4| is_bypass_routable(*ipv4))
+        .filter(|ipv4| is_public_unicast(*ipv4))
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect()
@@ -916,15 +911,10 @@ fn extract_dns_hosts(multiaddrs: &[multiaddr::Multiaddr]) -> BTreeSet<String> {
         .collect()
 }
 
-/// The announced host's addresses that may carry a WAN bypass route; none when the lookup fails.
+/// The announced host's public addresses; none when the lookup fails.
 pub(crate) async fn resolve_peer_host(resolver: &WanResolver, host: &str) -> Option<Vec<Ipv4Addr>> {
     match resolver.ipv4(host, PEER_HOST_RESOLVE_TIMEOUT).await {
-        Ok(ipv4_addrs) => Some(
-            ipv4_addrs
-                .into_iter()
-                .filter(|ipv4| is_bypass_routable(*ipv4))
-                .collect(),
-        ),
+        Ok(ipv4_addrs) => Some(ipv4_addrs.into_iter().filter(|ipv4| is_public_unicast(*ipv4)).collect()),
         Err(error) => {
             tracing::warn!(%host, %error, "announced peer host not resolvable");
             None
@@ -932,8 +922,8 @@ pub(crate) async fn resolve_peer_host(resolver: &WanResolver, host: &str) -> Opt
     }
 }
 
-/// Every kept address becomes a WAN host route, e.g. an announced `127.0.0.1` would break loopback.
-fn is_bypass_routable(ipv4: Ipv4Addr) -> bool {
+/// Only a public address places a peer for geo; an announced LAN or loopback address would mark local traffic as HOPR.
+fn is_public_unicast(ipv4: Ipv4Addr) -> bool {
     let octets = ipv4.octets();
     let is_shared = octets[0] == 100 && (64..=127).contains(&octets[1]); // 100.64.0.0/10, CGNAT
     let is_benchmarking = octets[0] == 198 && (18..=19).contains(&octets[1]); // 198.18.0.0/15

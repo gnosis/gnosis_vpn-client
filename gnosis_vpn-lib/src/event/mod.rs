@@ -112,16 +112,13 @@ pub enum RequestToRoot {
         interface_address: String,
         mtu: u32,
         dns: Option<String>,
-        /// Peers and Blokli, routed via the WAN until macOS can route the worker by identity.
-        #[cfg(target_os = "macos")]
-        peer_ips: Vec<Ipv4Addr>,
     },
     TearDownWg,
     Ping {
         request_id: u64,
         options: ping::Options,
     },
-    /// Fire-and-forget: refresh the peer IPs for traffic accounting and the macOS bypass routes.
+    /// Fire-and-forget: refresh the peer IPs that mark HOPR traffic in the traffic view.
     UpdatePeerIps {
         peer_ips: Vec<Ipv4Addr>,
     },
@@ -191,8 +188,6 @@ mod tests {
             interface_address: "10.128.0.5/9".to_string(),
             mtu: 1420,
             dns: Some("1.1.1.1,8.8.8.8".to_string()),
-            #[cfg(target_os = "macos")]
-            peer_ips: vec![Ipv4Addr::new(192, 0, 2, 1), Ipv4Addr::new(198, 51, 100, 42)],
         };
         let json = serde_json::to_string(&request).expect("serialize");
         let decoded: RequestToRoot = serde_json::from_str(&json).expect("deserialize");
@@ -202,18 +197,11 @@ mod tests {
                 interface_address,
                 mtu,
                 dns,
-                #[cfg(target_os = "macos")]
-                peer_ips,
             } => {
                 assert_eq!(request_id, 7);
                 assert_eq!(interface_address, "10.128.0.5/9");
                 assert_eq!(mtu, 1420);
                 assert_eq!(dns.as_deref(), Some("1.1.1.1,8.8.8.8"));
-                #[cfg(target_os = "macos")]
-                assert_eq!(
-                    peer_ips,
-                    vec![Ipv4Addr::new(192, 0, 2, 1), Ipv4Addr::new(198, 51, 100, 42)]
-                );
             }
             other => panic!("expected SetupTunnel, got {other:?}"),
         }
