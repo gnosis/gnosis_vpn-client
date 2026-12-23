@@ -169,7 +169,11 @@ pub(crate) enum Results {
     /// The SURB ramp ticker fired; Core nudges the active session's setpoint toward its target.
     SurbRampTick,
     OtherVpns {
-        res: Result<Vec<String>, foreign_vpn::Error>,
+        res: Result<Vec<foreign_vpn::ForeignTunnel>, foreign_vpn::Error>,
+    },
+    #[cfg(target_os = "macos")]
+    TailnetServers {
+        servers: Vec<std::net::IpAddr>,
     },
     RetryReactor,
     /// The backoff delay after a failed connect elapsed; Core reconnects in place.
@@ -523,6 +527,17 @@ pub(crate) async fn surb_ramp_loop(ramp: connection::options::SurbRampOptions, s
         if sender.send(Results::SurbRampTick).await.is_err() {
             break;
         }
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) async fn tailnet_servers_loop(resolver: crate::wan_resolver::WanResolver, sender: mpsc::Sender<Results>) {
+    loop {
+        let servers = crate::tailnet::control::servers(&resolver).await;
+        if sender.send(Results::TailnetServers { servers }).await.is_err() {
+            break;
+        }
+        time::sleep(crate::tailnet::control::READ_INTERVAL).await;
     }
 }
 
@@ -1146,9 +1161,14 @@ impl Display for Results {
             ),
             Results::SurbRampTick => write!(f, "SurbRampTick"),
             Results::OtherVpns { res } => match res {
-                Ok(interfaces) => write!(f, "OtherVpns: {}", interfaces.join(", ")),
+                Ok(tunnels) => {
+                    let names: Vec<&str> = tunnels.iter().map(|tunnel| tunnel.name.as_str()).collect();
+                    write!(f, "OtherVpns: {}", names.join(", "))
+                }
                 Err(error) => write!(f, "OtherVpns: check failed: {error}"),
             },
+            #[cfg(target_os = "macos")]
+            Results::TailnetServers { servers } => write!(f, "TailnetServers: {}", servers.len()),
             Results::CachedSafeChecked { chain_safe } => match chain_safe {
                 Some(_) => write!(f, "CachedSafeChecked: Safe found"),
                 None => write!(f, "CachedSafeChecked: No safe found"),

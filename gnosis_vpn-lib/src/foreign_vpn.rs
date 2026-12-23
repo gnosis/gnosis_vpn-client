@@ -5,6 +5,23 @@ pub(crate) use linux::active_tunnels;
 #[cfg(target_os = "macos")]
 pub(crate) use macos::active_tunnels;
 
+/// Another program's up tunnel.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ForeignTunnel {
+    pub name: String,
+    /// Only tailnet addresses: `allow_tailnet` lets it stand next to ours.
+    pub is_tailnet: bool,
+}
+
+/// The tailnet's link, if one is up.
+pub async fn tailnet_interface(own: &str) -> Result<Option<String>, Error> {
+    let tunnels = active_tunnels(own).await?;
+    Ok(tunnels
+        .into_iter()
+        .find(|tunnel| tunnel.is_tailnet)
+        .map(|tunnel| tunnel.name))
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error(transparent)]
@@ -16,16 +33,18 @@ pub enum Error {
 
 #[cfg(target_os = "linux")]
 mod linux {
-    use std::collections::HashSet;
+    use std::collections::HashMap;
+    use std::net::IpAddr;
 
     use futures_util::TryStreamExt;
-    use rtnetlink::packet_route::address::{AddressMessage, AddressScope};
+    use rtnetlink::packet_route::address::{AddressAttribute, AddressMessage, AddressScope};
     use rtnetlink::packet_route::link::{InfoKind, LinkAttribute, LinkFlags, LinkInfo, LinkLayerType, LinkMessage};
 
-    use super::Error;
+    use super::{Error, ForeignTunnel};
+    use crate::tailnet;
 
-    /// Names of the up WireGuard or TUN links besides `own` that carry a global address.
-    pub(crate) async fn active_tunnels(own: &str) -> Result<Vec<String>, Error> {
+    /// The up WireGuard or TUN links besides `own` that carry a global address.
+    pub(crate) async fn active_tunnels(own: &str) -> Result<Vec<ForeignTunnel>, Error> {
         let (connection, handle, _) = rtnetlink::new_connection()?;
         tokio::spawn(connection);
         let links: Vec<LinkMessage> = handle.link().get().execute().try_collect().await?;
@@ -34,16 +53,25 @@ mod linux {
     }
 
     // A stopped VPN may leave its link up with only a link-local address; that one routes nothing.
-    fn foreign_tunnels(links: &[LinkMessage], addresses: &[AddressMessage], own: &str) -> Vec<String> {
-        let addressed: HashSet<u32> = addresses
-            .iter()
-            .filter(|address| address.header.scope == AddressScope::Universe)
-            .map(|address| address.header.index)
-            .collect();
+    fn foreign_tunnels(links: &[LinkMessage], addresses: &[AddressMessage], own: &str) -> Vec<ForeignTunnel> {
+        let mut global: HashMap<u32, Vec<IpAddr>> = HashMap::new();
+        for address in addresses.iter().filter(|a| a.header.scope == AddressScope::Universe) {
+            let ips = global.entry(address.header.index).or_default();
+            ips.extend(address.attributes.iter().filter_map(|attribute| match attribute {
+                AddressAttribute::Address(ip) => Some(*ip),
+                _ => None,
+            }));
+        }
         links
             .iter()
-            .filter(|link| addressed.contains(&link.header.index))
-            .filter_map(|link| foreign_tunnel_name(link, own))
+            .filter_map(|link| {
+                let ips = global.get(&link.header.index)?;
+                let name = foreign_tunnel_name(link, own)?;
+                Some(ForeignTunnel {
+                    name,
+                    is_tailnet: tailnet::is_tailnet(ips),
+                })
+            })
             .collect()
     }
 
@@ -99,6 +127,38 @@ mod linux {
             address
         }
 
+        fn global_address(index: u32, ip: &str) -> AddressMessage {
+            let mut address = address(index, AddressScope::Universe);
+            address.attributes = vec![AddressAttribute::Address(ip.parse().expect("ip"))];
+            address
+        }
+
+        fn names(found: &[ForeignTunnel]) -> Vec<&str> {
+            found.iter().map(|tunnel| tunnel.name.as_str()).collect()
+        }
+
+        #[test]
+        fn a_tun_with_only_tailnet_addresses_is_the_tailnet() {
+            let links = [
+                link(1, "tailscale0", InfoKind::Tun, true),
+                link(2, "tun0", InfoKind::Tun, true),
+                link(3, "wg0", InfoKind::Wireguard, true),
+            ];
+            let addresses = [
+                global_address(1, "100.101.102.103"),
+                global_address(1, "fd7a:115c:a1e0::1"),
+                global_address(2, "100.101.102.104"),
+                global_address(2, "10.8.0.2"),
+                global_address(3, "10.9.0.2"),
+            ];
+
+            let found = foreign_tunnels(&links, &addresses, "wg0_gnosisvpn");
+
+            let tailnet: Vec<bool> = found.iter().map(|tunnel| tunnel.is_tailnet).collect();
+            assert_eq!(names(&found), ["tailscale0", "tun0", "wg0"]);
+            assert_eq!(tailnet, [true, false, false]);
+        }
+
         #[test]
         fn an_addressed_tun_or_wireguard_link_is_another_vpn() {
             let links = [
@@ -109,7 +169,7 @@ mod linux {
 
             let found = foreign_tunnels(&links, &addresses, "wg0_gnosisvpn");
 
-            assert_eq!(found, ["tailscale0", "wg0"]);
+            assert_eq!(names(&found), ["tailscale0", "wg0"]);
         }
 
         #[test]
@@ -140,15 +200,24 @@ mod linux {
 mod macos {
     use std::net::IpAddr;
 
-    use super::Error;
+    use super::{Error, ForeignTunnel};
+    use crate::tailnet;
 
-    /// Names of the up `utun` devices besides `own` that carry a routable address.
-    pub(crate) async fn active_tunnels(own: &str) -> Result<Vec<String>, Error> {
+    /// The up `utun` devices besides `own` that carry a routable address.
+    pub(crate) async fn active_tunnels(own: &str) -> Result<Vec<ForeignTunnel>, Error> {
         let tunnels = pnet_datalink::interfaces()
             .into_iter()
             .filter(|link| link.is_up() && is_foreign_tunnel(&link.name, own))
-            .filter(|link| link.ips.iter().any(|network| is_routable(network.ip())))
-            .map(|link| link.name)
+            .filter_map(|link| {
+                let routable: Vec<IpAddr> = link.ips.iter().map(|n| n.ip()).filter(|ip| is_routable(*ip)).collect();
+                if routable.is_empty() {
+                    return None;
+                }
+                Some(ForeignTunnel {
+                    name: link.name,
+                    is_tailnet: tailnet::is_tailnet(&routable),
+                })
+            })
             .collect();
         Ok(tunnels)
     }

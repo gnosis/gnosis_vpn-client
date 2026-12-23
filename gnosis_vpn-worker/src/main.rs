@@ -95,6 +95,7 @@ enum IncomingResolution {
     Shutdown(exitcode::ExitCode),
     ShutdownToCore,
     ForceReconnectToCore,
+    AllowTailnetToCore(bool),
     WanToCore(WanLink),
     SustainLoop,
 }
@@ -333,11 +334,12 @@ fn setup_logging(log_file: Option<&std::path::Path>, startup_log: StartupLog) {
 }
 
 impl PendingStartup {
-    /// The lookup ran on a copy; a Disconnect since then lifted the killswitch only on the pending params.
+    /// The lookup ran on a copy; a later Disconnect or `allow_tailnet` change landed only on the pending params.
     fn core_params(&self, mut found: worker_params::WorkerParams) -> worker_params::WorkerParams {
         if !self.spawn_params.killswitch_armed() {
             found.lift_killswitch();
         }
+        found.set_allow_tailnet(self.spawn_params.allow_tailnet());
         found
     }
 
@@ -425,6 +427,13 @@ impl State {
                     return IncomingResolution::SustainLoop;
                 }
                 IncomingResolution::WanToCore(link)
+            }
+            RootToWorker::AllowTailnet { allowed } => {
+                let Some(pending) = &mut self.pending_startup else {
+                    return IncomingResolution::AllowTailnetToCore(allowed);
+                };
+                pending.spawn_params.set_allow_tailnet(allowed);
+                IncomingResolution::SustainLoop
             }
             RootToWorker::ResponseFromRoot(response) => {
                 tracing::debug!(?response, "received response from root");
@@ -646,6 +655,9 @@ impl State {
                     IncomingResolution::ForceReconnectToCore => {
                         let _ = worker_to_core_sender.send(WorkerToCore::ForceReconnect).await;
                     }
+                    IncomingResolution::AllowTailnetToCore(allowed) => {
+                        let _ = worker_to_core_sender.send(WorkerToCore::AllowTailnet { allowed }).await;
+                    }
                     IncomingResolution::WanToCore(link) => {
                         let _ = worker_to_core_sender.send(WorkerToCore::Wan(link)).await;
                     }
@@ -757,6 +769,35 @@ mod tests {
         assert_eq!(pending.target_dest_id, None);
         assert!(!pending.spawn_params.killswitch_armed());
         pending.lookup.abort();
+    }
+
+    #[tokio::test]
+    async fn allow_tailnet_before_core_init_lands_on_the_pending_params() {
+        let (root_end, _worker_end) = TokioUnixStream::pair().expect("socket pair");
+        let (_, writer) = io::split(root_end);
+        let mut state = State::new(BufWriter::new(writer), StartupLog::Full);
+        state.pending_startup = Some(pending(None));
+
+        let resolution = state
+            .incoming_command(RootToWorker::AllowTailnet { allowed: true })
+            .await;
+
+        assert!(matches!(resolution, IncomingResolution::SustainLoop));
+        let pending = state.pending_startup.expect("still pending");
+        assert!(pending.spawn_params.allow_tailnet());
+    }
+
+    #[tokio::test]
+    async fn allow_tailnet_after_core_init_goes_to_the_core() {
+        let (root_end, _worker_end) = TokioUnixStream::pair().expect("socket pair");
+        let (_, writer) = io::split(root_end);
+        let mut state = State::new(BufWriter::new(writer), StartupLog::Full);
+
+        let resolution = state
+            .incoming_command(RootToWorker::AllowTailnet { allowed: true })
+            .await;
+
+        assert!(matches!(resolution, IncomingResolution::AllowTailnetToCore(true)));
     }
 
     #[tokio::test]

@@ -376,6 +376,7 @@ fn pretty_print(resp: &Response) {
         Response::SetKillswitch(ipc::SetKillswitchResponse::Applied { settings }) => {
             println!("Lockdown: {}", on_off(settings.lockdown));
             println!("LAN lockdown: {}", on_off(settings.lan_lockdown));
+            println!("Allow tailnet: {}", on_off(settings.allow_tailnet));
         }
         Response::SetKillswitch(ipc::SetKillswitchResponse::StateUnreadable) => {
             eprintln!(

@@ -144,8 +144,14 @@ pub fn set_killswitch(
     socket_path: &Path,
     lockdown: Option<bool>,
     lan_lockdown: Option<bool>,
+    allow_tailnet: Option<bool>,
 ) -> Result<SetKillswitchResponse, CallError> {
-    match call(socket_path, Request::SetKillswitch { lockdown, lan_lockdown })? {
+    let request = Request::SetKillswitch {
+        lockdown,
+        lan_lockdown,
+        allow_tailnet,
+    };
+    match call(socket_path, request)? {
         Response::SetKillswitch(response) => Ok(response),
         other => Err(unexpected(other)),
     }

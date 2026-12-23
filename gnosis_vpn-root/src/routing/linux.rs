@@ -37,6 +37,7 @@ pub fn static_router(
     mtu: u32,
     dns: Option<String>,
     lan_lockdown: bool,
+    allow_tailnet: bool,
 ) -> Result<impl Routing, Error> {
     let (conn, handle, _) = rtnetlink::new_connection()?;
     tokio::task::spawn(conn);
@@ -48,6 +49,7 @@ pub fn static_router(
         dns_mechanism: None,
         dns_guard: None,
         lan_lockdown,
+        allow_tailnet,
         handle,
         route_ops,
         wan_info: None,
@@ -75,6 +77,8 @@ struct StaticRouter {
     /// Hands `/etc/resolv.conf` back when dropped, covering the paths that never reach teardown.
     dns_guard: Option<resolv_conf::Managed>,
     lan_lockdown: bool,
+    /// Keeps Tailscale's resolv.conf (MagicDNS) in place on hosts where we rewrite the file.
+    allow_tailnet: bool,
     /// Netlink handle used for address + link-state assignment on the TUN.
     handle: rtnetlink::Handle,
     route_ops: NetlinkRouteOps,
@@ -309,7 +313,7 @@ impl Routing for StaticRouter {
         // Released before the new apply writes its backup, so a stale guard cannot restore over it.
         self.dns_guard = None;
         match self.dns.clone() {
-            Some(servers) => match dns::set(&interface_name, &servers).await {
+            Some(servers) => match dns::set(&interface_name, &servers, self.allow_tailnet).await {
                 Ok(diversion) => {
                     self.dns_mechanism = Some(diversion.mechanism);
                     self.dns_guard = diversion.resolv_conf;

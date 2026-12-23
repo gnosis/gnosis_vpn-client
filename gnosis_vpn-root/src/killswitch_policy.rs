@@ -49,14 +49,19 @@ pub struct Secured {
     pub keepalive: Duration,
 }
 
-pub fn changed_settings(
-    current: ipc::KillswitchSettings,
-    lockdown: Option<bool>,
-    lan_lockdown: Option<bool>,
-) -> ipc::KillswitchSettings {
+/// A `SetKillswitch` request: `None` keeps the current value.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SettingsChange {
+    pub lockdown: Option<bool>,
+    pub lan_lockdown: Option<bool>,
+    pub allow_tailnet: Option<bool>,
+}
+
+pub fn changed_settings(current: ipc::KillswitchSettings, change: SettingsChange) -> ipc::KillswitchSettings {
     ipc::KillswitchSettings {
-        lockdown: lockdown.unwrap_or(current.lockdown),
-        lan_lockdown: lan_lockdown.unwrap_or(current.lan_lockdown),
+        lockdown: change.lockdown.unwrap_or(current.lockdown),
+        lan_lockdown: change.lan_lockdown.unwrap_or(current.lan_lockdown),
+        allow_tailnet: change.allow_tailnet.unwrap_or(current.allow_tailnet),
     }
 }
 
@@ -586,10 +591,12 @@ mod tests {
             settings: ipc::KillswitchSettings {
                 lockdown: false,
                 lan_lockdown: true,
+                allow_tailnet: false,
             },
         };
         assert_eq!(parsed, expected);
-        assert_eq!(serde_json::to_string(&parsed)?, written);
+        let current = r#"{"secured":null,"settings":{"lockdown":false,"lan_lockdown":true,"allow_tailnet":false}}"#;
+        assert_eq!(serde_json::to_string(&parsed)?, current);
         Ok(())
     }
 
@@ -857,16 +864,48 @@ mod tests {
         let current = ipc::KillswitchSettings {
             lockdown: false,
             lan_lockdown: true,
+            allow_tailnet: true,
         };
-        let changed = changed_settings(current, Some(true), None);
+        let changed = changed_settings(
+            current,
+            SettingsChange {
+                lockdown: Some(true),
+                ..SettingsChange::default()
+            },
+        );
         assert_eq!(
             changed,
             ipc::KillswitchSettings {
                 lockdown: true,
                 lan_lockdown: true,
+                allow_tailnet: true,
             }
         );
-        assert_eq!(changed_settings(current, None, None), current);
+        assert_eq!(changed_settings(current, SettingsChange::default()), current);
+    }
+
+    #[test]
+    fn allow_tailnet_changes_only_itself() {
+        let current = ipc::KillswitchSettings {
+            lockdown: true,
+            lan_lockdown: false,
+            allow_tailnet: false,
+        };
+        let changed = changed_settings(
+            current,
+            SettingsChange {
+                allow_tailnet: Some(true),
+                ..SettingsChange::default()
+            },
+        );
+        assert_eq!(
+            changed,
+            ipc::KillswitchSettings {
+                allow_tailnet: true,
+                ..current
+            }
+        );
+        assert!(!ipc::KillswitchSettings::default().allow_tailnet, "off by default");
     }
 
     #[test]

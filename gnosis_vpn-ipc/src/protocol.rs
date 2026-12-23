@@ -65,6 +65,7 @@ pub enum Request {
     SetKillswitch {
         lockdown: Option<bool>,
         lan_lockdown: Option<bool>,
+        allow_tailnet: Option<bool>,
     },
     /// List interfaces the service may capture traffic on
     TrafficInterfaces,
@@ -168,6 +169,8 @@ pub struct Status {
 pub struct KillswitchStatus {
     pub policy: Policy,
     pub settings: KillswitchSettings,
+    /// Tailscale's daemon, unit or app is on the host; says nothing about it running.
+    pub tailscale_installed: bool,
 }
 
 /// Root keeps these in its own state, never in the config file.
@@ -177,6 +180,10 @@ pub struct KillswitchSettings {
     pub lockdown: bool,
     /// No LAN access outside the tunnel while the killswitch is up.
     pub lan_lockdown: bool,
+    /// Tailnet traffic passes next to an up tunnel.
+    // Root's state files written before this setting existed lack the key.
+    #[serde(default)]
+    pub allow_tailnet: bool,
 }
 
 /// The firewall policy root holds.

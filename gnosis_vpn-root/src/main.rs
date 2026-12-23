@@ -654,6 +654,7 @@ async fn daemon(args: cli::Cli) -> Result<(), exitcode::ExitCode> {
         recovery_state,
         leftover_killswitch,
         lan_lockdown,
+        persisted.settings.allow_tailnet,
         #[cfg(target_os = "macos")]
         worker_gid,
     )
@@ -976,10 +977,11 @@ fn block_now(
         }
     };
     routing::sweep::record_killswitch(recovery_state);
+    // The tailnet is let through once the routing actor takes over.
     #[cfg(target_os = "linux")]
-    firewall.apply_policy(&TunnelAccess::Closed, lan_lockdown)?;
+    firewall.apply_policy(&TunnelAccess::Closed, lan_lockdown, None)?;
     #[cfg(target_os = "macos")]
-    firewall.apply_policy(&TunnelAccess::Closed, worker_gid, lan_lockdown)?;
+    firewall.apply_policy(&TunnelAccess::Closed, worker_gid, lan_lockdown, None)?;
     Ok(recovery_state)
 }
 
@@ -1421,8 +1423,17 @@ impl DaemonState {
             },
 
             RootCommand::SetMode(mode) => Ok(Response::SetMode(self.set_mode(mode).await)),
-            RootCommand::SetKillswitch { lockdown, lan_lockdown } => {
-                let reply = match self.set_killswitch(lockdown, lan_lockdown).await {
+            RootCommand::SetKillswitch {
+                lockdown,
+                lan_lockdown,
+                allow_tailnet,
+            } => {
+                let change = killswitch_policy::SettingsChange {
+                    lockdown,
+                    lan_lockdown,
+                    allow_tailnet,
+                };
+                let reply = match self.set_killswitch(change).await {
                     Ok(change) => Reply::Ok {
                         response: Response::SetKillswitch(change),
                     },
@@ -1608,14 +1619,14 @@ impl DaemonState {
         ipc::KillswitchStatus {
             policy: self.policy.clone(),
             settings: self.persisted.settings,
+            tailscale_installed: gnosis_vpn_lib::tailnet::tailscale_installed(),
         }
     }
 
     /// Persisted before it takes effect: a setting the next start would not see is not in force.
     async fn set_killswitch(
         &mut self,
-        lockdown: Option<bool>,
-        lan_lockdown: Option<bool>,
+        change: killswitch_policy::SettingsChange,
     ) -> Result<ipc::SetKillswitchResponse, ServiceError> {
         // Rewriting an untrusted file would end the block at the next start; only a Disconnect or a saved Connect may replace it.
         if self.state_unreadable {
@@ -1623,7 +1634,7 @@ impl DaemonState {
             return Ok(ipc::SetKillswitchResponse::StateUnreadable);
         }
         let current = self.persisted.settings;
-        let settings = killswitch_policy::changed_settings(current, lockdown, lan_lockdown);
+        let settings = killswitch_policy::changed_settings(current, change);
         if settings == current {
             return Ok(ipc::SetKillswitchResponse::Applied { settings });
         }
@@ -1638,11 +1649,13 @@ impl DaemonState {
                 reason: error.to_string(),
             });
         }
+        let tailnet_changed = settings.allow_tailnet != self.persisted.settings.allow_tailnet;
         self.state_not_saved = None;
         self.persisted = changed;
         tracing::info!(
             lockdown = settings.lockdown,
             lan_lockdown = settings.lan_lockdown,
+            allow_tailnet = settings.allow_tailnet,
             "killswitch settings changed"
         );
         let _ = self
@@ -1651,6 +1664,21 @@ impl DaemonState {
                 lan_lockdown: settings.lan_lockdown,
             })
             .await;
+        let _ = self
+            .routing_actor_sender
+            .send(routing_actor::Msg::SetAllowTailnet {
+                allow_tailnet: settings.allow_tailnet,
+            })
+            .await;
+        if tailnet_changed
+            && matches!(self.shutdown_ongoing, Shutdown::None)
+            && let Some(ref mut child) = self.worker_child
+        {
+            let message = RootToWorker::AllowTailnet {
+                allowed: settings.allow_tailnet,
+            };
+            send_to_worker_lossy(message, &mut child.socket_writer).await;
+        }
         match killswitch_policy::lockdown_effect(&self.policy, settings.lockdown) {
             LockdownEffect::Block => self.block(ipc::BlockReason::Lockdown).await,
             LockdownEffect::Lift => self.lift_to_off().await,
@@ -1761,6 +1789,14 @@ impl DaemonState {
             }
             RequestToRoot::UpdatePeerIps { peer_ips } => {
                 self.traffic.update_hopr_peers(&peer_ips);
+                Ok(())
+            }
+            #[cfg(target_os = "macos")]
+            RequestToRoot::TailnetServers { servers } => {
+                let _ = self
+                    .routing_actor_sender
+                    .send(routing_actor::Msg::SetTailnetServers { servers })
+                    .await;
                 Ok(())
             }
         }
@@ -2148,7 +2184,11 @@ impl DaemonState {
 
         // send initial configuration and resources to worker
         self.refresh_wan().await;
-        let mut spawn_params = self.cli.spawn_params(owner.dirs.clone()).with_wan(self.wan.clone());
+        let mut spawn_params = self
+            .cli
+            .spawn_params(owner.dirs.clone())
+            .with_wan(self.wan.clone())
+            .with_allow_tailnet(self.persisted.settings.allow_tailnet);
         if self.killswitch_armed() {
             spawn_params = spawn_params.armed();
         }
@@ -2521,6 +2561,7 @@ mod tests {
             Request::SetKillswitch {
                 lockdown: Some(false),
                 lan_lockdown: None,
+                allow_tailnet: None,
             },
             start_client(),
         ] {
@@ -2815,7 +2856,11 @@ mod tests {
         assert_eq!(state.policy, ipc::Policy::Off);
         let outcome = state.decide_stop(StopSignal::Terminate, SystemState::Running, Markers::default());
         assert_eq!(outcome, StopOutcome::Keep);
-        let change = state.set_killswitch(Some(true), None).await?;
+        let lockdown = killswitch_policy::SettingsChange {
+            lockdown: Some(true),
+            ..killswitch_policy::SettingsChange::default()
+        };
+        let change = state.set_killswitch(lockdown).await?;
         assert_eq!(change, ipc::SetKillswitchResponse::StateUnreadable);
         state.disable_killswitch().await;
         let outcome = state.decide_stop(StopSignal::Terminate, SystemState::Running, Markers::default());
@@ -2838,14 +2883,18 @@ mod tests {
         state.worker_owner = Some(WorkerOwner::from_uid(dir.path().metadata()?.uid())?);
         state.worker_mode = Some(ipc::Mode::Normal);
 
-        let refused = state.set_killswitch(None, Some(true)).await?;
+        let lan_lockdown = killswitch_policy::SettingsChange {
+            lan_lockdown: Some(true),
+            ..killswitch_policy::SettingsChange::default()
+        };
+        let refused = state.set_killswitch(lan_lockdown).await?;
         let _ = state.incoming_worker_response(1, connecting_to("exit-a")).await;
 
         assert!(state.unsaved_state_error().is_none());
         let outcome = state.decide_stop(StopSignal::Terminate, SystemState::Running, Markers::default());
         assert_eq!(outcome, StopOutcome::LiftToOff);
         assert_eq!(refused, ipc::SetKillswitchResponse::StateUnreadable);
-        let change = state.set_killswitch(None, Some(true)).await?;
+        let change = state.set_killswitch(lan_lockdown).await?;
         assert!(
             matches!(change, ipc::SetKillswitchResponse::Applied { .. }),
             "{change:?}"
@@ -3226,6 +3275,7 @@ mod tests {
             request: Request::SetKillswitch {
                 lockdown: Some(true),
                 lan_lockdown: None,
+                allow_tailnet: None,
             },
             resp,
             peer_uid: 0,
@@ -3251,7 +3301,11 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let (mut state, _applied) = daemon_state(dir.path());
         state.state_dir = unwritable_state_dir(dir.path());
-        let _ = state.set_killswitch(Some(true), None).await;
+        let lockdown = killswitch_policy::SettingsChange {
+            lockdown: Some(true),
+            ..killswitch_policy::SettingsChange::default()
+        };
+        let _ = state.set_killswitch(lockdown).await;
         state.state_dir = dir.path().to_path_buf();
         let (resp, reply) = oneshot::channel();
 
@@ -3259,6 +3313,7 @@ mod tests {
             request: Request::SetKillswitch {
                 lockdown: Some(false),
                 lan_lockdown: None,
+                allow_tailnet: None,
             },
             resp,
             peer_uid: 0,

@@ -89,13 +89,15 @@ coming up after root. The interface is the default route's that is not the tunne
 unscoped default, which the tunnel's `/1` routes leave in place. Root sends the link in
 `SpawnParams`, and as `RootToWorker::Wan` only when it differs from the last one sent:
 
-| OS    | Source, first match wins                                                       |
-| ----- | ------------------------------------------------------------------------------ |
-| Linux | `resolvectl dns <wan>`, then the global servers, then the host's `resolv.conf` |
-| macOS | the scoped `scutil --dns` resolvers of the WAN interface                       |
+| OS    | Source, first match wins                                                                |
+| ----- | --------------------------------------------------------------------------------------- |
+| Linux | `resolvectl dns <wan>`, then the global servers, then the host's original `resolv.conf` |
+| macOS | the scoped `scutil --dns` resolvers of the WAN interface                                |
 
 Loopback stubs and the tunnel subnet are dropped: a stub forwards outside the worker's identity, and
-the tunnel subnet is the exit's. A read without servers keeps the link the worker has.
+the tunnel subnet is the exit's. A read without servers keeps the link the worker has. The host's
+original `resolv.conf` is the backup root or Tailscale keeps while either owns the file, else the
+file itself.
 
 The worker learns from `SpawnParams` whether it spawned with the killswitch armed, so payment traffic
 stays gated.
