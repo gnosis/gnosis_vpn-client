@@ -16,6 +16,7 @@ cfg-if.workspace             = true
 edgli.workspace              = true
 futures-util.workspace       = true
 gnosis_vpn-ipc.workspace     = true
+hickory-resolver.workspace   = true
 hopr-strategy.workspace      = true
 hopr-utils-session.workspace = true
 human-bandwidth              = { workspace = true, features = ["serde"] }
@@ -44,8 +45,10 @@ url.workspace                = true
 uzers.workspace              = true
 
 [target.'cfg(unix)'.dependencies]
-libc   = { workspace = true }
-rustix = { workspace = true }
+libc    = { workspace = true }
+nix     = { version = "0.30.1", default-features = false, features = ["net"] }
+rustix  = { workspace = true, features = ["process"] }
+socket2 = { version = "0.6.7", features = ["all"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 mnl       = { workspace = true }

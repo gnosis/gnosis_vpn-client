@@ -12,10 +12,9 @@ use tokio::task::JoinSet;
 use tokio::time;
 use tokio_util::sync::CancellationToken;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::fs::File;
 use std::future::Future;
-use std::net::{IpAddr, Ipv4Addr};
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
@@ -28,7 +27,10 @@ use gnosis_vpn_lib::command::{CommandRoute, RootCommand, WorkerCommand};
 use gnosis_vpn_lib::config::{self, Config};
 use gnosis_vpn_lib::event::{RequestToRoot, ResponseFromRoot, RootToWorker, WorkerToRoot};
 use gnosis_vpn_lib::killswitch::{PfWasEnabled, TunnelAccess};
+use gnosis_vpn_lib::wan_resolver::WanLink;
 use gnosis_vpn_lib::worker::{self, WorkerOwner};
+#[cfg(target_os = "macos")]
+use gnosis_vpn_lib::worker_identity;
 use gnosis_vpn_lib::{dirs, hopr, logging, ping, socket};
 
 use killswitch_policy::{
@@ -43,6 +45,9 @@ mod network_info;
 mod routing;
 mod routing_actor;
 mod traffic;
+mod wan_dns;
+#[cfg(target_os = "linux")]
+mod worker_cgroup;
 
 // Avoid musl's default allocator due to degraded performance
 // https://nickb.dev/blog/default-musl-allocator-considered-harmful-to-performance
@@ -77,10 +82,8 @@ struct DaemonState {
     worker_owner: Option<WorkerOwner>,
     /// Whose killswitch is armed; outlives a crashed owner so no other user can lift it.
     killswitch_holder: Option<u32>,
-    /// The last address a worker reported; pins the next spawn while the killswitch blocks DNS.
-    blokli_ip: Option<Ipv4Addr>,
-    /// The last peer hostname answers a worker reported; pin the next spawn while the killswitch blocks DNS.
-    peer_hosts: BTreeMap<String, Vec<Ipv4Addr>>,
+    /// The WAN link as last read; the worker resolves its WAN names with it and, on macOS, binds to it.
+    wan: WanLink,
     /// The config file as read; workers run [`DaemonState::effective_config`].
     config: Config,
     /// The mode the app asked for; a restarted service takes it from the persisted target, else runs normal mode.
@@ -129,6 +132,12 @@ struct DaemonState {
     respawn_backoff: ExponentialBackoff,
     /// When a backoff respawn is due; Disconnect and StopClient cancel it.
     respawn_at: Option<time::Instant>,
+    /// `daemon` keeps the mark program attached for this root's lifetime.
+    #[cfg(target_os = "linux")]
+    worker_cgroup_dir: PathBuf,
+    /// The only gid pf passes; the installer picks it.
+    #[cfg(target_os = "macos")]
+    worker_gid: u32,
     /// Why the last killswitch write failed; every later write stores the whole state again.
     state_not_saved: Option<String>,
     /// The state file failed to load at startup; only a lift or uninstall may replace it.
@@ -551,6 +560,22 @@ async fn daemon(args: cli::Cli) -> Result<(), exitcode::ExitCode> {
         }
     })?;
 
+    // Before any spawn: the worker is let out only by this identity.
+    #[cfg(target_os = "linux")]
+    let worker_cgroup = worker_cgroup::WorkerCgroup::install().map_err(|error| {
+        tracing::error!(%error, "unable to set up the worker cgroup");
+        exitcode::UNAVAILABLE
+    })?;
+    #[cfg(target_os = "macos")]
+    let worker_gid = args.worker_gid;
+    #[cfg(target_os = "macos")]
+    worker_identity::check_gid_unclaimed_in_directory(worker_gid)
+        .await
+        .map_err(|error| {
+            tracing::error!(%error, worker_gid, "refusing a worker gid another account can take");
+            exitcode::CONFIG
+        })?;
+
     // Markers describe the previous stop only.
     let state_dir = killswitch_policy::state_dir();
     killswitch_policy::consume_markers_at(&state_dir);
@@ -573,7 +598,13 @@ async fn daemon(args: cli::Cli) -> Result<(), exitcode::ExitCode> {
     let mut recovery_state = routing::sweep::startup_sweep(leftover_killswitch).await;
     if keeps_block {
         // The config is not read yet; the startup plan applies its LAN setting once it is.
-        recovery_state = block_now(recovery_state, true).unwrap_or_else(|error| {
+        recovery_state = block_now(
+            recovery_state,
+            true,
+            #[cfg(target_os = "macos")]
+            worker_gid,
+        )
+        .unwrap_or_else(|error| {
             tracing::error!(%error, "failed to apply the startup block ahead of the config");
             recovery_state
         });
@@ -613,14 +644,16 @@ async fn daemon(args: cli::Cli) -> Result<(), exitcode::ExitCode> {
     let (keep_alive_instruction_sender, keep_alive_instruction_receiver) = mpsc::channel(32);
     let (cancel_keep_alive_timer, keep_alive_expired) = keep_alive_timer(keep_alive_instruction_receiver).await?;
 
-    let (reconnect_tx, reconnect_rx) = mpsc::channel(1);
+    let (network_change_tx, network_change_rx) = mpsc::unbounded_channel();
 
     let cancel_routing_actor = CancellationToken::new();
     let (routing_actor_sender, routing_actor_handle) = routing_actor::start(
         cancel_routing_actor.clone(),
-        reconnect_tx,
+        network_change_tx,
         recovery_state,
         leftover_killswitch,
+        #[cfg(target_os = "macos")]
+        worker_gid,
     )
     .map_err(|error| {
         tracing::error!(?error, "failed to initialize firewall");
@@ -632,8 +665,7 @@ async fn daemon(args: cli::Cli) -> Result<(), exitcode::ExitCode> {
         worker_binary,
         worker_owner: None,
         killswitch_holder: None,
-        blokli_ip: None,
-        peer_hosts: BTreeMap::new(),
+        wan: WanLink::default(),
         config,
         mode: ipc::Mode::Normal,
         config_path,
@@ -661,6 +693,10 @@ async fn daemon(args: cli::Cli) -> Result<(), exitcode::ExitCode> {
         stop_outcome: None,
         respawn_backoff: killswitch_policy::respawn_backoff(),
         respawn_at: None,
+        #[cfg(target_os = "linux")]
+        worker_cgroup_dir: worker_cgroup.dir().to_path_buf(),
+        #[cfg(target_os = "macos")]
+        worker_gid,
         state_not_saved: None,
         state_unreadable: false,
     };
@@ -671,7 +707,7 @@ async fn daemon(args: cli::Cli) -> Result<(), exitcode::ExitCode> {
             socket_listener,
             config_receiver,
             keep_alive_expired,
-            reconnect_rx,
+            network_change_rx,
         )
         .await;
 
@@ -880,6 +916,7 @@ async fn write_pidfile(pid_file: &Option<PathBuf>) -> Result<(), exitcode::ExitC
 async fn main() {
     let args = match cli::parse() {
         cli::Invocation::Service(args) => *args,
+        #[cfg(target_os = "linux")]
         cli::Invocation::EarlyBootBlock(args) => {
             if let Err(code) = early_boot_block(&args.config_path).await {
                 process::exit(code);
@@ -899,6 +936,7 @@ async fn main() {
 }
 
 /// Runs before `network-pre.target`: no socket, no worker; the service start takes the table over.
+#[cfg(target_os = "linux")]
 async fn early_boot_block(config_path: &Path) -> Result<(), exitcode::ExitCode> {
     logging::setup_stdout();
     let loaded = killswitch_policy::load_at(&killswitch_policy::state_dir());
@@ -925,10 +963,11 @@ async fn early_boot_block(config_path: &Path) -> Result<(), exitcode::ExitCode> 
     Ok(())
 }
 
-/// Blocked with no exemptions; returns the recovery state to hand on, adopting a kept one first so PF's original bit survives.
+/// Blocked with the tunnel closed; returns the recovery state to hand on, adopting a kept one first so PF's original bit survives.
 fn block_now(
     kept_recovery_state: Option<PfWasEnabled>,
     lan_lockdown: bool,
+    #[cfg(target_os = "macos")] worker_gid: u32,
 ) -> Result<Option<PfWasEnabled>, gnosis_vpn_lib::killswitch::Error> {
     let mut firewall = gnosis_vpn_lib::killswitch::Firewall::new()?;
     firewall.adopt_recovery_state(kept_recovery_state);
@@ -942,7 +981,10 @@ fn block_now(
         }
     };
     routing::sweep::record_killswitch(recovery_state);
-    firewall.apply_policy(&TunnelAccess::Closed, &[], lan_lockdown)?;
+    #[cfg(target_os = "linux")]
+    firewall.apply_policy(&TunnelAccess::Closed, lan_lockdown)?;
+    #[cfg(target_os = "macos")]
+    firewall.apply_policy(&TunnelAccess::Closed, worker_gid, lan_lockdown)?;
     Ok(recovery_state)
 }
 
@@ -953,7 +995,7 @@ impl DaemonState {
         mut socket_listener: mpsc::Receiver<SocketCmd>,
         mut config_receiver: mpsc::Receiver<()>,
         mut keep_alive_expired: mpsc::Receiver<Duration>,
-        mut reconnect_rx: mpsc::Receiver<()>,
+        mut network_change_rx: mpsc::UnboundedReceiver<routing_actor::NetworkChange>,
     ) -> Result<(), exitcode::ExitCode> {
         tracing::info!("entering root main loop");
         loop {
@@ -970,7 +1012,7 @@ impl DaemonState {
                 Some(line) = self.incoming_worker_channel.1.recv() => self.incoming_worker_line(line).await?,
                 Some(res) = self.worker_exit_channel.1.recv() => self.incoming_worker_exit(res).await?,
                 Some(dur) = keep_alive_expired.recv() => self.keep_alive_expired(dur).await?,
-                Some(()) = reconnect_rx.recv() => self.force_reconnect_on_network_change().await,
+                Some(change) = network_change_rx.recv() => self.incoming_network_change(change).await,
                 _ = respawn_due, if self.respawn_at.is_some() => self.respawn_due().await,
                 else => {
                     tracing::error!("unexpected channel closure");
@@ -980,16 +1022,38 @@ impl DaemonState {
         }
     }
 
-    /// Sends ForceReconnect to the worker so the HOPR session restarts after a network change.
-    /// The worker tears down and re-establishes routing and the HOPR connection.
-    /// Fire-and-forget: the worker sends no acknowledgment.
-    async fn force_reconnect_on_network_change(&mut self) {
+    /// Hands new WAN servers to the worker; a changed tunnel or WAN also restarts its HOPR session, fire-and-forget.
+    async fn incoming_network_change(&mut self, change: routing_actor::NetworkChange) {
+        self.offer_wan(change.wan).await;
+        if change.session == routing_actor::SessionAction::Keep {
+            return;
+        }
         tracing::info!("network changed — triggering HOPR session reconnect");
         if matches!(self.shutdown_ongoing, Shutdown::None)
             && let Some(ref mut child) = self.worker_child
             && let Err(e) = send_to_worker(RootToWorker::ForceReconnect, &mut child.socket_writer).await
         {
             tracing::warn!(?e, "failed to send ForceReconnect to worker");
+        }
+    }
+
+    async fn refresh_wan(&mut self) {
+        let wan = wan_dns::read().await;
+        self.offer_wan(wan).await;
+    }
+
+    /// Hands a changed link to a running worker; a read without servers keeps the last one.
+    async fn offer_wan(&mut self, wan: WanLink) {
+        let changed = !wan.servers.is_empty() && wan != self.wan;
+        if !changed {
+            return;
+        }
+        tracing::info!(interface = ?wan.interface, servers = ?wan.servers, "WAN link changed");
+        self.wan = wan.clone();
+        if matches!(self.shutdown_ongoing, Shutdown::None)
+            && let Some(ref mut child) = self.worker_child
+        {
+            send_to_worker_lossy(RootToWorker::Wan(wan), &mut child.socket_writer).await;
         }
     }
 
@@ -1444,12 +1508,11 @@ impl DaemonState {
         Ok(())
     }
 
-    async fn send_policy(&self, tunnel: TunnelAccess, ips: Vec<IpAddr>) -> Result<(), String> {
+    async fn send_policy(&self, tunnel: TunnelAccess) -> Result<(), String> {
         let (reply_tx, reply_rx) = oneshot::channel();
         let _ = self
             .routing_actor_sender
-            .send(routing_actor::Msg::SetAllowedIps {
-                ips,
+            .send(routing_actor::Msg::ApplyPolicy {
                 tunnel,
                 lan_lockdown: self.config.connection.lan_lockdown,
                 reply: reply_tx,
@@ -1462,9 +1525,9 @@ impl DaemonState {
     }
 
     /// What the worker's tunnel steps arm; the owner becomes the holder.
-    async fn apply_killswitch(&mut self, tunnel: TunnelAccess, ips: Vec<IpAddr>) -> Result<(), String> {
+    async fn apply_killswitch(&mut self, tunnel: TunnelAccess) -> Result<(), String> {
         let tunnel_policy = tunnel.clone();
-        let res = self.send_policy(tunnel, ips).await;
+        let res = self.send_policy(tunnel).await;
         if res.is_ok() {
             if killswitch_policy::is_worker_failed(&self.policy) {
                 tracing::info!(failed = ?self.policy, "worker recovered from its permanent failure");
@@ -1484,14 +1547,14 @@ impl DaemonState {
 
     /// Closed rules that no worker asked for, so no holder; Status never says Blocked without them.
     async fn block(&mut self, reason: ipc::BlockReason) {
-        if let Err(error) = self.send_policy(TunnelAccess::Closed, Vec::new()).await {
+        if let Err(error) = self.send_policy(TunnelAccess::Closed).await {
             tracing::error!(%error, ?reason, kept = ?self.policy, "failed to apply the block");
             return;
         }
         self.policy = ipc::Policy::Blocked { reason };
     }
 
-    /// Any policy but Off blocks DNS, so a worker can only look Blokli up while this is false.
+    /// Any policy but Off arms the firewall; a worker spawned armed keeps payment traffic off the WAN.
     fn killswitch_armed(&self) -> bool {
         self.policy != ipc::Policy::Off
     }
@@ -1513,13 +1576,7 @@ impl DaemonState {
     async fn incoming_worker_request(&mut self, request: RequestToRoot) -> Result<(), exitcode::ExitCode> {
         tracing::debug!(?request, "received worker request to root");
         match request {
-            RequestToRoot::KillswitchLockdown {
-                request_id,
-                peer_ips,
-                peer_hosts,
-                blokli_ip,
-                tunnel,
-            } => {
+            RequestToRoot::KillswitchLockdown { request_id, tunnel } => {
                 // A stop may have lifted the killswitch while this request was in flight; never re-arm after it.
                 if !matches!(self.shutdown_ongoing, Shutdown::None) {
                     tracing::info!(request_id, "ignoring killswitch lockdown during worker shutdown");
@@ -1529,11 +1586,9 @@ impl DaemonState {
                 let connect_since_lift = self.connect_issued_id > self.lifted_through_id;
                 let may_arm = self.target_dest_id.is_some() || connect_since_lift;
                 let res = if may_arm {
-                    self.blokli_ip = Some(blokli_ip);
-                    self.peer_hosts = peer_hosts;
-                    let mut ips: Vec<IpAddr> = peer_ips.into_iter().map(IpAddr::V4).collect();
-                    ips.push(IpAddr::V4(blokli_ip));
-                    self.apply_killswitch(tunnel, ips).await
+                    // Each connect starts here, so the worker's lookups for it see the current WAN.
+                    self.refresh_wan().await;
+                    self.apply_killswitch(tunnel).await
                 } else {
                     tracing::info!(request_id, "refusing killswitch lockdown after a lift");
                     Err("the killswitch was lifted".to_string())
@@ -1554,16 +1609,8 @@ impl DaemonState {
                 interface_address,
                 mtu,
                 dns,
-                mut peer_ips,
-                blokli_ip,
             } => {
-                self.blokli_ip = Some(blokli_ip);
-                // Blokli stays on the WAN like the peers, or the worker's chain access would depend on its own tunnel.
-                peer_ips.push(blokli_ip);
-                let res = match self
-                    .setup_static_routing(interface_address, mtu, dns, peer_ips, blokli_ip)
-                    .await
-                {
+                let res = match self.setup_static_routing(interface_address, mtu, dns).await {
                     Ok((interface, tun_fd)) => match self.worker_child {
                         // Pass the fd out-of-band first; the worker recv_fd's it only
                         // after seeing TunnelReady below (a simple happens-before).
@@ -1640,10 +1687,6 @@ impl DaemonState {
             }
             RequestToRoot::UpdatePeerIps { peer_ips } => {
                 self.traffic.update_hopr_peers(&peer_ips);
-                let _ = self
-                    .routing_actor_sender
-                    .send(routing_actor::Msg::UpdatePeerIps { peer_ips })
-                    .await;
                 Ok(())
             }
         }
@@ -1652,6 +1695,7 @@ impl DaemonState {
     async fn incoming_worker_exit(&mut self, status: process::ExitStatus) -> Result<(), exitcode::ExitCode> {
         // Gone first, so a drained SetupTunnel hits the "worker gone" arm instead of a dead socket.
         self.worker_child = None;
+        let _ = self.routing_actor_sender.send(routing_actor::Msg::WorkerExited).await;
         // Lines were sent before the exit but select! may pick the exit first; a late connect would leak the target to the next owner.
         while let Ok(line) = self.incoming_worker_channel.1.try_recv() {
             self.incoming_worker_line(line).await?;
@@ -1902,6 +1946,15 @@ impl DaemonState {
     }
 
     /// Every failure is a reason for `SpawnFailed`, never a root exit; the caller decides what to forget.
+    /// An unmarked worker fails closed, so a failed move is a failed spawn.
+    #[cfg(target_os = "linux")]
+    fn adopt_into_worker_cgroup(&self, child: &tokio::process::Child) -> Result<(), String> {
+        let pid = child
+            .id()
+            .ok_or_else(|| "worker exited before joining its cgroup".to_string())?;
+        worker_cgroup::adopt(&self.worker_cgroup_dir, pid).map_err(|error| error.to_string())
+    }
+
     async fn setup_worker(&mut self) -> Result<(), String> {
         // This attempt supersedes a scheduled one; after a permanent failure that deadline would spawn again.
         self.respawn_at = None;
@@ -1956,10 +2009,13 @@ impl DaemonState {
             .env("HOME", &owner.home)
             .env("USER", &owner.name)
             .env("LOGNAME", &owner.name)
-            .env(hopr::CURVY_ZK_DIR_ENV, &self.config.curvy_zk_dir)
-            // std clears the supplementary groups on the uid drop; only the primary gid remains.
-            .uid(owner.uid)
-            .gid(owner.gid);
+            .env(hopr::CURVY_ZK_DIR_ENV, &self.config.curvy_zk_dir);
+        // std clears the supplementary groups on the uid drop; only the primary gid remains.
+        #[cfg(target_os = "linux")]
+        worker_command.uid(owner.uid).gid(owner.gid);
+        // pf passes the worker by this gid; the worker verifies it holds nothing else.
+        #[cfg(target_os = "macos")]
+        worker_command.uid(owner.uid).gid(self.worker_gid);
 
         // Before spawn, so only the startup send can fail with a worker running, and that path kills it.
         parent_socket.set_nonblocking(true).map_err(|err| {
@@ -1988,6 +2044,12 @@ impl DaemonState {
             tracing::error!(error = ?err, uid = owner.uid, "unable to spawn worker process");
             format!("spawn: {err}")
         })?;
+        #[cfg(target_os = "linux")]
+        if let Err(error) = self.adopt_into_worker_cgroup(&child) {
+            tracing::error!(%error, "unable to move the worker into its cgroup");
+            let _ = child.start_kill();
+            return Err(error);
+        }
 
         // root <-> worker communication setup
         tracing::debug!("splitting unix stream into reader and writer halves");
@@ -1997,18 +2059,11 @@ impl DaemonState {
         let mut socket_writer = BufWriter::new(writer_half);
 
         // send initial configuration and resources to worker
-        // Armed means DNS is blocked, so the new worker cannot look Blokli up itself.
-        let killswitch_armed = self.killswitch_armed();
-        let pinned_blokli_ip = self.blokli_ip.filter(|_| killswitch_armed);
-        let pinned_peer_hosts = if killswitch_armed {
-            self.peer_hosts.clone()
-        } else {
-            BTreeMap::new()
-        };
-        let spawn_params = self
-            .cli
-            .spawn_params(pinned_blokli_ip, owner.dirs.clone())
-            .with_pinned_peer_hosts(pinned_peer_hosts);
+        self.refresh_wan().await;
+        let mut spawn_params = self.cli.spawn_params(owner.dirs.clone()).with_wan(self.wan.clone());
+        if self.killswitch_armed() {
+            spawn_params = spawn_params.armed();
+        }
         self.worker_mode = Some(self.mode);
         let delivered = send_to_worker(
             RootToWorker::StartupParams {
@@ -2070,6 +2125,7 @@ impl DaemonState {
             _child_tun_socket: child_tun_socket,
             kill,
         });
+        let _ = self.routing_actor_sender.send(routing_actor::Msg::WorkerStarted).await;
         if let Some(reason) = killswitch_policy::block_on_spawn(&self.policy, self.persisted.secured.is_some()) {
             self.block(reason).await;
         }
@@ -2078,7 +2134,8 @@ impl DaemonState {
 
     /// Asks the routing actor to tear down any active routing and waits for completion,
     /// so callers (disconnect, worker cleanup, shutdown) don't proceed mid-teardown.
-    async fn teardown_any_routing(&self) {
+    async fn teardown_any_routing(&mut self) {
+        self.traffic.set_wan_device(None);
         let (reply_tx, reply_rx) = oneshot::channel();
         let _ = self
             .routing_actor_sender
@@ -2113,12 +2170,10 @@ impl DaemonState {
     }
 
     async fn setup_static_routing(
-        &self,
+        &mut self,
         interface_address: String,
         mtu: u32,
         dns: Option<String>,
-        peer_ips: Vec<Ipv4Addr>,
-        blokli_ip: Ipv4Addr,
     ) -> Result<(String, OwnedFd), String> {
         let (reply_tx, reply_rx) = oneshot::channel();
         let _ = self
@@ -2127,15 +2182,15 @@ impl DaemonState {
                 interface_address,
                 mtu,
                 dns,
-                peer_ips,
-                blokli_ip,
                 reply: reply_tx,
             })
             .await;
-        match reply_rx.await {
-            Ok(res) => res,
-            Err(_) => Err("routing actor dropped reply channel".to_string()),
-        }
+        let tunnel = match reply_rx.await {
+            Ok(res) => res?,
+            Err(_) => return Err("routing actor dropped reply channel".to_string()),
+        };
+        self.traffic.set_wan_device(tunnel.wan_device);
+        Ok((tunnel.interface, tunnel.fd))
     }
 
     /// Ignite runs the countdown, so a carried target must suspend it again right away.
@@ -2401,14 +2456,23 @@ mod tests {
     /// Root as `daemon` builds it, with a routing actor that applies nothing and reports each policy it was sent.
     fn daemon_state(state_dir: &Path) -> (DaemonState, mpsc::UnboundedReceiver<TunnelAccess>) {
         use clap::Parser;
-        let cli =
-            cli::Cli::try_parse_from(["gnosis_vpn-root", "--hopr-blokli-url", "http://127.0.0.1:1"]).expect("cli");
+        #[cfg(target_os = "linux")]
+        let args = vec!["gnosis_vpn-root", "--hopr-blokli-url", "http://127.0.0.1:1"];
+        #[cfg(target_os = "macos")]
+        let args = vec![
+            "gnosis_vpn-root",
+            "--hopr-blokli-url",
+            "http://127.0.0.1:1",
+            "--worker-gid",
+            "26486",
+        ];
+        let cli = cli::Cli::try_parse_from(args).expect("cli");
         let (routing_actor_sender, mut routing_actor) = mpsc::channel(32);
         let (applied_tx, applied_rx) = mpsc::unbounded_channel();
         tokio::spawn(async move {
             while let Some(msg) = routing_actor.recv().await {
                 match msg {
-                    routing_actor::Msg::SetAllowedIps { tunnel, reply, .. } => {
+                    routing_actor::Msg::ApplyPolicy { tunnel, reply, .. } => {
                         let _ = applied_tx.send(tunnel);
                         let _ = reply.send(Ok(()));
                     }
@@ -2424,8 +2488,7 @@ mod tests {
             worker_binary: PathBuf::from("/nonexistent/gnosis_vpn-worker"),
             worker_owner: None,
             killswitch_holder: None,
-            blokli_ip: None,
-            peer_hosts: BTreeMap::new(),
+            wan: WanLink::default(),
             config: config::parse("version = 7").expect("minimal config"),
             mode: ipc::Mode::Normal,
             config_path: PathBuf::from("/nonexistent/config.toml"),
@@ -2453,6 +2516,10 @@ mod tests {
             stop_outcome: None,
             respawn_backoff: killswitch_policy::respawn_backoff(),
             respawn_at: None,
+            #[cfg(target_os = "linux")]
+            worker_cgroup_dir: state_dir.join("worker"),
+            #[cfg(target_os = "macos")]
+            worker_gid: 0,
             state_not_saved: None,
             state_unreadable: false,
         };
@@ -2501,6 +2568,79 @@ mod tests {
         Ok(())
     }
 
+    /// A running worker; the returned lines are what root sends it.
+    fn attach_worker(state: &mut DaemonState) -> anyhow::Result<io::Lines<BufReader<TokioUnixStream>>> {
+        let (root_end, worker_end) = TokioUnixStream::pair()?;
+        let (_, writer_half) = io::split(root_end);
+        let (tun_fd_socket, child_tun_socket) = UnixStream::pair()?;
+        state.worker_child = Some(WorkerChild {
+            socket_writer: BufWriter::new(writer_half),
+            cancel: CancellationToken::new(),
+            tun_fd_socket,
+            _child_tun_socket: child_tun_socket,
+            kill: CancellationToken::new(),
+        });
+        Ok(BufReader::new(worker_end).lines())
+    }
+
+    // Root may start before the network; the servers it brings must reach the worker whatever the policy.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_network_change_hands_only_a_new_wan_link_to_the_worker_in_every_policy() -> anyhow::Result<()> {
+        use routing_actor::{NetworkChange, SessionAction};
+        let servers: Vec<std::net::IpAddr> = vec!["192.0.2.53".parse()?];
+        let policies = [
+            ipc::Policy::Off,
+            ipc::Policy::Blocked {
+                reason: ipc::BlockReason::Reconnecting,
+            },
+            ipc::Policy::Blocked {
+                reason: ipc::BlockReason::Lockdown,
+            },
+            ipc::Policy::Connecting,
+            ipc::Policy::Connected,
+        ];
+        for policy in policies {
+            let dir = tempfile::tempdir()?;
+            let (mut state, _applied) = daemon_state(dir.path());
+            state.policy = policy.clone();
+            let mut worker = attach_worker(&mut state)?;
+
+            let link = WanLink {
+                interface: Some("en0".to_string()),
+                servers: servers.clone(),
+            };
+            let moved = WanLink {
+                interface: Some("en1".to_string()),
+                ..link.clone()
+            };
+            for wan in [link.clone(), link.clone(), WanLink::default(), moved.clone()] {
+                state
+                    .incoming_network_change(NetworkChange {
+                        wan,
+                        session: SessionAction::Keep,
+                    })
+                    .await;
+            }
+            state.worker_child = None;
+
+            let mut sent = Vec::new();
+            while let Some(line) = worker.next_line().await? {
+                sent.push(serde_json::from_str::<RootToWorker>(&line)?);
+            }
+            assert_eq!(sent.len(), 2, "{policy:?}: {sent:?}");
+            assert!(
+                matches!(&sent[0], RootToWorker::Wan(sent_link) if *sent_link == link),
+                "{policy:?}: {sent:?}"
+            );
+            // The interface alone moving is a change: on macOS the worker's sockets are bound to it.
+            assert!(
+                matches!(&sent[1], RootToWorker::Wan(sent_link) if *sent_link == moved),
+                "{policy:?}: {sent:?}"
+            );
+        }
+        Ok(())
+    }
+
     // A persisted target of the old mode would resume after a restart and undo the switch.
     #[tokio::test(flavor = "current_thread")]
     async fn a_mode_switch_lifts_like_disconnect() -> anyhow::Result<()> {
@@ -2538,8 +2678,8 @@ mod tests {
         let (_socket_tx, socket_rx) = mpsc::channel(1);
         let (_config_tx, config_rx) = mpsc::channel(1);
         let (_expired_tx, expired_rx) = mpsc::channel(1);
-        let (_reconnect_tx, reconnect_rx) = mpsc::channel(1);
-        let main_loop = state.daemon_loop(signal_rx, socket_rx, config_rx, expired_rx, reconnect_rx);
+        let (_network_change_tx, network_change_rx) = mpsc::unbounded_channel();
+        let main_loop = state.daemon_loop(signal_rx, socket_rx, config_rx, expired_rx, network_change_rx);
         let _ = time::timeout(Duration::from_millis(1500), main_loop).await;
         assert_eq!(state.policy, ipc::Policy::Connecting, "respawned before its backoff");
 
@@ -2547,8 +2687,8 @@ mod tests {
         let (_socket_tx, socket_rx) = mpsc::channel(1);
         let (_config_tx, config_rx) = mpsc::channel(1);
         let (_expired_tx, expired_rx) = mpsc::channel(1);
-        let (_reconnect_tx, reconnect_rx) = mpsc::channel(1);
-        let main_loop = state.daemon_loop(signal_rx, socket_rx, config_rx, expired_rx, reconnect_rx);
+        let (_network_change_tx, network_change_rx) = mpsc::unbounded_channel();
+        let main_loop = state.daemon_loop(signal_rx, socket_rx, config_rx, expired_rx, network_change_rx);
         let _ = time::timeout(Duration::from_secs(1), main_loop).await;
         assert!(
             killswitch_policy::is_worker_failed(&state.policy),
@@ -2566,7 +2706,7 @@ mod tests {
         let (failing_sender, mut failing_actor) = mpsc::channel(32);
         tokio::spawn(async move {
             while let Some(msg) = failing_actor.recv().await {
-                if let routing_actor::Msg::SetAllowedIps { reply, .. } = msg {
+                if let routing_actor::Msg::ApplyPolicy { reply, .. } = msg {
                     let _ = reply.send(Err("nft failed".to_string()));
                 }
             }
@@ -2684,7 +2824,7 @@ mod tests {
         let (sender, mut receiver) = mpsc::channel(32);
         tokio::spawn(async move {
             while let Some(msg) = receiver.recv().await {
-                if let routing_actor::Msg::SetAllowedIps { reply, .. } = msg {
+                if let routing_actor::Msg::ApplyPolicy { reply, .. } = msg {
                     let _ = reply.send(Err("nft refused".to_string()));
                 }
             }
@@ -2727,13 +2867,7 @@ mod tests {
 
     /// The worker's request for the block, as its core sends it for an accepted connect.
     fn lockdown_request(tunnel: TunnelAccess) -> RequestToRoot {
-        RequestToRoot::KillswitchLockdown {
-            request_id: 1,
-            peer_ips: vec![Ipv4Addr::new(10, 0, 0, 1)],
-            peer_hosts: BTreeMap::new(),
-            blokli_ip: Ipv4Addr::new(10, 0, 0, 2),
-            tunnel,
-        }
+        RequestToRoot::KillswitchLockdown { request_id: 1, tunnel }
     }
 
     /// A Connect sent to the worker and not answered yet.

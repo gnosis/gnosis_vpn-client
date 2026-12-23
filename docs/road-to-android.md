@@ -95,11 +95,10 @@ just boilerplate:
 
 ## Excluding the engine's own traffic from the tunnel
 
-Replaces `routing_actor.rs`'s dynamic peer-IP bypass-route bookkeeping
-entirely — that machinery exists on Linux/macOS because root can't reach
-into the unprivileged worker's socket calls, so it punches holes in the
-routing table from outside instead. That constraint disappears once there's
-one process.
+Plays the role of the worker's identity routing on Linux (its fwmark table)
+and macOS (every worker socket bound to the WAN interface). Root needs that
+split there because the worker is a separate, unprivileged process; with one
+process the engine can opt out of the tunnel itself.
 
 - `VpnService.protect(fd)` needs a raw fd, but `edgli`'s mixnet connections
   go through `libp2p` (both TCP and QUIC/`quinn` transports are in the

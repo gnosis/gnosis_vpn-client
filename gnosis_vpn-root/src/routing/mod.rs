@@ -6,7 +6,6 @@ use thiserror::Error;
 
 use gnosis_vpn_lib::shell_command_ext::{self, Logs};
 
-use std::net::Ipv4Addr;
 use std::os::fd::BorrowedFd;
 
 pub(crate) mod dns;
@@ -95,12 +94,6 @@ pub trait Routing {
     /// endless reconnect loop).
     async fn wan_changed(&mut self) -> Result<bool, Error>;
 
-    /// Add a /32 bypass route for a dynamically-discovered peer IP.
-    /// Called by the routing actor during periodic allowlist refresh.
-    /// Should be a no-op (return Ok) if routing is not yet set up.
-    async fn add_peer_bypass_route(&mut self, ip: Ipv4Addr) -> Result<(), Error>;
-
-    /// Remove the /32 bypass route for a peer IP that is no longer alive.
-    /// Should be a no-op (return Ok) if routing is not yet set up.
-    async fn remove_peer_bypass_route(&mut self, ip: Ipv4Addr) -> Result<(), Error>;
+    /// The WAN interface captured at setup; `None` before setup or after teardown.
+    fn wan_device(&self) -> Option<String>;
 }

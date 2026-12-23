@@ -49,6 +49,8 @@ pub enum Progress {
     Registered(Registration),
     OpenPing,
     StaticWgTunnel,
+    /// Root's name for the TUN device it set up, e.g. `wg0_gnosisvpn` or `utun4`.
+    TunnelInterface(String),
     /// Handle to adjust the active session's SURB balancer, retained on `Up`
     /// so `core` can reconfigure it from live telemetry, not just once here.
     SessionConfigurator(HoprSessionConfigurator),
@@ -177,6 +179,8 @@ pub struct Up {
     pub phase: (SystemTime, Phase),
     pub wireguard: Option<WireGuard>,
     pub registration: Option<Registration>,
+    /// The TUN device root set up for this attempt.
+    pub tunnel_interface: Option<String>,
     /// ICMP pings through the established tunnel; failures drive a reconnect.
     pub tunnel_ping: TunnelPing,
     /// The ping session while connecting, promoted to Main once connected.
@@ -366,6 +370,7 @@ impl Up {
             phase: (SystemTime::now(), Phase::Init),
             wireguard: None,
             registration: None,
+            tunnel_interface: None,
             tunnel_ping: TunnelPing::default(),
             ping_session: None,
             wg_stats: VecDeque::new(),
@@ -674,6 +679,7 @@ impl Up {
             Progress::RelayerSidecar(sidecar) => self.relayer_sidecar = Some(sidecar),
             Progress::KillswitchLockdown => self.phase = (now, Phase::KillswitchLockdown),
             Progress::StaticWgTunnel => self.phase = (now, Phase::EstablishWgTunnel),
+            Progress::TunnelInterface(interface) => self.tunnel_interface = Some(interface),
             Progress::SessionConfigurator(configurator) => self.session_configurator = Some(configurator),
             Progress::AwaitingPayment => self.phase = (now, Phase::AwaitingPayment),
             Progress::Ping => self.phase = (now, Phase::VerifyPing),
@@ -788,6 +794,7 @@ impl Display for Progress {
             Progress::RelayerSidecar(sidecar) => write!(f, "Relayer side-car {} open", sidecar.number),
             Progress::KillswitchLockdown => write!(f, "Activating killswitch"),
             Progress::StaticWgTunnel => write!(f, "Establishing static WireGuard tunnel"),
+            Progress::TunnelInterface(interface) => write!(f, "Tunnel device {interface} set up"),
             Progress::SessionConfigurator(_) => write!(f, "Session configurator retained"),
             Progress::AwaitingPayment => write!(f, "Waiting for the exit to confirm payment"),
             Progress::Ping => write!(f, "Verifying established connection"),

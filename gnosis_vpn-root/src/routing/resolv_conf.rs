@@ -10,8 +10,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-pub(super) const RESOLV_CONF: &str = "/etc/resolv.conf";
-pub(super) const BACKUP: &str = "/etc/resolv.conf.gnosisvpn-backup";
+pub(crate) const RESOLV_CONF: &str = "/etc/resolv.conf";
+pub(crate) const BACKUP: &str = "/etc/resolv.conf.gnosisvpn-backup";
 const MARKER: &str =
     "# nameserver lines set by gnosisvpn while connected; original in /etc/resolv.conf.gnosisvpn-backup";
 

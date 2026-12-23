@@ -6,7 +6,7 @@ pub use edgli::EdgliInitState;
 pub use edgli::hopr_lib;
 pub use edgli::hopr_lib::api::node::HoprState;
 pub use {
-    api::{Hopr, RelayerSidecarHandle},
+    api::{Hopr, RelayerSidecarHandle, WanFollow, network_egress},
     errors::HoprError,
 };
 

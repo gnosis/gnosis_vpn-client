@@ -3,23 +3,14 @@
 //! Serialises all routing and firewall mutations through a single message queue so that
 //! setup, teardown, and policy changes cannot interleave.
 //!
-//! The killswitch allowlist has two tiers:
-//! * **Static floor** (`AppliedPolicy::ips`) — set once at `KillswitchLockdown` time
-//!   (blokli IPs + peers alive at initial connection). Overwritten on reconnect, cleared
-//!   only on explicit disconnect, preserved as-is during a worker crash so the firewall
-//!   stays active until the next successful connection.
-//! * **Dynamic delta** (`Actor::active_bypass`) — peers discovered after initial
-//!   connection. Added and removed by `update_peer_ips`; reset to empty on routing
-//!   teardown. The firewall sees `floor ∪ delta`, so the floor is always allowed even
-//!   when the delta shrinks to zero.
+//! The killswitch passes the worker by identity, and its routing follows the same identity.
 
-use std::collections::HashSet;
-use std::net::{IpAddr, Ipv4Addr};
 use std::os::fd::OwnedFd;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use gnosis_vpn_lib::killswitch::{Firewall, PfWasEnabled, TunnelAccess};
+use gnosis_vpn_lib::killswitch::{self, Firewall, PfWasEnabled, TunnelAccess};
 use gnosis_vpn_lib::shell_command_ext::Logs;
+use gnosis_vpn_lib::wan_resolver::WanLink;
 use gnosis_vpn_lib::wireguard;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time;
@@ -27,6 +18,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::device_monitor::{self, NetworkEvent};
 use crate::routing::{self, Routing};
+use crate::wan_dns;
 
 const DEBOUNCE_SETTLE: Duration = Duration::from_millis(250);
 const DEBOUNCE_MAX: Duration = Duration::from_secs(1);
@@ -36,31 +28,31 @@ pub enum Msg {
         interface_address: String,
         mtu: u32,
         dns: Option<String>,
-        peer_ips: Vec<Ipv4Addr>,
-        /// Real WAN-bound destination the router picks and re-checks the WAN route with.
-        blokli_ip: Ipv4Addr,
-        reply: oneshot::Sender<Result<(String, OwnedFd), String>>,
+        reply: oneshot::Sender<Result<Tunnel, String>>,
     },
     TeardownRouting {
         reply: oneshot::Sender<()>,
     },
-    SetAllowedIps {
-        ips: Vec<IpAddr>,
+    ApplyPolicy {
         tunnel: TunnelAccess,
         lan_lockdown: bool,
         reply: oneshot::Sender<Result<(), String>>,
     },
     DisableKillswitch,
-    /// Fire-and-forget: update the peer-IP bypass routes and killswitch allowlist.
-    /// Sent periodically from Core with a snapshot of announced peer IPv4 addresses.
-    /// The actor applies hysteresis and diffs against its current active set.
-    UpdatePeerIps {
-        peer_ips: Vec<Ipv4Addr>,
-    },
+    WorkerStarted,
+    WorkerExited,
     /// Tear down routing and stop; the firewall stays up when root keeps the block.
     Stop {
         firewall: ExitFirewall,
     },
+}
+
+/// A ready tunnel device, handed to root.
+pub struct Tunnel {
+    pub interface: String,
+    pub fd: OwnedFd,
+    /// The WAN interface the router set up on.
+    pub wan_device: Option<String>,
 }
 
 /// A killswitch that outlives a root: kept for the next one, or reset by name.
@@ -70,19 +62,23 @@ pub enum ExitFirewall {
     Reset,
 }
 
-/// Returned by `Actor::handle` to tell `run` whether to start or stop the device monitor.
-enum MonitorAction {
-    Start,
-    Stop,
+/// A settled burst of network events, as root acts on it.
+#[derive(Debug, PartialEq)]
+pub struct NetworkChange {
+    /// The WAN link now; without servers when none could be read.
+    pub wan: WanLink,
+    pub session: SessionAction,
 }
 
-const PEER_IP_HYSTERESIS_SECS: u64 = 300;
+#[derive(Debug, PartialEq, Eq)]
+pub enum SessionAction {
+    Keep,
+    /// The tunnel or the WAN under it changed.
+    Reconnect,
+}
 
 struct AppliedPolicy {
     tunnel: TunnelAccess,
-    /// Static floor: blokli IPs + peers alive at initial connection.
-    /// Never updated by peer refreshes; overwritten only when a new lockdown fires.
-    ips: Vec<IpAddr>,
     lan_lockdown: bool,
 }
 
@@ -93,17 +89,15 @@ struct Actor {
     firewall: Firewall,
     router: Option<Box<dyn Routing + Send>>,
     applied_policy: Option<AppliedPolicy>,
-    /// Timestamp of the last `update_peer_ips` observation per IP.
-    /// An IP is retained in the allowlist for `PEER_IP_HYSTERESIS_SECS` after last observation.
-    peer_ip_last_seen: std::collections::HashMap<Ipv4Addr, Instant>,
-    /// Dynamic delta above the static floor: peers discovered after initial connection.
-    /// Diffed and reconciled by `update_peer_ips`; reset to empty on routing teardown.
-    active_bypass: HashSet<Ipv4Addr>,
+    /// The only gid the killswitch lets out.
+    #[cfg(target_os = "macos")]
+    worker_gid: u32,
     /// Resolved WireGuard interface name (e.g. "utun8" on macOS, "wg0_gnosisvpn" on Linux).
     /// Populated after a successful routing setup; cleared on teardown.
     wg_interface_name: Option<String>,
     /// What the live router was built for; a matching request reuses the device instead of rebuilding it.
     last_setup: Option<SetupRequest>,
+    worker_running: bool,
 }
 
 /// The parameters that decide whether an existing TUN device can serve a new connection.
@@ -114,24 +108,17 @@ struct SetupRequest {
     dns: Option<String>,
 }
 
-/// Floor ∪ expiring tier, deduplicated and sorted; blokli and the setup snapshot stay allowed when the tier is empty.
-fn allowed_ips(floor: &[IpAddr], active_bypass: &HashSet<Ipv4Addr>) -> Vec<IpAddr> {
-    floor
-        .iter()
-        .copied()
-        .chain(active_bypass.iter().map(|ip| IpAddr::V4(*ip)))
-        .collect::<std::collections::BTreeSet<_>>()
-        .into_iter()
-        .collect()
-}
-
 /// Reuse is only sound when the live device matches and the WAN its bypass routes use is unchanged.
 fn can_reuse(last_setup: Option<&SetupRequest>, request: &SetupRequest, wan_changed: bool) -> bool {
     !wan_changed && last_setup == Some(request)
 }
 
 impl Actor {
-    fn new(kept_recovery_state: Option<PfWasEnabled>, leftover: ExitFirewall) -> Result<Self, String> {
+    fn new(
+        kept_recovery_state: Option<PfWasEnabled>,
+        leftover: ExitFirewall,
+        #[cfg(target_os = "macos")] worker_gid: u32,
+    ) -> Result<Self, String> {
         let mut firewall = Firewall::new().map_err(|e| e.to_string())?;
         firewall.adopt_recovery_state(kept_recovery_state);
         if leftover == ExitFirewall::Keep {
@@ -141,10 +128,11 @@ impl Actor {
             firewall,
             router: None,
             applied_policy: None,
-            peer_ip_last_seen: std::collections::HashMap::new(),
-            active_bypass: HashSet::new(),
+            #[cfg(target_os = "macos")]
+            worker_gid,
             wg_interface_name: None,
             last_setup: None,
+            worker_running: false,
         })
     }
 
@@ -152,41 +140,28 @@ impl Actor {
     // so they run inline. Routing setup/teardown (wg-quick, route changes) is
     // genuinely async and may take seconds — queued messages simply wait,
     // which is exactly the serialization we want.
-    async fn handle(&mut self, msg: Msg) -> Option<MonitorAction> {
+    async fn handle(&mut self, msg: Msg) {
         match msg {
             Msg::SetupRouting {
                 interface_address,
                 mtu,
                 dns,
-                peer_ips,
-                blokli_ip,
                 reply,
             } => {
-                let result = self
-                    .setup_routing(interface_address, mtu, dns, peer_ips, blokli_ip)
-                    .await;
+                let result = self.setup_routing(interface_address, mtu, dns).await;
                 let _ = reply.send(result);
-                None
             }
             Msg::TeardownRouting { reply } => {
                 self.teardown_routing().await;
                 let _ = reply.send(());
-                None
             }
-            Msg::SetAllowedIps {
-                ips,
+            Msg::ApplyPolicy {
                 tunnel,
                 lan_lockdown,
                 reply,
             } => {
-                let result = self.apply_policy(tunnel, ips, lan_lockdown);
-                let start_monitor = result.is_ok();
+                let result = self.apply_policy(tunnel, lan_lockdown);
                 let _ = reply.send(result);
-                if start_monitor {
-                    Some(MonitorAction::Start)
-                } else {
-                    None
-                }
             }
             Msg::DisableKillswitch => {
                 self.applied_policy = None;
@@ -195,14 +170,28 @@ impl Actor {
                 } else {
                     routing::sweep::clear_killswitch();
                 }
-                Some(MonitorAction::Stop)
             }
-            Msg::UpdatePeerIps { peer_ips } => {
-                self.update_peer_ips(peer_ips).await;
-                None
-            }
+            Msg::WorkerStarted => self.worker_running = true,
+            Msg::WorkerExited => self.worker_running = false,
             // `run` intercepts it.
-            Msg::Stop { .. } => None,
+            Msg::Stop { .. } => {}
+        }
+    }
+
+    /// The worker resolves with the WAN's DNS servers in every policy; applied rules re-apply on link changes.
+    fn wants_monitor(&self) -> bool {
+        self.worker_running || self.applied_policy.is_some()
+    }
+
+    async fn settle(&mut self, removed_link: Option<String>) -> NetworkChange {
+        let session = if self.should_reconnect(removed_link).await {
+            SessionAction::Reconnect
+        } else {
+            SessionAction::Keep
+        };
+        NetworkChange {
+            wan: wan_dns::read().await,
+            session,
         }
     }
 
@@ -262,9 +251,7 @@ impl Actor {
         interface_address: String,
         mtu: u32,
         dns: Option<String>,
-        peer_ips: Vec<Ipv4Addr>,
-        blokli_ip: Ipv4Addr,
-    ) -> Result<(String, OwnedFd), String> {
+    ) -> Result<Tunnel, String> {
         let request = SetupRequest {
             interface_address,
             mtu,
@@ -282,7 +269,8 @@ impl Actor {
             mtu,
             dns,
         } = request.clone();
-        let mut router = match routing::static_router(interface_address, mtu, dns, peer_ips, blokli_ip) {
+        let built = routing::static_router(interface_address, mtu, dns);
+        let mut router = match built {
             Ok(router) => router,
             Err(error) => {
                 tracing::error!(?error, "failed to build static router");
@@ -296,6 +284,7 @@ impl Actor {
             .tun_fd()
             .map(|fd| rustix::io::fcntl_dupfd_cloexec(fd, 0))
             .transpose();
+        let wan_device = router.wan_device();
         // store the router even on setup error so partial state can be torn down
         self.router = Some(Box::new(router));
         match res_setup {
@@ -308,7 +297,11 @@ impl Actor {
                         "duplicated TUN fd for worker handoff"
                     );
                     tracing::info!("static routing setup successfully");
-                    Ok((interface_name, fd))
+                    Ok(Tunnel {
+                        interface: interface_name,
+                        fd,
+                        wan_device,
+                    })
                 }
                 Ok(None) => {
                     tracing::error!("routing setup reported success but produced no TUN fd");
@@ -330,7 +323,7 @@ impl Actor {
     }
 
     /// A dup of the live TUN fd keeps the interface, its address and routes - established flows survive.
-    async fn reuse_live_device(&mut self, request: &SetupRequest) -> Option<(String, OwnedFd)> {
+    async fn reuse_live_device(&mut self, request: &SetupRequest) -> Option<Tunnel> {
         let (Some(router), Some(interface_name)) = (self.router.as_mut(), self.wg_interface_name.clone()) else {
             return None;
         };
@@ -347,127 +340,71 @@ impl Actor {
             None => return None,
         };
         tracing::info!(interface = %interface_name, "reusing live tunnel device");
-        Some((interface_name, fd))
+        Some(Tunnel {
+            interface: interface_name,
+            fd,
+            wan_device: router.wan_device(),
+        })
     }
 
     async fn teardown_routing(&mut self) {
         if let Some(ref mut router) = self.router {
-            for ip in self.active_bypass.drain().collect::<Vec<_>>() {
-                if let Err(e) = router.remove_peer_bypass_route(ip).await {
-                    tracing::warn!(error = %e, peer_ip = %ip, "failed to remove dynamic bypass route on teardown");
-                }
-            }
             router.teardown(Logs::Print).await;
         }
         self.router = None;
         self.wg_interface_name = None;
         self.last_setup = None;
-        self.peer_ip_last_seen.clear();
-        self.active_bypass.clear();
     }
 
-    async fn update_peer_ips(&mut self, peer_ips: Vec<Ipv4Addr>) {
-        let now = Instant::now();
-        for ip in &peer_ips {
-            self.peer_ip_last_seen.insert(*ip, now);
-        }
-        self.peer_ip_last_seen
-            .retain(|_, t| now.duration_since(*t) < Duration::from_secs(PEER_IP_HYSTERESIS_SECS));
-
-        let alive: HashSet<Ipv4Addr> = self.peer_ip_last_seen.keys().copied().collect();
-
-        if alive == self.active_bypass {
-            return;
-        }
-
-        let mut reconciled = self.active_bypass.clone();
-        if let Some(ref mut router) = self.router {
-            for ip in alive.difference(&self.active_bypass) {
-                match router.add_peer_bypass_route(*ip).await {
-                    Ok(()) => {
-                        reconciled.insert(*ip);
-                    }
-                    Err(error) => {
-                        tracing::warn!(%error, peer_ip = %ip, "failed to add dynamic peer bypass route");
-                    }
-                }
-            }
-            for ip in self.active_bypass.difference(&alive) {
-                match router.remove_peer_bypass_route(*ip).await {
-                    Ok(()) => {
-                        reconciled.remove(ip);
-                    }
-                    Err(error) => {
-                        tracing::warn!(%error, peer_ip = %ip, "failed to remove dynamic peer bypass route");
-                    }
-                }
-            }
-        }
-        self.active_bypass = reconciled;
-
-        if let Some(ref policy) = self.applied_policy {
-            let combined = allowed_ips(&policy.ips, &self.active_bypass);
-            if let Err(e) = self
-                .firewall
-                .reapply_policy(&policy.tunnel, &combined, policy.lan_lockdown)
-            {
-                tracing::warn!(error = %e, tunnel = ?policy.tunnel, "failed to refresh killswitch after peer allowlist update");
-            } else {
-                tracing::debug!(count = combined.len(), "killswitch peer allowlist refreshed");
-            }
-        }
-    }
-
-    fn apply_policy(&mut self, tunnel: TunnelAccess, ips: Vec<IpAddr>, lan_lockdown: bool) -> Result<(), String> {
-        let ips: Vec<IpAddr> = ips
-            .into_iter()
-            .collect::<std::collections::BTreeSet<_>>()
-            .into_iter()
-            .collect();
+    fn apply_policy(&mut self, tunnel: TunnelAccess, lan_lockdown: bool) -> Result<(), String> {
         let recovery_state = self
             .firewall
             .capture_recovery_state()
             .map_err(|error| error.to_string())?;
         routing::sweep::record_killswitch(recovery_state);
-        // A reused device keeps active_bypass alive; the lockdown must not drop those peers.
-        let combined = allowed_ips(&ips, &self.active_bypass);
+        let policy = AppliedPolicy { tunnel, lan_lockdown };
         // Flushing PF states again would cut the HOPR flows opened while the killswitch was already up.
         let is_first_arm = self.applied_policy.is_none();
-        let result = if is_first_arm {
-            self.firewall.apply_policy(&tunnel, &combined, lan_lockdown)
-        } else {
-            self.firewall.reapply_policy(&tunnel, &combined, lan_lockdown)
-        }
-        .map_err(|e| e.to_string());
-        match result {
+        match self.send_rules(&policy, is_first_arm) {
             Ok(()) => {
-                // Floor only; the expiring tier is re-added on every refresh.
-                self.applied_policy = Some(AppliedPolicy {
-                    tunnel,
-                    ips,
-                    lan_lockdown,
-                });
+                self.applied_policy = Some(policy);
                 Ok(())
             }
             Err(error) => {
-                tracing::error!(?error, "failed to apply killswitch policy");
-                Err(error)
+                tracing::error!(%error, "failed to apply killswitch policy");
+                Err(error.to_string())
             }
         }
     }
 
     fn reapply_policy(&mut self) {
-        let Some(policy) = &self.applied_policy else {
+        let Some(policy) = self.applied_policy.take() else {
             return;
         };
         tracing::info!("re-applying killswitch after network change");
-        let combined = allowed_ips(&policy.ips, &self.active_bypass);
-        if let Err(error) = self
-            .firewall
-            .reapply_policy(&policy.tunnel, &combined, policy.lan_lockdown)
-        {
-            tracing::warn!(?error, "failed to re-apply killswitch after network change");
+        if let Err(error) = self.send_rules(&policy, false) {
+            tracing::warn!(%error, "failed to re-apply killswitch after network change");
         }
+        self.applied_policy = Some(policy);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn send_rules(&mut self, policy: &AppliedPolicy, first_arm: bool) -> Result<(), killswitch::Error> {
+        if first_arm {
+            return self.firewall.apply_policy(&policy.tunnel, policy.lan_lockdown);
+        }
+        self.firewall.reapply_policy(&policy.tunnel, policy.lan_lockdown)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn send_rules(&mut self, policy: &AppliedPolicy, first_arm: bool) -> Result<(), killswitch::Error> {
+        if first_arm {
+            return self
+                .firewall
+                .apply_policy(&policy.tunnel, self.worker_gid, policy.lan_lockdown);
+        }
+        self.firewall
+            .reapply_policy(&policy.tunnel, self.worker_gid, policy.lan_lockdown)
     }
 
     async fn teardown(&mut self, firewall: ExitFirewall) {
@@ -486,13 +423,19 @@ impl Actor {
 
 pub fn start(
     cancel: CancellationToken,
-    reconnect_tx: mpsc::Sender<()>,
+    network_change_tx: mpsc::UnboundedSender<NetworkChange>,
     kept_recovery_state: Option<PfWasEnabled>,
     leftover: ExitFirewall,
+    #[cfg(target_os = "macos")] worker_gid: u32,
 ) -> Result<(mpsc::Sender<Msg>, tokio::task::JoinHandle<()>), String> {
-    let actor = Actor::new(kept_recovery_state, leftover)?;
+    let actor = Actor::new(
+        kept_recovery_state,
+        leftover,
+        #[cfg(target_os = "macos")]
+        worker_gid,
+    )?;
     let (sender, receiver) = mpsc::channel(32);
-    let handle = tokio::spawn(run(actor, receiver, cancel, reconnect_tx));
+    let handle = tokio::spawn(run(actor, receiver, cancel, network_change_tx));
     Ok((sender, handle))
 }
 
@@ -500,10 +443,10 @@ async fn run(
     mut actor: Actor,
     receiver: mpsc::Receiver<Msg>,
     cancel: CancellationToken,
-    reconnect_tx: mpsc::Sender<()>,
+    network_change_tx: mpsc::UnboundedSender<NetworkChange>,
 ) {
     tracing::info!("routing actor started");
-    let exit_firewall = serve(&mut actor, receiver, cancel, reconnect_tx).await;
+    let exit_firewall = serve(&mut actor, receiver, cancel, network_change_tx).await;
     actor.teardown(exit_firewall).await;
 }
 
@@ -512,7 +455,7 @@ async fn serve(
     actor: &mut Actor,
     mut receiver: mpsc::Receiver<Msg>,
     cancel: CancellationToken,
-    reconnect_tx: mpsc::Sender<()>,
+    network_change_tx: mpsc::UnboundedSender<NetworkChange>,
 ) -> ExitFirewall {
     let (network_tx, mut network_rx) = mpsc::unbounded_channel::<NetworkEvent>();
     let mut monitor_cancel: Option<CancellationToken> = None;
@@ -538,29 +481,27 @@ async fn serve(
                         break;
                     }
                     Some(msg) => {
-                        match actor.handle(msg).await {
-                            Some(MonitorAction::Start) => {
-                                if monitor_cancel.is_none() {
-                                    match device_monitor::start(network_tx.clone()) {
-                                        Ok((cancel_dm, _handle)) => {
-                                            tracing::debug!("device monitor started");
-                                            monitor_cancel = Some(cancel_dm);
-                                        }
-                                        Err(error) => tracing::error!(?error, "failed to start device monitor"),
-                                    }
+                        actor.handle(msg).await;
+                        let wants_monitor = actor.wants_monitor();
+                        if wants_monitor && monitor_cancel.is_none() {
+                            match device_monitor::start(network_tx.clone()) {
+                                Ok((cancel_dm, _handle)) => {
+                                    tracing::debug!("device monitor started");
+                                    monitor_cancel = Some(cancel_dm);
+                                    // Changes before the start went unseen, e.g. the network coming up after root.
+                                    debounce.as_mut().reset(time::Instant::now() + DEBOUNCE_SETTLE);
+                                    debounce_pending = true;
                                 }
+                                Err(error) => tracing::error!(?error, "failed to start device monitor"),
                             }
-                            Some(MonitorAction::Stop) => {
-                                if let Some(c) = monitor_cancel.take() {
-                                    c.cancel();
-                                    tracing::debug!("device monitor stopped");
-                                }
-                                debounce_pending = false;
-                                debounce_started = None;
-                                removed_link = None;
-                                burst_affects_firewall = false;
-                            }
-                            None => {}
+                        }
+                        if !wants_monitor && let Some(c) = monitor_cancel.take() {
+                            c.cancel();
+                            tracing::debug!("device monitor stopped");
+                            debounce_pending = false;
+                            debounce_started = None;
+                            removed_link = None;
+                            burst_affects_firewall = false;
                         }
                     }
                     None => {
@@ -595,12 +536,10 @@ async fn serve(
                     actor.reapply_policy();
                 }
                 burst_affects_firewall = false;
-                if actor.should_reconnect(removed_link.take()).await {
-                    tracing::info!("network changed — notifying daemon to reconnect");
-                    let _ = reconnect_tx.send(()).await;
-                } else {
-                    tracing::debug!("network event burst, no reconnect needed");
-                }
+                let change = actor.settle(removed_link.take()).await;
+                tracing::debug!(?change, "network change settled");
+                // Unbounded: root may be awaiting this actor's reply, so a bounded send could deadlock.
+                let _ = network_change_tx.send(change);
             }
         }
     }
@@ -613,12 +552,11 @@ async fn serve(
 
 fn log_network_event(event: &NetworkEvent) {
     match event {
-        NetworkEvent::LinkChanged { index, name } => tracing::info!(index, name, "network link changed"),
-        NetworkEvent::LinkRemoved { index, name } => tracing::info!(index, name, "network link removed"),
-        NetworkEvent::AddressAdded { index, name } => tracing::info!(index, name, "network address added"),
-        NetworkEvent::AddressRemoved { index, name } => tracing::info!(index, name, "network address removed"),
-        // Route events are logged with pid + destination detail at the platform
-        // monitor where the raw message is available; only debug-trace them here.
+        NetworkEvent::LinkChanged { index, name } => tracing::debug!(index, name, "network link changed"),
+        NetworkEvent::LinkRemoved { index, name } => tracing::debug!(index, name, "network link removed"),
+        NetworkEvent::AddressAdded { index, name } => tracing::debug!(index, name, "network address added"),
+        NetworkEvent::AddressRemoved { index, name } => tracing::debug!(index, name, "network address removed"),
+        // The macOS monitor logs route events with pid and destination.
         NetworkEvent::RouteAdded => tracing::debug!("route added"),
         NetworkEvent::RouteRemoved => tracing::debug!("route removed"),
         #[cfg(target_os = "macos")]
@@ -629,7 +567,7 @@ fn log_network_event(event: &NetworkEvent) {
 /// Whether an event can invalidate the applied killswitch rules.
 ///
 /// The PF/nft killswitch references only the loopback, the tunnel interface, and
-/// the allowed IP list - never the routing table - so route add/remove/change
+/// the worker identity - never the routing table - so route add/remove/change
 /// events cannot affect it. Link and address events can (interfaces vanish or
 /// renumber under the rules). Reapplying on route events would re-run the
 /// firewall front-end for every kernel route-cache flap, which on macOS showed
@@ -649,19 +587,6 @@ fn event_affects_firewall(event: &NetworkEvent) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn allowed_ips_keeps_the_floor_and_adds_peers_in_their_grace_period() {
-        let blokli: IpAddr = "34.159.222.233".parse().expect("valid ip");
-        let peer: IpAddr = "34.0.9.226".parse().expect("valid ip");
-        let grace: Ipv4Addr = "35.207.253.58".parse().expect("valid ip");
-        let active_bypass = HashSet::from([grace, "34.0.9.226".parse().expect("valid ip")]);
-        assert_eq!(
-            allowed_ips(&[peer, blokli], &active_bypass),
-            vec![peer, blokli, IpAddr::V4(grace)]
-        );
-        assert_eq!(allowed_ips(&[blokli], &HashSet::new()), vec![blokli]);
-    }
 
     fn request(address: &str) -> SetupRequest {
         SetupRequest {
@@ -687,7 +612,7 @@ mod tests {
         for _ in 0..64 {
             let mut actor = Actor::new(None, ExitFirewall::Reset).expect("actor");
             let (sender, receiver) = mpsc::channel(1);
-            let (reconnect_tx, _reconnect_rx) = mpsc::channel(1);
+            let (network_change_tx, _network_change_rx) = mpsc::unbounded_channel();
             let cancel = CancellationToken::new();
             sender
                 .send(Msg::Stop {
@@ -698,10 +623,55 @@ mod tests {
             cancel.cancel();
 
             assert_eq!(
-                serve(&mut actor, receiver, cancel, reconnect_tx).await,
+                serve(&mut actor, receiver, cancel, network_change_tx).await,
                 ExitFirewall::Reset
             );
         }
+    }
+
+    // A worker in Off still needs the network's DNS servers; rules without a worker still need re-applying.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_device_monitor_watches_while_a_worker_runs_or_rules_hold() {
+        let mut actor = Actor::new(None, ExitFirewall::Reset).expect("actor");
+        assert!(!actor.wants_monitor());
+
+        actor.handle(Msg::WorkerStarted).await;
+        assert!(actor.wants_monitor());
+        actor.handle(Msg::WorkerExited).await;
+        assert!(!actor.wants_monitor());
+
+        actor.applied_policy = Some(AppliedPolicy {
+            tunnel: TunnelAccess::Closed,
+            lan_lockdown: false,
+        });
+        assert!(actor.wants_monitor());
+    }
+
+    // Root may start before the network and before any tunnel: a monitor start counts as a change, without a reconnect.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_device_monitor_start_reports_a_network_change_without_a_tunnel() {
+        let mut actor = Actor::new(None, ExitFirewall::Reset).expect("actor");
+        let (sender, receiver) = mpsc::channel(4);
+        let (change_tx, mut change_rx) = mpsc::unbounded_channel();
+        let cancel = CancellationToken::new();
+        sender.send(Msg::WorkerStarted).await.expect("send");
+        let serving = tokio::spawn(async move { serve(&mut actor, receiver, cancel, change_tx).await });
+
+        let change = time::timeout(Duration::from_secs(5), change_rx.recv())
+            .await
+            .expect("a network change within the debounce")
+            .expect("channel open");
+        assert_eq!(change.session, SessionAction::Keep);
+
+        sender
+            .send(Msg::Stop {
+                firewall: ExitFirewall::Reset,
+            })
+            .await
+            .expect("send");
+        assert_eq!(serving.await.expect("serve"), ExitFirewall::Reset);
     }
 
     #[test]

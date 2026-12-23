@@ -30,7 +30,7 @@ pub struct Candidate {
 }
 
 /// Public interfaces with a routable address; tunnels are excluded since they are not the public path.
-pub fn discover(hopr_peers: &[IpAddr]) -> Vec<Candidate> {
+pub fn discover(wan_device: Option<&str>) -> Vec<Candidate> {
     let mut candidates: Vec<Candidate> = pnet_datalink::interfaces()
         .into_iter()
         .filter(|link| !link.is_loopback() && !is_tunnel_name(&link.name))
@@ -57,16 +57,8 @@ pub fn discover(hopr_peers: &[IpAddr]) -> Vec<Candidate> {
         })
         .collect();
 
-    // With a VPN up the public egress sits on the tunnel; HOPR peers keep their bypass routes via the uplink.
-    let peer_egresses = hopr_peers
-        .iter()
-        .filter_map(|peer| egress_ip_toward(SocketAddr::new(*peer, 443)));
-    let egresses = egress_ip().into_iter().chain(peer_egresses);
-    let addresses: Vec<&[IpAddr]> = candidates
-        .iter()
-        .map(|candidate| candidate.descriptor.addresses.as_slice())
-        .collect();
-    if let Some(index) = default_index(&addresses, egresses) {
+    let descriptors: Vec<&Interface> = candidates.iter().map(|candidate| &candidate.descriptor).collect();
+    if let Some(index) = default_index(&descriptors, egress_ip(), wan_device) {
         candidates[index].descriptor.is_default = true;
     }
 
@@ -74,11 +66,14 @@ pub fn discover(hopr_peers: &[IpAddr]) -> Vec<Candidate> {
     candidates
 }
 
-/// The first egress address owned by a candidate picks it; egresses are tried lazily in order.
-fn default_index(candidates: &[&[IpAddr]], egresses: impl IntoIterator<Item = IpAddr>) -> Option<usize> {
-    egresses
-        .into_iter()
-        .find_map(|egress| candidates.iter().position(|addresses| addresses.contains(&egress)))
+/// The interface owning the public egress; with a VPN up that egress is the tunnel's, so our router's WAN device stands in.
+fn default_index(candidates: &[&Interface], egress: Option<IpAddr>, wan_device: Option<&str>) -> Option<usize> {
+    let owns_egress = |interface: &&Interface| egress.is_some_and(|ip| interface.addresses.contains(&ip));
+    let is_wan_device = |interface: &&Interface| wan_device == Some(interface.name.as_str());
+    candidates
+        .iter()
+        .position(owns_egress)
+        .or_else(|| candidates.iter().position(is_wan_device))
 }
 
 /// The VPN tunnel device owning the default route; shows traffic before the VPN encrypts it.
@@ -323,17 +318,35 @@ mod tests {
         }
     }
 
+    fn interface(name: &str, address: &str) -> Interface {
+        Interface {
+            id: name.to_string(),
+            name: name.to_string(),
+            addresses: vec![address.parse().expect("ip")],
+            is_default: false,
+        }
+    }
+
     #[test]
-    fn default_is_the_first_egress_owned_by_a_public_interface() {
-        let bridge: [IpAddr; 1] = ["172.30.0.1".parse().expect("ip")];
-        let uplink: [IpAddr; 1] = ["192.168.1.20".parse().expect("ip")];
-        let candidates: [&[IpAddr]; 2] = [&bridge, &uplink];
+    fn default_is_the_interface_owning_the_egress() {
+        let bridge = interface("docker0", "172.30.0.1");
+        let uplink = interface("en0", "192.168.1.20");
+        let candidates = [&bridge, &uplink];
+
+        assert_eq!(default_index(&candidates, Some(uplink.addresses[0]), None), Some(1));
+        assert_eq!(default_index(&candidates, None, None), None);
+    }
+
+    #[test]
+    fn connected_the_default_is_our_routers_wan_device() {
+        let bridge = interface("docker0", "172.30.0.1");
+        let uplink = interface("en0", "192.168.1.20");
+        let candidates = [&bridge, &uplink];
         let tunnel_egress: IpAddr = "10.128.0.6".parse().expect("ip");
 
-        assert_eq!(default_index(&candidates, [uplink[0]]), Some(1));
-        // Connected: the public egress is the tunnel's, a peer's bypass route names the uplink.
-        assert_eq!(default_index(&candidates, [tunnel_egress, uplink[0]]), Some(1));
-        assert_eq!(default_index(&candidates, [tunnel_egress]), None);
+        assert_eq!(default_index(&candidates, Some(tunnel_egress), Some("en0")), Some(1));
+        // Another VPN owning the default route without ours: no public interface is the default.
+        assert_eq!(default_index(&candidates, Some(tunnel_egress), None), None);
     }
 
     #[test]

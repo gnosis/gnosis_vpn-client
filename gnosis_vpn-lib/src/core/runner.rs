@@ -7,13 +7,12 @@ use edgli::cowswap;
 use edgli::hopr_lib::HopRouting;
 use edgli::hopr_lib::api::node::HoprState;
 use edgli::hopr_lib::api::types::primitive::prelude::{Address, HoprBalance};
-use edgli::{BlockchainConnectorConfig, EdgliInitState};
-use futures_util::StreamExt;
+use edgli::{BlockchainConnectorConfig, EdgliInitState, EdgliOptions};
 use thiserror::Error;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time;
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::fmt::{self, Display};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -21,10 +20,9 @@ use std::time::Duration;
 
 use crate::compat::SafeModule;
 use crate::connection::destination::{Destination, ExitKey};
-use crate::hopr::api::resolve_peer_host;
 use crate::hopr::blokli_config::BlokliConfig;
 use crate::hopr::types::SessionClientMetadata;
-use crate::hopr::{CowswapConfig, Hopr, HoprError, PixPool, config as hopr_config};
+use crate::hopr::{self, Hopr, HoprError, PixPool, config as hopr_config};
 use crate::probe;
 use crate::route_health::RouteWalk;
 use crate::worker_params::{self, WorkerParams};
@@ -33,10 +31,8 @@ use gnosis_vpn_ipc::StartupIssueKind;
 
 use super::{buy_orders, startup_issue};
 
-/// Announced peers only feed killswitch exemptions, which tolerate a slow refresh.
+/// Announced peers only feed destination geo and the traffic view, which tolerate a slow refresh.
 const ANNOUNCED_PEERS_INTERVAL: Duration = Duration::from_secs(90);
-/// Announced hostnames looked up at the same time.
-const PEER_HOST_RESOLVE_CONCURRENCY: usize = 16;
 /// How soon a Connect button appears after the user turns the other VPN off.
 const OTHER_VPNS_INTERVAL: Duration = Duration::from_secs(5);
 /// Lets a transaction that took the wrap's nonce confirm before the purchase is finished again.
@@ -126,11 +122,6 @@ pub(crate) enum Results {
     },
     AnnouncedPeers {
         res: Result<HashMap<Address, peer::Peer>, Error>,
-    },
-    /// Only the hostnames whose lookup succeeded.
-    PeerHostsResolved {
-        lookup: u64,
-        resolved: HashMap<String, Vec<std::net::Ipv4Addr>>,
     },
     /// One graph walk over every configured destination.
     Routability {
@@ -407,13 +398,12 @@ pub(crate) async fn node_wxhopr_withdraw(
 pub(crate) async fn refuel(
     worker_params: WorkerParams,
     blokli_timeout: Duration,
-    cfg: CowswapConfig,
+    cfg: cowswap::RefuelConfig,
     safe_address: Address,
     attempt: u64,
-    manual: bool,
     results_sender: mpsc::Sender<Results>,
 ) {
-    let res = run_refuel(&worker_params, blokli_timeout, &cfg, safe_address, manual).await;
+    let res = run_refuel(&worker_params, blokli_timeout, &cfg, safe_address).await;
     let _ = results_sender
         .send(Results::Refuel {
             safe: safe_address,
@@ -489,22 +479,6 @@ where
         };
         time::sleep(delay).await;
     }
-}
-
-/// Looks up every announced hostname once.
-pub(crate) async fn resolve_peer_hosts(lookup: u64, hosts: BTreeSet<String>, results_sender: mpsc::Sender<Results>) {
-    let resolved = futures_util::stream::iter(hosts)
-        .map(|host| async move {
-            let ipv4_addrs = resolve_peer_host(&host).await;
-            ipv4_addrs.map(|ipv4_addrs| (host, ipv4_addrs))
-        })
-        .buffer_unordered(PEER_HOST_RESOLVE_CONCURRENCY)
-        .filter_map(std::future::ready)
-        .collect()
-        .await;
-    let _ = results_sender
-        .send(Results::PeerHostsResolved { lookup, resolved })
-        .await;
 }
 
 /// Walks the graph once for every target; a failed walk is reported as such, not as not routable.
@@ -704,18 +678,12 @@ async fn run_node_wxhopr_withdraw(
 async fn run_refuel(
     worker_params: &WorkerParams,
     blokli_timeout: Duration,
-    cfg: &CowswapConfig,
+    cfg: &cowswap::RefuelConfig,
     safe_address: Address,
-    manual: bool,
 ) -> Result<cowswap::Outcome, Error> {
     let chain_key = worker_params.calc_keys().await?.chain_key;
     let endpoint = worker_params.blokli_endpoint(blokli_timeout);
-    let attempt = if manual {
-        cfg.manual_refuel_attempt(worker_params.cow_api_url())
-    } else {
-        cfg.refuel_attempt(worker_params.cow_api_url())
-    };
-    Ok(cowswap::refuel(&endpoint, &chain_key, safe_address, &attempt).await?)
+    Ok(cowswap::refuel(&endpoint, &chain_key, safe_address, cfg).await?)
 }
 
 /// One attempt from the identity on disk, as the refuel: it sends with the node key but not through the node.
@@ -1002,17 +970,15 @@ async fn run_hopr(
         }
     };
 
-    Hopr::new(
-        cfg,
-        keys,
-        blokli_endpoint,
-        blokli_config.into(),
+    let options = EdgliOptions {
+        blokli_connector_config: Some(blokli_config.into()),
         probe_local_addresses,
-        worker_params.ticket_store_file(),
-        visitor,
-    )
-    .await
-    .map_err(Error::from)
+        ticket_store_path: Some(worker_params.ticket_store_file()),
+        network_egress: hopr::network_egress(&worker_params.wan_resolver().link()),
+    };
+    Hopr::new(cfg, keys, blokli_endpoint, options, visitor)
+        .await
+        .map_err(Error::from)
 }
 
 async fn run_create_incentive_operations(
@@ -1120,9 +1086,6 @@ impl Display for Results {
                 Ok(peers) => write!(f, "AnnouncedPeers: {}", peers.len()),
                 Err(err) => write!(f, "AnnouncedPeers: Error({})", err),
             },
-            Results::PeerHostsResolved { lookup, resolved } => {
-                write!(f, "PeerHostsResolved {lookup}: {}", resolved.len())
-            }
             Results::Routability { map } => {
                 let routable = map
                     .values()
@@ -1221,7 +1184,7 @@ mod tests {
         (1..=count)
             .map(|byte| {
                 let address = Address::from([byte; 20]);
-                let peer = peer::Peer::new(address, vec![std::net::Ipv4Addr::new(1, 2, 3, byte)], BTreeSet::new());
+                let peer = peer::Peer::new(address, vec![std::net::Ipv4Addr::new(1, 2, 3, byte)]);
                 (address, peer)
             })
             .collect()

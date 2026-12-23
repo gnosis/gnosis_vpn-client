@@ -7,20 +7,19 @@
 //! - NDP (IPv6 neighbor discovery)
 //! - WireGuard tunnel interface — name-based matching (`meta oifname`/`iifname`)
 //!   so the rule safely no-ops when `wg0_gnosisvpn` doesn't yet exist
-//! - Outbound to each IP in the allowed sets; inbound from them if ESTABLISHED
+//! - The worker's sockets, by the mark its cgroup's BPF program sets; replies by conntrack mark
 
-use std::collections::BTreeSet;
 use std::ffi::CString;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use ipnetwork::{IpNetwork, Ipv6Network};
 
 use super::{LAN_MULTICAST_NETS, LAN_NETS, PfWasEnabled, TunnelAccess};
+use crate::worker_identity::WORKER_MARK;
 use nftnl::{
     Batch, Chain, FinalizedBatch, Hook, MsgType, Policy, ProtoFamily, Rule, Table,
     expr::{self, Payload, Verdict},
     nft_expr,
-    set::Set,
 };
 use thiserror::Error;
 
@@ -34,10 +33,6 @@ const TABLE_NAME: &std::ffi::CStr = c"gnosis_vpn_ks";
 const IN_CHAIN_NAME: &std::ffi::CStr = c"input";
 const OUT_CHAIN_NAME: &std::ffi::CStr = c"output";
 const FORWARD_CHAIN_NAME: &std::ffi::CStr = c"forward";
-const ALLOWED_V4_SET_NAME: &std::ffi::CStr = c"allowed_v4";
-const ALLOWED_V6_SET_NAME: &std::ffi::CStr = c"allowed_v6";
-const ALLOWED_V4_SET_ID: u32 = 1;
-const ALLOWED_V6_SET_ID: u32 = 2;
 
 const DHCPV4_SERVER_PORT: u16 = 67;
 const DHCPV4_CLIENT_PORT: u16 = 68;
@@ -73,8 +68,7 @@ enum Protocol {
 /// Killswitch firewall using nftables.
 ///
 /// Applies a default-drop policy: all traffic blocked unless it matches
-/// loopback, DHCP, NDP, the WireGuard tunnel interface, or an explicitly
-/// listed IP.
+/// loopback, DHCP, NDP, the WireGuard tunnel interface, or the worker's mark.
 pub struct Firewall {
     /// A previous process's table: until an apply of ours succeeds, a failed one must not remove it.
     kept_table: bool,
@@ -99,15 +93,10 @@ impl Firewall {
         self.kept_table = true;
     }
 
-    /// Apply killswitch policy: block everything except `allowed_ips` and infrastructure.
+    /// Apply killswitch policy: block everything except the worker and infrastructure.
     /// When `lan_lockdown` is false, private LAN ranges are also let through.
-    pub fn apply_policy(
-        &mut self,
-        tunnel: &TunnelAccess,
-        allowed_ips: &[IpAddr],
-        lan_lockdown: bool,
-    ) -> Result<(), Error> {
-        let Err(error) = send_policy(tunnel, allowed_ips, lan_lockdown) else {
+    pub fn apply_policy(&mut self, tunnel: &TunnelAccess, lan_lockdown: bool) -> Result<(), Error> {
+        let Err(error) = send_policy(tunnel, lan_lockdown) else {
             self.kept_table = false;
             return Ok(());
         };
@@ -123,13 +112,8 @@ impl Firewall {
 
     /// Re-assert an already applied policy (e.g. after a network change).
     /// Applying is an atomic table replace; on failure the armed lockdown is kept.
-    pub fn reapply_policy(
-        &mut self,
-        tunnel: &TunnelAccess,
-        allowed_ips: &[IpAddr],
-        lan_lockdown: bool,
-    ) -> Result<(), Error> {
-        send_policy(tunnel, allowed_ips, lan_lockdown)
+    pub fn reapply_policy(&mut self, tunnel: &TunnelAccess, lan_lockdown: bool) -> Result<(), Error> {
+        send_policy(tunnel, lan_lockdown)
     }
 
     /// Remove the killswitch table, restoring normal networking.
@@ -150,14 +134,13 @@ impl Firewall {
     }
 }
 
-fn send_policy(tunnel: &TunnelAccess, allowed_ips: &[IpAddr], lan_lockdown: bool) -> Result<(), Error> {
+fn send_policy(tunnel: &TunnelAccess, lan_lockdown: bool) -> Result<(), Error> {
     let table = Table::new(TABLE_NAME, ProtoFamily::Inet);
-    let batch = PolicyBatch::new(&table).finalize(tunnel, allowed_ips, lan_lockdown);
+    let batch = PolicyBatch::new(&table).finalize(tunnel, lan_lockdown);
     send_batch(&batch)
 }
 
 struct PolicyBatch<'a> {
-    table: &'a Table,
     batch: Batch,
     in_chain: Chain<'a>,
     out_chain: Chain<'a>,
@@ -189,7 +172,6 @@ impl<'a> PolicyBatch<'a> {
         batch.add(&forward_chain, MsgType::Add);
 
         PolicyBatch {
-            table,
             batch,
             in_chain,
             out_chain,
@@ -197,8 +179,9 @@ impl<'a> PolicyBatch<'a> {
         }
     }
 
-    fn finalize(mut self, tunnel: &TunnelAccess, allowed_ips: &[IpAddr], lan_lockdown: bool) -> FinalizedBatch {
+    fn finalize(mut self, tunnel: &TunnelAccess, lan_lockdown: bool) -> FinalizedBatch {
         self.add_loopback_rules();
+        self.add_worker_rules();
         // The DHCP and NDP exceptions match any interface, so the tunnel verdict must come first.
         match tunnel {
             TunnelAccess::Closed => {}
@@ -207,7 +190,6 @@ impl<'a> PolicyBatch<'a> {
         }
         self.add_dhcp_client_rules();
         self.add_ndp_rules();
-        self.add_allowed_ip_rules(allowed_ips);
         if !lan_lockdown {
             self.add_lan_rules();
         }
@@ -222,6 +204,22 @@ impl<'a> PolicyBatch<'a> {
 
         let mut in_rule = Rule::new(&self.in_chain);
         check_iface_by_name(&mut in_rule, Direction::In, "lo");
+        in_rule.add_expr(&Verdict::Accept);
+        self.batch.add(&in_rule, MsgType::Add);
+    }
+
+    /// The worker passes by identity in every state; replies follow the conntrack mark set on the way out.
+    fn add_worker_rules(&mut self) {
+        let mut out_rule = Rule::new(&self.out_chain);
+        out_rule.add_expr(&nft_expr!(meta mark));
+        out_rule.add_expr(&nft_expr!(cmp == WORKER_MARK));
+        out_rule.add_expr(&nft_expr!(ct mark set));
+        out_rule.add_expr(&Verdict::Accept);
+        self.batch.add(&out_rule, MsgType::Add);
+
+        let mut in_rule = Rule::new(&self.in_chain);
+        in_rule.add_expr(&nft_expr!(ct mark));
+        in_rule.add_expr(&nft_expr!(cmp == WORKER_MARK));
         in_rule.add_expr(&Verdict::Accept);
         self.batch.add(&in_rule, MsgType::Add);
     }
@@ -425,66 +423,6 @@ impl<'a> PolicyBatch<'a> {
             self.batch.add(&rule, MsgType::Add);
         }
     }
-
-    fn add_allowed_ip_rules(&mut self, allowed_ips: &[IpAddr]) {
-        // Sets keep the batch size fixed; one ACKed rule per IP overflowed the netlink socket (ENOBUFS).
-        // Set elements are created with NLM_F_EXCL, so a duplicate would fail the batch.
-        let unique_ips: BTreeSet<IpAddr> = allowed_ips.iter().copied().collect();
-
-        let mut v4_set =
-            Set::<Ipv4Addr>::new_named(ALLOWED_V4_SET_NAME, ALLOWED_V4_SET_ID, self.table, ProtoFamily::Inet);
-        let mut v6_set =
-            Set::<Ipv6Addr>::new_named(ALLOWED_V6_SET_NAME, ALLOWED_V6_SET_ID, self.table, ProtoFamily::Inet);
-        for ip in unique_ips {
-            match ip {
-                IpAddr::V4(addr) => v4_set.add(&addr),
-                IpAddr::V6(addr) => v6_set.add(&addr),
-            }
-        }
-        self.batch.add(&v4_set, MsgType::Add);
-        self.batch.add_iter(v4_set.elems_iter(), MsgType::Add);
-        self.batch.add(&v6_set, MsgType::Add);
-        self.batch.add_iter(v6_set.elems_iter(), MsgType::Add);
-
-        let v4_lookup = expr::Lookup::new(&v4_set);
-        self.add_set_rules(
-            libc::NFPROTO_IPV4 as u8,
-            &v4_lookup,
-            nft_expr!(payload ipv4 daddr),
-            nft_expr!(payload ipv4 saddr),
-        );
-        let v6_lookup = expr::Lookup::new(&v6_set);
-        self.add_set_rules(
-            libc::NFPROTO_IPV6 as u8,
-            &v6_lookup,
-            nft_expr!(payload ipv6 daddr),
-            nft_expr!(payload ipv6 saddr),
-        );
-    }
-
-    fn add_set_rules(&mut self, nfproto: u8, lookup: &expr::Lookup, daddr: Payload, saddr: Payload) {
-        // Allow all outgoing traffic to a listed IP
-        let mut out_rule = Rule::new(&self.out_chain);
-        out_rule.add_expr(&nft_expr!(meta nfproto));
-        out_rule.add_expr(&nft_expr!(cmp == nfproto));
-        out_rule.add_expr(&daddr);
-        out_rule.add_expr(lookup);
-        out_rule.add_expr(&Verdict::Accept);
-        self.batch.add(&out_rule, MsgType::Add);
-
-        // Allow incoming traffic from a listed IP only if ESTABLISHED (return traffic only)
-        let established_bits = nftnl::expr::ct::States::ESTABLISHED.bits();
-        let mut in_rule = Rule::new(&self.in_chain);
-        in_rule.add_expr(&nft_expr!(meta nfproto));
-        in_rule.add_expr(&nft_expr!(cmp == nfproto));
-        in_rule.add_expr(&saddr);
-        in_rule.add_expr(lookup);
-        in_rule.add_expr(&nft_expr!(ct state));
-        in_rule.add_expr(&nft_expr!(bitwise mask established_bits, xor 0u32));
-        in_rule.add_expr(&nft_expr!(cmp != 0u32));
-        in_rule.add_expr(&Verdict::Accept);
-        self.batch.add(&in_rule, MsgType::Add);
-    }
 }
 
 /// Match interface by name (safe to use for non-existent interfaces — rule simply never matches).
@@ -600,16 +538,7 @@ fn send_batch(batch: &FinalizedBatch) -> Result<(), Error> {
 mod tests {
     use super::*;
 
-    fn mixed_ips(count: u32) -> Vec<IpAddr> {
-        (0..count)
-            .map(|i| match i % 2 {
-                0 => IpAddr::V4(Ipv4Addr::from(0x0a00_0000 + i)),
-                _ => IpAddr::V6(Ipv6Addr::from(
-                    0x2001_0db8_0000_0000_0000_0000_0000_0000u128 + u128::from(i),
-                )),
-            })
-            .collect()
-    }
+    use std::net::Ipv4Addr;
 
     fn open_tunnel() -> TunnelAccess {
         TunnelAccess::Open {
@@ -626,52 +555,108 @@ mod tests {
         };
         let count = |batch: &FinalizedBatch| batch.sequence_numbers().len();
         for lan_lockdown in [true, false] {
-            let closed = PolicyBatch::new(&table).finalize(&TunnelAccess::Closed, &[], lan_lockdown);
-            let gateway = PolicyBatch::new(&table).finalize(&gateway_only, &[], lan_lockdown);
-            let open = PolicyBatch::new(&table).finalize(&open_tunnel(), &[], lan_lockdown);
+            let closed = PolicyBatch::new(&table).finalize(&TunnelAccess::Closed, lan_lockdown);
+            let gateway = PolicyBatch::new(&table).finalize(&gateway_only, lan_lockdown);
+            let open = PolicyBatch::new(&table).finalize(&open_tunnel(), lan_lockdown);
 
             assert_eq!(count(&gateway) - count(&closed), 6);
             assert_eq!(count(&open) - count(&closed), 4);
         }
     }
 
-    #[test]
-    fn policy_batch_size_does_not_grow_with_allowed_ips() {
-        let table = Table::new(TABLE_NAME, ProtoFamily::Inet);
-        let without_ips = PolicyBatch::new(&table).finalize(&open_tunnel(), &[], false);
-        let with_ips = PolicyBatch::new(&table).finalize(&open_tunnel(), &mixed_ips(500), false);
+    const TEST_NET_IFACE: &str = "gvpntest0";
+    const PUBLIC_HOST: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 7);
 
-        let grown = with_ips.sequence_numbers().len() - without_ips.sequence_numbers().len();
-        assert!(grown <= 4, "batch grew by {grown} messages for 500 allowed IPs");
+    /// Routes 198.51.100.0/24 into a dummy link, so a send reaches the output hook; dropping it deletes the link.
+    struct TestNet;
+
+    fn route_test_net() -> TestNet {
+        ip(&["link", "add", TEST_NET_IFACE, "type", "dummy"]);
+        let net = TestNet;
+        ip(&["link", "set", TEST_NET_IFACE, "up"]);
+        ip(&["route", "replace", "198.51.100.0/24", "dev", TEST_NET_IFACE]);
+        net
+    }
+
+    // Later tests in the same namespace, root's routing tests among them, must not route through this link.
+    impl Drop for TestNet {
+        fn drop(&mut self) {
+            let _ = std::process::Command::new("ip")
+                .args(["link", "del", TEST_NET_IFACE])
+                .status();
+        }
+    }
+
+    fn ip(args: &[&str]) {
+        let status = std::process::Command::new("ip").args(args).status().expect("ip");
+        assert!(status.success(), "ip {args:?}");
+    }
+
+    fn send_udp(to: Ipv4Addr, mark: Option<u32>) -> std::io::Result<usize> {
+        let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::DGRAM, None)?;
+        if let Some(mark) = mark {
+            socket.set_mark(mark).expect("set SO_MARK");
+        }
+        let address = std::net::SocketAddrV4::new(to, 9);
+        socket.send_to(b"probe", &address.into())
+    }
+
+    // Needs CAP_NET_ADMIN: unshare -rn <test binary> --ignored --test-threads=1 netns_
+    #[test]
+    #[ignore]
+    fn netns_unmarked_traffic_is_dropped() {
+        let _net = route_test_net();
+        let mut firewall = Firewall::new().expect("firewall");
+        firewall
+            .apply_policy(&TunnelAccess::Closed, true)
+            .expect("apply policy");
+
+        let sent = send_udp(PUBLIC_HOST, None);
+        firewall.reset_policy().expect("reset policy");
+
+        let error = sent.expect_err("unmarked send passed the killswitch");
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+    }
+
+    // Needs CAP_NET_ADMIN: unshare -rn <test binary> --ignored --test-threads=1 netns_
+    #[test]
+    #[ignore]
+    fn netns_marked_worker_traffic_passes_to_any_address() {
+        let _net = route_test_net();
+        let mut firewall = Firewall::new().expect("firewall");
+        firewall
+            .apply_policy(&TunnelAccess::Closed, true)
+            .expect("apply policy");
+
+        let sent = send_udp(PUBLIC_HOST, Some(WORKER_MARK));
+        firewall.reset_policy().expect("reset policy");
+
+        sent.expect("marked send was dropped");
     }
 
     // Needs CAP_NET_ADMIN; a throwaway user+net namespace works: unshare -rn <test binary> --ignored
     #[test]
     #[ignore]
-    fn arms_with_500_allowed_ips() {
+    fn arms_and_rearms_every_tunnel_state() {
         let mut firewall = Firewall::new().expect("firewall");
         let gateway_only = TunnelAccess::GatewayOnly {
             interface: "wg0_gnosisvpn".into(),
             gateway: IpAddr::V4(Ipv4Addr::new(10, 128, 0, 1)),
         };
-        firewall
-            .apply_policy(&gateway_only, &mixed_ips(500), true)
-            .expect("apply policy");
-        firewall
-            .reapply_policy(&open_tunnel(), &mixed_ips(500), true)
-            .expect("reapply policy");
+        firewall.apply_policy(&gateway_only, true).expect("apply policy");
+        firewall.reapply_policy(&open_tunnel(), true).expect("reapply policy");
         firewall.reset_policy().expect("reset policy");
     }
 
     // Root's startup block must not remove the table that kept the host blocked so far.
-    // Needs a throwaway user+net namespace with `ip` on PATH: unshare -rn <test binary> a_failed_first_apply --ignored
+    // Needs CAP_NET_ADMIN: unshare -rn <test binary> --ignored --test-threads=1 netns_
     #[test]
     #[ignore]
-    fn a_failed_first_apply_leaves_an_adopted_table_in_place() {
-        let _lan = TestLan::add();
+    fn netns_a_failed_first_apply_leaves_an_adopted_table_in_place() {
+        let _net = route_test_net();
         let mut previous_root = Firewall::new().expect("firewall");
         previous_root
-            .apply_policy(&TunnelAccess::Closed, &[], true)
+            .apply_policy(&TunnelAccess::Closed, true)
             .expect("apply policy");
         let mut firewall = Firewall::new().expect("firewall");
         firewall.adopt_kept_policy();
@@ -680,62 +665,32 @@ mod tests {
             interface: "x".repeat(16),
         };
 
-        let applied = firewall.apply_policy(&rejected, &[], true);
-        let sent = send_to_lan_server(5067);
+        let applied = firewall.apply_policy(&rejected, true);
+        let sent = send_udp(PUBLIC_HOST, None);
         firewall.reset_policy().expect("reset policy");
 
         assert!(applied.is_err());
         assert_eq!(sent.map_err(|error| error.raw_os_error()), Err(Some(libc::EPERM)));
     }
 
-    /// The dummy LAN at 192.0.2.0/24; dropping it deletes the link so the next test in the namespace can add it again.
-    struct TestLan;
-
-    impl TestLan {
-        fn add() -> TestLan {
-            ip("link add gvpn-lan type dummy");
-            let lan = TestLan;
-            ip("addr add 192.0.2.2/24 dev gvpn-lan");
-            ip("link set gvpn-lan up");
-            lan
-        }
-    }
-
-    impl Drop for TestLan {
-        fn drop(&mut self) {
-            let _ = std::process::Command::new("ip")
-                .args(["link", "del", "gvpn-lan"])
-                .status();
-        }
-    }
-
-    fn ip(args: &str) {
-        let status = std::process::Command::new("ip")
-            .args(args.split(' '))
-            .status()
-            .expect("ip");
-        assert!(status.success(), "ip {args}");
-    }
-
-    /// Sends one UDP datagram from `src_port` to the test LAN's DHCP server address.
-    fn send_to_lan_server(src_port: u16) -> std::io::Result<usize> {
+    fn send_to_dhcp_server(src_port: u16) -> std::io::Result<usize> {
         let socket = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, src_port))?;
-        socket.send_to(b"dhcp", (Ipv4Addr::new(192, 0, 2, 1), DHCPV4_SERVER_PORT))
+        socket.send_to(b"dhcp", (PUBLIC_HOST, DHCPV4_SERVER_PORT))
     }
 
     // A unicast renew goes straight to the server; dropping it delays the lease to the broadcast rebind.
-    // Needs a throwaway user+net namespace with `ip` on PATH: unshare -rn <test binary> --ignored --test-threads=1
+    // Needs CAP_NET_ADMIN: unshare -rn <test binary> --ignored --test-threads=1 netns_
     #[test]
     #[ignore]
-    fn lan_lockdown_lets_a_unicast_dhcp_renew_reach_the_server() {
-        let _lan = TestLan::add();
+    fn netns_unicast_dhcp_renew_reaches_the_server() {
+        let _net = route_test_net();
         let mut firewall = Firewall::new().expect("firewall");
         firewall
-            .apply_policy(&TunnelAccess::Closed, &[], true)
+            .apply_policy(&TunnelAccess::Closed, true)
             .expect("apply policy");
 
-        let other_port = send_to_lan_server(5067);
-        let renew = send_to_lan_server(DHCPV4_CLIENT_PORT);
+        let other_port = send_to_dhcp_server(5067);
+        let renew = send_to_dhcp_server(DHCPV4_CLIENT_PORT);
         firewall.reset_policy().expect("reset policy");
 
         assert_eq!(other_port.map_err(|error| error.raw_os_error()), Err(Some(libc::EPERM)));
@@ -743,15 +698,15 @@ mod tests {
     }
 
     // The renew exception names IPv4's DHCP ports; an IPv6 datagram between them is no DHCP.
-    // Needs a throwaway user+net namespace with `ip` on PATH: unshare -rn <test binary> --ignored --test-threads=1
+    // Needs CAP_NET_ADMIN: unshare -rn <test binary> --ignored --test-threads=1 netns_
     #[test]
     #[ignore]
-    fn the_block_drops_ipv6_between_the_dhcpv4_ports() {
-        let _lan = TestLan::add();
-        ip("addr add 2001:db8::2/64 dev gvpn-lan nodad");
+    fn netns_ipv6_between_the_dhcpv4_ports_is_dropped() {
+        let _net = route_test_net();
+        ip(&["addr", "add", "2001:db8::2/64", "dev", TEST_NET_IFACE, "nodad"]);
         let mut firewall = Firewall::new().expect("firewall");
         firewall
-            .apply_policy(&TunnelAccess::Closed, &[], true)
+            .apply_policy(&TunnelAccess::Closed, true)
             .expect("apply policy");
 
         let sent = std::net::UdpSocket::bind((Ipv6Addr::UNSPECIFIED, DHCPV4_CLIENT_PORT)).and_then(|socket| {
@@ -765,32 +720,36 @@ mod tests {
         assert_eq!(sent.map_err(|error| error.raw_os_error()), Err(Some(libc::EPERM)));
     }
 
-    /// A veth pair whose far end forwards to the test LAN, so packets this host sends from 198.51.100.1 arrive as forwarded.
+    const HOP_SOURCE: &str = "203.0.113.1";
+
+    /// A veth pair whose far end forwards to the test net, so packets this host sends from 203.0.113.1 arrive as forwarded.
     struct ForwardingHop;
 
     impl ForwardingHop {
         fn add() -> ForwardingHop {
-            ip("link add gvpn-va type veth peer name gvpn-vb");
+            ip(&["link", "add", "gvpn-va", "type", "veth", "peer", "name", "gvpn-vb"]);
             let hop = ForwardingHop;
-            ip("addr add 198.51.100.1/24 dev gvpn-va");
-            ip("link set gvpn-va up");
-            ip("link set gvpn-vb up");
+            ip(&["addr", "add", "203.0.113.1/24", "dev", "gvpn-va"]);
+            ip(&["link", "set", "gvpn-va", "up"]);
+            ip(&["link", "set", "gvpn-vb", "up"]);
             sysctl("net/ipv4/ip_forward", "1");
             sysctl("net/ipv4/conf/all/rp_filter", "0");
             sysctl("net/ipv4/conf/gvpn-vb/rp_filter", "0");
             sysctl("net/ipv4/conf/gvpn-vb/accept_local", "1");
             let far_end_mac = link_field("gvpn-vb", |link| link["address"].as_str().map(str::to_string));
-            ip(&format!("neigh add 192.0.2.1 lladdr {far_end_mac} dev gvpn-va"));
-            ip("route add 192.0.2.1 dev gvpn-va table 100");
-            ip("rule add from 198.51.100.1 iif lo lookup 100");
+            let public_host = PUBLIC_HOST.to_string();
+            ip(&["neigh", "add", &public_host, "lladdr", &far_end_mac, "dev", "gvpn-va"]);
+            ip(&["route", "add", &public_host, "dev", "gvpn-va", "table", "100"]);
+            ip(&["rule", "add", "from", HOP_SOURCE, "iif", "lo", "lookup", "100"]);
             hop
         }
 
         /// Sends one DHCP-shaped datagram that leaves through the hop and comes back in to be forwarded.
-        fn send_to_lan_server(&self) {
-            let socket = std::net::UdpSocket::bind((Ipv4Addr::new(198, 51, 100, 1), DHCPV4_CLIENT_PORT)).expect("bind");
+        fn send_to_dhcp_server(&self) {
+            let source: Ipv4Addr = HOP_SOURCE.parse().expect("hop source");
+            let socket = std::net::UdpSocket::bind((source, DHCPV4_CLIENT_PORT)).expect("bind");
             socket
-                .send_to(b"dhcp", (Ipv4Addr::new(192, 0, 2, 1), DHCPV4_SERVER_PORT))
+                .send_to(b"dhcp", (PUBLIC_HOST, DHCPV4_SERVER_PORT))
                 .expect("the output chain lets the renew out");
         }
     }
@@ -798,7 +757,7 @@ mod tests {
     impl Drop for ForwardingHop {
         fn drop(&mut self) {
             let _ = std::process::Command::new("ip")
-                .args(["rule", "del", "from", "198.51.100.1", "iif", "lo", "lookup", "100"])
+                .args(["rule", "del", "from", HOP_SOURCE, "iif", "lo", "lookup", "100"])
                 .status();
             let _ = std::process::Command::new("ip")
                 .args(["link", "del", "gvpn-va"])
@@ -819,31 +778,31 @@ mod tests {
         field(&links[0]).expect("link field")
     }
 
-    fn lan_tx_packets() -> u64 {
-        link_field("gvpn-lan", |link| link["stats64"]["tx"]["packets"].as_u64())
+    fn test_net_tx_packets() -> u64 {
+        link_field(TEST_NET_IFACE, |link| link["stats64"]["tx"]["packets"].as_u64())
     }
 
     // A VM or container behind this host must not reach any :67 past the block, only the broadcast.
-    // Needs a throwaway user+net namespace with `ip` on PATH: unshare -rn <test binary> --ignored --test-threads=1
+    // Needs CAP_NET_ADMIN: unshare -rn <test binary> --ignored --test-threads=1 netns_
     #[test]
     #[ignore]
-    fn the_block_drops_a_forwarded_unicast_to_a_dhcp_server_port() {
-        let _lan = TestLan::add();
+    fn netns_a_forwarded_unicast_to_a_dhcp_server_port_is_dropped() {
+        let _net = route_test_net();
         let hop = ForwardingHop::add();
         let mut firewall = Firewall::new().expect("firewall");
 
-        let before_block = lan_tx_packets();
-        hop.send_to_lan_server();
+        let before_block = test_net_tx_packets();
+        hop.send_to_dhcp_server();
         std::thread::sleep(std::time::Duration::from_millis(200));
-        let forwarded_unblocked = lan_tx_packets() - before_block;
+        let forwarded_unblocked = test_net_tx_packets() - before_block;
 
         firewall
-            .apply_policy(&TunnelAccess::Closed, &[], true)
+            .apply_policy(&TunnelAccess::Closed, true)
             .expect("apply policy");
-        let before = lan_tx_packets();
-        hop.send_to_lan_server();
+        let before = test_net_tx_packets();
+        hop.send_to_dhcp_server();
         std::thread::sleep(std::time::Duration::from_millis(200));
-        let forwarded_blocked = lan_tx_packets() - before;
+        let forwarded_blocked = test_net_tx_packets() - before;
         firewall.reset_policy().expect("reset policy");
 
         assert_eq!(forwarded_unblocked, 1, "the hop forwards without the block");

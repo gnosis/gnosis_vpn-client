@@ -35,6 +35,7 @@ use crate::peer::Peer;
 use crate::probe::{self, OpenRetries, OurSlot, Probe};
 use crate::recent_exits::RecentExits;
 use crate::route_health::RouteHealth;
+use crate::wan_resolver::WanLink;
 use crate::worker_params::{self, WorkerParams};
 use crate::{balance, foreign_vpn, log_output, wire, wireguard};
 
@@ -194,13 +195,8 @@ pub struct Core {
     pix_funding: Option<tokio::task::JoinHandle<()>>,
     channel_maintenance: channel_maintenance::Supervisor,
     route_healths: HashMap<ExitKey, RouteHealth>,
-    /// Last non-empty announced peers, kept for geo between fetches; None holds connects, as arming without it cuts every peer.
+    /// Last non-empty announced peers, kept for geo and the traffic view between fetches.
     announced_peers: Option<HashMap<Address, Peer>>,
-    /// What each announced hostname last resolved to.
-    peer_hosts: HashMap<String, Vec<net::Ipv4Addr>>,
-    peer_hosts_lookup: u64,
-    /// A connect waits for it, or hostname peers would miss the lockdown.
-    pending_peer_hosts_lookup: Option<u64>,
     /// Live probe of the target's exit; the connection registers over its session and degrades it on disconnect.
     connection_probe: Option<Probe>,
     /// The one live probe of another exit, from `probe <id>`.
@@ -366,7 +362,6 @@ impl Core {
         let target = target_dest_id;
 
         let (incoming_sender, incoming_receiver) = mpsc::channel(32);
-        let pinned_peer_hosts = worker_params.pinned_peer_hosts();
         let core = Core {
             // config data
             config,
@@ -434,9 +429,6 @@ impl Core {
             pending_unregisters: Vec::new(),
             route_healths,
             announced_peers: None,
-            peer_hosts: pinned_peer_hosts,
-            peer_hosts_lookup: 0,
-            pending_peer_hosts_lookup: None,
             connection_probe: None,
             user_probe: None,
             last_discovery: None,
@@ -459,18 +451,21 @@ impl Core {
     /// Every destination's country from the announced addresses of its exit.
     fn refresh_geo(&mut self) {
         let Some(peers) = &self.announced_peers else { return };
-        let announced_ipv4 = peer_ipv4_addrs(peers, &self.peer_hosts);
+        let announced_ipv4 = peers
+            .iter()
+            .map(|(address, peer)| (*address, peer.ipv4_addrs.clone()))
+            .collect();
         self.config.destinations.refresh_geo(&announced_ipv4, &self.geoip);
     }
 
-    /// Every announced peer address, the allowlist of the killswitch and the bypass routes.
+    /// Every announced peer address, for the traffic view.
     fn peer_ips(&self) -> Vec<net::Ipv4Addr> {
         let Some(peers) = &self.announced_peers else {
             return Vec::new();
         };
-        let peer_ips: BTreeSet<net::Ipv4Addr> = peer_ipv4_addrs(peers, &self.peer_hosts)
-            .into_values()
-            .flatten()
+        let peer_ips: BTreeSet<net::Ipv4Addr> = peers
+            .values()
+            .flat_map(|peer| peer.ipv4_addrs.iter().copied())
             .collect();
         peer_ips.into_iter().collect()
     }
@@ -483,25 +478,6 @@ impl Core {
             .await;
     }
 
-    /// Only while unarmed: the system resolver then goes over the WAN, never through the exit's tunnel DNS.
-    fn spawn_peer_hosts_resolve(&mut self, results_sender: &mpsc::Sender<Results>) {
-        let Some(peers) = &self.announced_peers else { return };
-        let hosts: BTreeSet<String> = peers.values().flat_map(|peer| peer.hosts.iter().cloned()).collect();
-        if self.killswitch_armed || hosts.is_empty() {
-            return;
-        }
-        self.peer_hosts_lookup += 1;
-        let lookup = self.peer_hosts_lookup;
-        self.pending_peer_hosts_lookup = Some(lookup);
-        let cancel = self.cancel_on_shutdown.clone();
-        let results_sender = results_sender.clone();
-        tokio::spawn(async move {
-            cancel
-                .run_until_cancelled(runner::resolve_peer_hosts(lookup, hosts, results_sender))
-                .await
-        });
-    }
-
     /// The old connection's requests die with it; a connect still waiting for root's block is the user's next one.
     fn drop_connection_responders(&mut self) {
         self.responders
@@ -510,17 +486,9 @@ impl Core {
 
     /// The connect's own request and the runner's re-assert for reconnects and retries.
     async fn request_lockdown(&mut self, tunnel: crate::killswitch::TunnelAccess, responder: Responder) {
-        // Answers from here on may come through the exit's tunnel DNS.
-        self.pending_peer_hosts_lookup = None;
         let request_id = self.next_request_id();
         self.responders.insert(request_id, responder);
-        let request = RequestToRoot::KillswitchLockdown {
-            request_id,
-            peer_ips: self.peer_ips(),
-            peer_hosts: self.peer_hosts.clone().into_iter().collect(),
-            blokli_ip: self.worker_params.blokli_ip(),
-            tunnel,
-        };
+        let request = RequestToRoot::KillswitchLockdown { request_id, tunnel };
         let _ = self.outgoing_sender.send(CoreToWorker::RequestToRoot(request)).await;
     }
 
@@ -702,6 +670,21 @@ impl Core {
                 true
             }
 
+            WorkerToCore::Wan(link) => {
+                let Some(hopr) = &self.hopr else {
+                    return true;
+                };
+                match hopr.follow_wan(&link) {
+                    hopr::WanFollow::InPlace => true,
+                    // edgli fixes its egress at start, so only a new worker follows the new one.
+                    hopr::WanFollow::NewNode => {
+                        tracing::info!(interface = ?link.interface, "WAN egress changed - exiting so root restarts the worker on it");
+                        self.shut_down().await;
+                        false
+                    }
+                }
+            }
+
             WorkerToCore::ForceReconnect => {
                 let active_conn = match self.phase.clone() {
                     Phase::Connected(conn) => Some(conn),
@@ -828,7 +811,6 @@ impl Core {
                     WorkerCommand::Disconnect => {
                         // Root lifts the killswitch on every disconnect.
                         self.killswitch_armed = false;
-                        self.spawn_peer_hosts_resolve(results_sender);
                         self.target = None;
                         self.target_since = None;
                         self.reconnecting_since = None;
@@ -1159,57 +1141,20 @@ impl Core {
             }
 
             Results::AnnouncedPeers { res } => match res {
-                // Never a real network: keeping the last snapshot beats arming with no peers.
+                // Never a real network: the last snapshot still places destinations.
                 Ok(peers) if peers.is_empty() => {
                     tracing::warn!("fetched no announced peers - keeping the last snapshot");
-                    self.note_peers_unavailable("no announced peers".to_string());
                 }
                 Ok(peers) => {
-                    let num_hosts = peers.values().filter(|peer| !peer.hosts.is_empty()).count();
-                    tracing::info!(num_announced = %peers.len(), num_hosts, "fetched announced peers");
-                    let no_answers_yet = HashMap::new();
-                    remember_peer_hosts(&mut self.peer_hosts, &peers, no_answers_yet);
-                    let is_first_snapshot = self.announced_peers.is_none();
+                    tracing::info!(num_announced = %peers.len(), "fetched announced peers");
                     self.announced_peers = Some(peers);
-                    self.spawn_peer_hosts_resolve(results_sender);
                     self.refresh_geo();
                     self.send_peer_ips().await;
-                    if is_first_snapshot {
-                        let peers_were_missing = self
-                            .connect_issue
-                            .as_ref()
-                            .is_some_and(|issue| issue.kind == ipc::ConnectIssueKind::PeersUnavailable);
-                        if peers_were_missing {
-                            self.connect_issue = None;
-                        }
-                        self.act_on_target(results_sender);
-                    }
                 }
                 Err(err) => {
                     tracing::warn!(%err, "failed to fetch announced peers");
-                    self.note_peers_unavailable(err.to_string());
                 }
             },
-
-            Results::PeerHostsResolved { lookup, resolved } => {
-                let is_pending = self.pending_peer_hosts_lookup == Some(lookup);
-                if is_pending {
-                    self.pending_peer_hosts_lookup = None;
-                }
-                // A lockdown since the lookup started clears it: answers may have come through the exit's tunnel DNS.
-                if !is_pending || self.killswitch_armed {
-                    tracing::debug!(lookup, num_resolved = %resolved.len(), "dropping superseded peer host answers");
-                    self.act_on_target(results_sender);
-                    return true;
-                }
-                if let Some(peers) = &self.announced_peers {
-                    tracing::info!(lookup, num_resolved = %resolved.len(), "resolved announced peer hosts");
-                    remember_peer_hosts(&mut self.peer_hosts, peers, resolved);
-                }
-                self.refresh_geo();
-                self.send_peer_ips().await;
-                self.act_on_target(results_sender);
-            }
 
             Results::Routability { map } => {
                 let was_any_routable = self.route_healths.values().any(|rh| rh.is_routable());
@@ -1303,6 +1248,11 @@ impl Core {
                     self.unfunded_retries = None;
                     self.connect_issue = None;
                     conn.connected();
+                    if self.config.cowswap.wxhopr2xdai.enabled && tunnel_nameservers(&conn).is_empty() {
+                        tracing::warn!(
+                            "tunnel has no DNS servers - refuel waits rather than resolve api.cow.fi outside it"
+                        );
+                    }
                     self.phase = Phase::Connected(conn.clone());
                     self.recent_exits.remember_connected(conn.destination.key());
                     let route = format!(
@@ -1576,9 +1526,9 @@ impl Core {
 
             Results::ConnectionRequestToRoot(respondable_request) => match respondable_request {
                 RunnerToRoot::KillswitchLockdown { tunnel, resp } => {
-                    // Last chance before DNS closes: edgli keeps its spawn-time address, so only a new worker follows a move.
+                    // edgli keeps its spawn-time address, so only a new worker follows a move.
                     let resolve_timeout = self.config.blokli.resolve_timeout;
-                    if !self.killswitch_armed && self.worker_params.blokli_moved(resolve_timeout).await {
+                    if self.worker_params.blokli_moved(resolve_timeout).await {
                         tracing::info!("blokli moved - exiting so root restarts the worker on the new address");
                         self.shut_down().await;
                         return false;
@@ -1599,8 +1549,6 @@ impl Core {
                         interface_address,
                         mtu,
                         dns,
-                        peer_ips: self.peer_ips(),
-                        blokli_ip: self.worker_params.blokli_ip(),
                     };
                     let _ = self.outgoing_sender.send(CoreToWorker::RequestToRoot(request)).await;
                 }
@@ -2136,10 +2084,14 @@ impl Core {
         let Some(safe_address) = self.refuel_safe else {
             return;
         };
-        self.refuel = RefuelState::InFlight { forced: false };
+        let egress = self.current_refuel_egress();
+        self.refuel = RefuelState::InFlight {
+            forced: false,
+            egress: egress.clone(),
+        };
         self.refuel_attempt += 1;
-        tracing::info!(%node_xdai, "gas below the refuel line - refueling via cow protocol");
-        self.spawn_refuel_runner(safe_address, false, results_sender);
+        tracing::info!(%node_xdai, ?egress, "gas below the refuel line - refueling via cow protocol");
+        self.spawn_refuel_runner(safe_address, false, egress, results_sender);
     }
 
     /// Asked for by hand, so neither the cooldown nor an earlier permanent failure holds it back.
@@ -2160,30 +2112,48 @@ impl Core {
                 ipc::RefuelResponse::NotConnected
             };
         }
-        self.refuel = RefuelState::InFlight { forced: force };
+        let egress = self.current_refuel_egress();
+        self.refuel = RefuelState::InFlight {
+            forced: force,
+            egress: egress.clone(),
+        };
         self.refuel_attempt += 1;
-        tracing::info!(force, "refueling via cow protocol on request");
-        self.spawn_refuel_runner(safe_address, true, results_sender);
+        tracing::info!(force, ?egress, "refueling via cow protocol on request");
+        self.spawn_refuel_runner(safe_address, true, egress, results_sender);
         ipc::RefuelResponse::Started
     }
 
     /// `forced` leaves only the armed killswitch in the way, which blocks the call anyway.
     fn refuel_reaches_cow(&self, forced: bool) -> bool {
         match (&self.phase, forced, self.config.cowswap.wxhopr2xdai.only_when_connected) {
-            (Phase::Connected(_), ..) => true,
+            // Without the device name or its DNS servers the call or its lookup could leave outside the tunnel.
+            (Phase::Connected(conn), ..) => tunnel_refuel_egress(conn).is_some(),
             (_, true, _) => !self.killswitch_armed,
             (_, false, true) => false,
             (phase, false, false) => refuel_reaches_cow_directly(phase, self.killswitch_armed, self.target.is_some()),
         }
     }
 
+    fn current_refuel_egress(&self) -> Option<cowswap::RefuelEgress> {
+        refuel_egress(&self.phase, &self.worker_params.wan_resolver().link())
+    }
+
+    /// An attempt bound to the tunnel must not outlive it, and a WAN-bound one must not run into a connection.
     fn sync_refuel_reach(&mut self) {
-        if let RefuelState::InFlight { forced } = self.refuel
-            && !self.refuel_reaches_cow(forced)
-        {
-            tracing::info!("refuel can no longer reach cow - attempt stopped until it can");
-            self.cancel_refuel_attempt();
+        let RefuelState::InFlight { forced, egress } = &self.refuel else {
+            return;
+        };
+        let reaches_cow = self.refuel_reaches_cow(*forced);
+        let same_egress = *egress == self.current_refuel_egress();
+        if reaches_cow && same_egress {
+            return;
         }
+        tracing::info!(
+            reaches_cow,
+            same_egress,
+            "refuel can no longer reach cow as bound - attempt stopped until it can"
+        );
+        self.cancel_refuel_attempt();
     }
 
     /// Dropping the attempt abandons only its wait; the next one resumes the open order.
@@ -2220,12 +2190,24 @@ impl Core {
         self.cancel_buy_attempt(results_sender);
     }
 
-    fn spawn_refuel_runner(&self, safe_address: Address, manual: bool, results_sender: &mpsc::Sender<Results>) {
+    fn spawn_refuel_runner(
+        &self,
+        safe_address: Address,
+        manual: bool,
+        egress: Option<cowswap::RefuelEgress>,
+        results_sender: &mpsc::Sender<Results>,
+    ) {
         let cancel = self.cancel_refuel.clone();
         let attempt = self.refuel_attempt;
         let worker_params = self.worker_params.clone();
         let blokli_timeout = self.config.blokli.request_timeout;
-        let cfg = self.config.cowswap.clone();
+        let api_url = self.worker_params.cow_api_url();
+        let cfg = if manual {
+            self.config.cowswap.manual_refuel_attempt(api_url)
+        } else {
+            self.config.cowswap.refuel_attempt(api_url)
+        };
+        let cfg = cowswap::RefuelConfig { egress, ..cfg };
         let results_sender = results_sender.clone();
         tokio::spawn(async move {
             cancel
@@ -2235,7 +2217,6 @@ impl Core {
                     cfg,
                     safe_address,
                     attempt,
-                    manual,
                     results_sender,
                 ))
                 .await
@@ -3786,14 +3767,6 @@ impl Core {
         self.connect_issue = Some(next_connect_issue(self.connect_issue.take(), kind, message));
     }
 
-    /// Only a connect still waiting for the first snapshot is held up by a failed fetch.
-    fn note_peers_unavailable(&mut self, message: String) {
-        if self.target.is_none() || self.announced_peers.is_some() {
-            return;
-        }
-        self.note_connect_issue(ipc::ConnectIssueKind::PeersUnavailable, message);
-    }
-
     /// The ping session becomes the main one, so it is the session that pays the exit.
     fn main_session_id(&self) -> Option<&str> {
         let conn = match &self.phase {
@@ -3854,12 +3827,6 @@ impl Core {
                     }
                     ConnectStep::WaitProbe => {
                         tracing::debug!(destination = %dest, "waiting for the probe's initial checks before connecting");
-                    }
-                    ConnectStep::Connect(_) if self.announced_peers.is_none() => {
-                        tracing::info!(destination = %dest, "waiting for the announced peers before connecting");
-                    }
-                    ConnectStep::Connect(_) if self.pending_peer_hosts_lookup.is_some() => {
-                        tracing::info!(destination = %dest, "waiting for the announced peer hosts before connecting");
                     }
                     ConnectStep::Connect(bridge_session) => {
                         tracing::info!(destination = %dest, "establishing connection to new destination");
@@ -4224,12 +4191,14 @@ fn scrape_telemetry() -> Option<String> {
 }
 
 /// What Core keeps between refuel attempts to decide whether the next one may start.
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 enum RefuelState {
     Idle,
     /// `forced` was asked for by hand to run outside the tunnel.
     InFlight {
         forced: bool,
+        /// Where the attempt's CoW calls are bound.
+        egress: Option<cowswap::RefuelEgress>,
     },
     /// Since when; set after a failed or expired attempt, a fill does not wait.
     CoolingDown(Instant),
@@ -4244,6 +4213,37 @@ impl RefuelState {
             _ => None,
         }
     }
+}
+
+/// Where the CoW calls leave: api.cow.fi is a third party, so while connected it must not see the WAN, its lookups included.
+fn refuel_egress(phase: &Phase, wan: &WanLink) -> Option<cowswap::RefuelEgress> {
+    match phase {
+        Phase::Connected(conn) => tunnel_refuel_egress(conn),
+        _ => wan
+            .bound_interface()
+            .map(|interface| cowswap::RefuelEgress::Interface(interface.to_string())),
+    }
+}
+
+/// The tunnel with its DNS servers, as the system resolver's sockets carry the worker's WAN binding.
+fn tunnel_refuel_egress(conn: &connection::up::Up) -> Option<cowswap::RefuelEgress> {
+    let interface = conn.tunnel_interface.clone()?;
+    let nameservers = tunnel_nameservers(conn);
+    if nameservers.is_empty() {
+        return None;
+    }
+    Some(cowswap::RefuelEgress::InterfaceWithDns { interface, nameservers })
+}
+
+/// The servers root points the system DNS at for this tunnel; none when the config leaves DNS alone.
+fn tunnel_nameservers(conn: &connection::up::Up) -> Vec<net::IpAddr> {
+    let Some(servers) = conn.wireguard.as_ref().and_then(|wg| wg.config.dns.as_deref()) else {
+        return Vec::new();
+    };
+    servers
+        .split(',')
+        .filter_map(|server| server.trim().parse().ok())
+        .collect()
 }
 
 /// Whether a refuel may call api.cow.fi outside a tunnel; asked only with `cowswap.wxhopr2xdai.only_when_connected` off.
@@ -4327,32 +4327,6 @@ enum ConnectStep {
     WaitRoutable,
     WaitProbe,
     Connect(SessionClientMetadata),
-}
-
-/// A failed lookup keeps the host's last answer: DNS is out of reach while the killswitch is armed without a tunnel.
-fn remember_peer_hosts(
-    peer_hosts: &mut HashMap<String, Vec<net::Ipv4Addr>>,
-    peers: &HashMap<Address, Peer>,
-    resolved: HashMap<String, Vec<net::Ipv4Addr>>,
-) {
-    let announced: HashSet<&String> = peers.values().flat_map(|peer| &peer.hosts).collect();
-    peer_hosts.retain(|host, _| announced.contains(host));
-    peer_hosts.extend(resolved);
-}
-
-/// Each peer's literal addresses plus what its hostnames last resolved to.
-fn peer_ipv4_addrs(
-    peers: &HashMap<Address, Peer>,
-    peer_hosts: &HashMap<String, Vec<net::Ipv4Addr>>,
-) -> HashMap<Address, Vec<net::Ipv4Addr>> {
-    peers
-        .iter()
-        .map(|(address, peer)| {
-            let resolved = peer.hosts.iter().filter_map(|host| peer_hosts.get(host)).flatten();
-            let ipv4_addrs: BTreeSet<net::Ipv4Addr> = peer.ipv4_addrs.iter().chain(resolved).copied().collect();
-            (*address, ipv4_addrs.into_iter().collect())
-        })
-        .collect()
 }
 
 fn connect_step(rh: &RouteHealth, probe: Option<&Probe>, dest: &Destination, our_slot: OurSlot) -> ConnectStep {
@@ -4517,14 +4491,18 @@ mod tests {
         let spawn = crate::worker_params::SpawnParams::new(
             crate::worker_params::AllowFlags::default(),
             "https://blokli.invalid".parse().expect("valid url"),
-            None,
             cowswap::DEFAULT_API_URL.parse().expect("valid url"),
             crate::dirs::user_dirs(state_home.path()),
         );
         let spawn = adjust(spawn);
         let blokli_ip = net::Ipv4Addr::new(203, 0, 113, 7);
-        let worker_params =
-            crate::worker_params::WorkerParams::new(spawn, blokli_ip, "test-net".to_string()).expect("valid network");
+        let worker_params = crate::worker_params::WorkerParams::new(
+            spawn,
+            crate::wan_resolver::WanResolver::default(),
+            blokli_ip,
+            "test-net".to_string(),
+        )
+        .expect("valid network");
         // The worker creates this before Core::init; the generated pass file lands in it.
         worker_params.ensure_dirs().expect("state home layout");
         let (outgoing, from_core) = mpsc::channel(32);
@@ -4771,7 +4749,10 @@ mod tests {
         } = fresh_core().await;
         core.phase = Phase::HoprSyncing;
         core.refuel_safe = Some(safe_address(&cached_safe()));
-        core.refuel = RefuelState::InFlight { forced: false };
+        core.refuel = RefuelState::InFlight {
+            forced: false,
+            egress: None,
+        };
         let attempt = core.cancel_refuel.clone();
 
         let confirmed = Results::CachedSafeChecked {
@@ -4796,7 +4777,10 @@ mod tests {
         let cooldown = Duration::from_secs(1800);
         for state in [
             RefuelState::Idle,
-            RefuelState::InFlight { forced: false },
+            RefuelState::InFlight {
+                forced: false,
+                egress: None,
+            },
             RefuelState::Disabled,
         ] {
             assert_eq!(state.cooldown_remaining(cooldown, failed_at), None);
@@ -4816,7 +4800,10 @@ mod tests {
             ..
         } = fresh_core().await;
         core.refuel_safe = Some(safe_address(&cached_safe()));
-        core.refuel = RefuelState::InFlight { forced: false };
+        core.refuel = RefuelState::InFlight {
+            forced: false,
+            egress: None,
+        };
         core.on_results_refuel(
             safe_address(&cached_safe()),
             core.refuel_attempt,
@@ -4840,7 +4827,10 @@ mod tests {
             ..
         } = fresh_core().await;
         core.refuel_safe = Some(safe_address(&cached_safe()));
-        core.refuel = RefuelState::InFlight { forced: false };
+        core.refuel = RefuelState::InFlight {
+            forced: false,
+            egress: None,
+        };
         let attempt = core.cancel_refuel.clone();
 
         core.start_hopr_runner(chain_safe(), &results);
@@ -4850,13 +4840,99 @@ mod tests {
         assert!(matches!(core.refuel, RefuelState::Idle));
     }
 
+    const TUNNEL_DNS: &str = "10.128.0.1, 2001:db8::53";
+
+    fn tunnel_up(id: &str, tunnel: &str, dns: Option<&str>) -> Up {
+        let mut up = attempt(id, UpPhase::AdjustToMain);
+        up.tunnel_interface = Some(tunnel.to_string());
+        up.wireguard = Some(wireguard::WireGuard::new(
+            wireguard::Config::new(None, dns.map(String::from)),
+            wireguard::KeyPair {
+                priv_key: "priv".into(),
+                public_key: "pub".into(),
+            },
+        ));
+        up
+    }
+
+    fn connected_through(id: &str, tunnel: &str) -> Phase {
+        Phase::Connected(tunnel_up(id, tunnel, Some(TUNNEL_DNS)))
+    }
+
+    fn tunnel_egress(tunnel: &str) -> cowswap::RefuelEgress {
+        cowswap::RefuelEgress::InterfaceWithDns {
+            interface: tunnel.to_string(),
+            nameservers: vec!["10.128.0.1".parse().unwrap(), "2001:db8::53".parse().unwrap()],
+        }
+    }
+
+    #[test]
+    fn a_connected_refuel_takes_the_tunnel_and_its_dns() {
+        let wan = WanLink {
+            interface: Some("en0".to_string()),
+            servers: Vec::new(),
+        };
+        assert_eq!(
+            refuel_egress(&connected_through("exit", "wg0_gnosisvpn"), &wan),
+            Some(tunnel_egress("wg0_gnosisvpn"))
+        );
+    }
+
+    #[test]
+    fn a_refuel_outside_a_connection_keeps_the_wan_binding_and_system_resolver() {
+        let wan = WanLink {
+            interface: Some("en0".to_string()),
+            servers: Vec::new(),
+        };
+        let wan_binding = wan
+            .bound_interface()
+            .map(|interface| cowswap::RefuelEgress::Interface(interface.to_string()));
+        let connecting = tunnel_up("exit", "wg0_gnosisvpn", Some(TUNNEL_DNS));
+
+        assert_eq!(refuel_egress(&Phase::Connecting(connecting), &wan), wan_binding);
+        assert_eq!(refuel_egress(&Phase::HoprRunning, &wan), wan_binding);
+    }
+
+    #[test]
+    fn a_tunnel_without_dns_servers_gives_the_refuel_no_egress() {
+        let wan = WanLink {
+            interface: Some("en0".to_string()),
+            servers: Vec::new(),
+        };
+        for dns in [None, Some(""), Some(" , not-an-ip")] {
+            let connected = Phase::Connected(tunnel_up("exit", "wg0_gnosisvpn", dns));
+            assert_eq!(refuel_egress(&connected, &wan), None, "{dns:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refuel_waits_on_a_connection_without_tunnel_dns() {
+        let TestCore {
+            mut core,
+            results,
+            _state_home,
+            ..
+        } = fresh_core().await;
+        core.refuel_safe = Some(safe_address(&chain_safe()));
+        core.phase = Phase::Connected(tunnel_up("exit", "wg0_gnosisvpn", None));
+
+        assert_eq!(
+            core.refuel_on_request(false, &results),
+            ipc::RefuelResponse::NotConnected
+        );
+        assert!(matches!(core.refuel, RefuelState::Idle));
+    }
+
     #[tokio::test]
     async fn a_refuel_in_flight_stops_once_cow_is_out_of_reach() {
         let TestCore {
             mut core, _state_home, ..
         } = fresh_core().await;
-        core.refuel = RefuelState::InFlight { forced: false };
-        core.phase = Phase::Connected(attempt("exit", UpPhase::AdjustToMain));
+        core.refuel = RefuelState::InFlight {
+            forced: false,
+            egress: Some(tunnel_egress("wg0_gnosisvpn")),
+        };
+        core.phase = connected_through("exit", "wg0_gnosisvpn");
         core.target = Some("exit".to_string());
         let attempt = core.cancel_refuel.clone();
 
@@ -4870,18 +4946,62 @@ mod tests {
         assert!(matches!(core.refuel, RefuelState::Idle));
     }
 
+    // Forced and out of the killswitch, the gate still lets it run; only its binding is gone.
+    #[tokio::test]
+    async fn a_forced_refuel_bound_to_the_tunnel_stops_on_disconnect() {
+        let TestCore {
+            mut core,
+            results,
+            _state_home,
+            ..
+        } = fresh_core().await;
+        core.refuel_safe = Some(safe_address(&chain_safe()));
+        core.phase = connected_through("exit", "wg0_gnosisvpn");
+        assert_eq!(core.refuel_on_request(true, &results), ipc::RefuelResponse::Started);
+        let attempt = core.cancel_refuel.clone();
+
+        core.phase = Phase::HoprRunning;
+        core.sync_refuel_reach();
+        core.cancel_on_shutdown.cancel();
+        assert!(attempt.is_cancelled());
+        assert!(matches!(core.refuel, RefuelState::Idle));
+    }
+
+    #[tokio::test]
+    async fn a_refuel_is_not_started_on_a_connection_without_its_tunnel_name() {
+        let TestCore {
+            mut core,
+            results,
+            _state_home,
+            ..
+        } = fresh_core().await;
+        core.refuel_safe = Some(safe_address(&chain_safe()));
+        core.phase = Phase::Connected(attempt("exit", UpPhase::AdjustToMain));
+
+        assert_eq!(
+            core.refuel_on_request(false, &results),
+            ipc::RefuelResponse::NotConnected
+        );
+    }
+
     #[tokio::test]
     async fn a_cancelled_refuel_attempt_cannot_decide_for_the_next_one() {
         let TestCore {
             mut core, _state_home, ..
         } = fresh_core().await;
         core.refuel_safe = Some(safe_address(&chain_safe()));
-        core.refuel = RefuelState::InFlight { forced: false };
+        core.refuel = RefuelState::InFlight {
+            forced: false,
+            egress: None,
+        };
         core.phase = Phase::HoprRunning;
         core.target = Some("exit".to_string());
         let cancelled = core.refuel_attempt;
         core.sync_refuel_reach();
-        core.refuel = RefuelState::InFlight { forced: false };
+        core.refuel = RefuelState::InFlight {
+            forced: false,
+            egress: None,
+        };
 
         core.on_results_refuel(
             safe_address(&chain_safe()),
@@ -4897,7 +5017,10 @@ mod tests {
             mut core, _state_home, ..
         } = fresh_core().await;
         core.refuel_safe = Some(safe_address(&chain_safe()));
-        core.refuel = RefuelState::InFlight { forced: false };
+        core.refuel = RefuelState::InFlight {
+            forced: false,
+            egress: None,
+        };
 
         core.on_results_refuel(
             safe_address(&cached_safe()),
@@ -4906,7 +5029,10 @@ mod tests {
         );
         assert!(matches!(core.refuel, RefuelState::Idle));
 
-        core.refuel = RefuelState::InFlight { forced: false };
+        core.refuel = RefuelState::InFlight {
+            forced: false,
+            egress: None,
+        };
         core.on_results_refuel(
             safe_address(&chain_safe()),
             core.refuel_attempt,
@@ -4922,7 +5048,10 @@ mod tests {
             mut core, _state_home, ..
         } = fresh_core().await;
         core.refuel_safe = Some(safe_address(&chain_safe()));
-        core.refuel = RefuelState::InFlight { forced: false };
+        core.refuel = RefuelState::InFlight {
+            forced: false,
+            egress: None,
+        };
 
         let unreadable = worker_params::Error::PassFileMissing { dir: "identity".into() };
         core.on_results_refuel(safe_address(&chain_safe()), core.refuel_attempt, Err(unreadable.into()));
@@ -4950,7 +5079,7 @@ mod tests {
             _state_home,
             ..
         } = fresh_core().await;
-        core.phase = Phase::Connected(attempt("exit", UpPhase::AdjustToMain));
+        core.phase = connected_through("exit", "wg0_gnosisvpn");
         core.refuel_safe = Some(safe_address(&chain_safe()));
 
         core.trigger_refuel(xdai("0.005 xDai"), &results);
@@ -4958,7 +5087,11 @@ mod tests {
 
         core.trigger_refuel(xdai("0.0049 xDai"), &results);
         core.cancel_on_shutdown.cancel();
-        assert!(matches!(core.refuel, RefuelState::InFlight { forced: false }));
+        let bound_to_tunnel = RefuelState::InFlight {
+            forced: false,
+            egress: Some(tunnel_egress("wg0_gnosisvpn")),
+        };
+        assert_eq!(core.refuel, bound_to_tunnel);
     }
 
     #[tokio::test]
@@ -6642,7 +6775,7 @@ mod tests {
             ..
         } = fresh_core().await;
         core.refuel_safe = Some(safe_address(&chain_safe()));
-        core.phase = Phase::Connected(attempt("exit", UpPhase::AdjustToMain));
+        core.phase = connected_through("exit", "wg0_gnosisvpn");
 
         for state in [RefuelState::CoolingDown(Instant::now()), RefuelState::Disabled] {
             core.refuel = state;
@@ -6680,7 +6813,7 @@ mod tests {
             core.phase = phase;
             assert!(!core.refuel_reaches_cow(false), "{:?}", core.phase);
         }
-        core.phase = Phase::Connected(attempt("exit", UpPhase::AdjustToMain));
+        core.phase = connected_through("exit", "wg0_gnosisvpn");
         core.killswitch_armed = true;
         core.target = Some("exit".to_string());
         assert!(core.refuel_reaches_cow(false));
@@ -7035,72 +7168,10 @@ mod tests {
         s.parse().expect("valid ipv4")
     }
 
-    fn peer(byte: u8, literal: &[&str], hosts: &[&str]) -> (Address, Peer) {
+    fn peer(byte: u8, literal: &[&str]) -> (Address, Peer) {
         let address = Address::from([byte; 20]);
         let ipv4_addrs = literal.iter().map(|ip| ipv4(ip)).collect();
-        let hosts = hosts.iter().map(|host| host.to_string()).collect();
-        (address, Peer::new(address, ipv4_addrs, hosts))
-    }
-
-    fn answers(entries: &[(&str, &[&str])]) -> HashMap<String, Vec<net::Ipv4Addr>> {
-        entries
-            .iter()
-            .map(|(host, ips)| (host.to_string(), ips.iter().map(|ip| ipv4(ip)).collect()))
-            .collect()
-    }
-
-    const RELAY: &str = "test.ddns.hopr.online";
-
-    // DNS is out of reach while the killswitch is armed; losing the address there cuts a peer in use.
-    #[test]
-    fn a_failed_lookup_keeps_the_hosts_last_answer() {
-        let peers = HashMap::from([peer(1, &[], &[RELAY])]);
-        let mut peer_hosts = HashMap::new();
-
-        remember_peer_hosts(&mut peer_hosts, &peers, answers(&[(RELAY, &["79.184.15.90"])]));
-        remember_peer_hosts(&mut peer_hosts, &peers, HashMap::new());
-
-        assert_eq!(peer_hosts, answers(&[(RELAY, &["79.184.15.90"])]));
-    }
-
-    #[test]
-    fn a_fresh_answer_replaces_the_last_one() {
-        let peers = HashMap::from([peer(1, &[], &[RELAY])]);
-        let mut peer_hosts = answers(&[(RELAY, &["79.184.15.90"])]);
-
-        remember_peer_hosts(&mut peer_hosts, &peers, answers(&[(RELAY, &["1.2.3.4"])]));
-
-        assert_eq!(peer_hosts, answers(&[(RELAY, &["1.2.3.4"])]));
-    }
-
-    #[test]
-    fn a_host_no_longer_announced_is_forgotten() {
-        let peers = HashMap::from([peer(1, &["78.60.147.136"], &[])]);
-        let mut peer_hosts = answers(&[(RELAY, &["79.184.15.90"])]);
-
-        remember_peer_hosts(&mut peer_hosts, &peers, HashMap::new());
-
-        assert!(peer_hosts.is_empty());
-    }
-
-    #[test]
-    fn a_peer_gets_its_literal_and_resolved_addresses() {
-        let peers = HashMap::from([
-            peer(1, &[], &[RELAY]),
-            peer(2, &["78.60.147.136"], &[RELAY]),
-            peer(3, &[], &["gone.example.com"]),
-        ]);
-        let peer_hosts = answers(&[(RELAY, &["79.184.15.90", "1.2.3.4"])]);
-
-        let addrs = peer_ipv4_addrs(&peers, &peer_hosts);
-
-        let addrs_of = |byte: u8| addrs[&Address::from([byte; 20])].clone();
-        assert_eq!(addrs_of(1), vec![ipv4("1.2.3.4"), ipv4("79.184.15.90")]);
-        assert_eq!(
-            addrs_of(2),
-            vec![ipv4("1.2.3.4"), ipv4("78.60.147.136"), ipv4("79.184.15.90")]
-        );
-        assert!(addrs_of(3).is_empty());
+        (address, Peer::new(address, ipv4_addrs))
     }
 
     fn update_peer_ips(request: Result<CoreToWorker, mpsc::error::TryRecvError>) -> Option<Vec<net::Ipv4Addr>> {
@@ -7115,153 +7186,58 @@ mod tests {
         Results::ConnectionRequestToRoot(RunnerToRoot::KillswitchLockdown { tunnel, resp })
     }
 
-    // gnosis_vpn-client#1118: a relay announcing only a hostname had no killswitch exception.
     #[tokio::test]
-    async fn the_lockdown_carries_the_resolved_address_of_a_hostname_only_peer() {
+    async fn every_announced_address_reaches_root_once() {
         let TestCore {
             mut core,
             mut from_core,
             results,
             ..
         } = fresh_core().await;
-        core.announced_peers = Some(HashMap::from([
-            peer(1, &[], &[RELAY]),
-            peer(2, &["78.60.147.136"], &[]),
-        ]));
-        core.pending_peer_hosts_lookup = Some(1);
-        let resolved = answers(&[(RELAY, &["79.184.15.90"])]);
-        core.on_results(Results::PeerHostsResolved { lookup: 1, resolved }, &results)
+        let peers = HashMap::from([peer(1, &["79.184.15.90"]), peer(2, &["78.60.147.136", "79.184.15.90"])]);
+
+        core.on_results(Results::AnnouncedPeers { res: Ok(peers) }, &results)
             .await;
-        let update = update_peer_ips(from_core.try_recv());
-        // Skips the blokli move check, which would hit the system resolver.
-        core.killswitch_armed = true;
+
+        let expected = vec![ipv4("78.60.147.136"), ipv4("79.184.15.90")];
+        assert_eq!(update_peer_ips(from_core.try_recv()), Some(expected));
+        core.cancel_on_shutdown.cancel();
+    }
+
+    #[tokio::test]
+    async fn the_lockdown_request_names_only_the_tunnel() {
+        let TestCore {
+            mut core,
+            mut from_core,
+            results,
+            ..
+        } = fresh_core().await;
 
         core.on_results(lockdown(crate::killswitch::TunnelAccess::Closed), &results)
             .await;
 
-        let expected = vec![ipv4("78.60.147.136"), ipv4("79.184.15.90")];
-        assert_eq!(update, Some(expected.clone()));
-        assert_eq!(core.pending_peer_hosts_lookup, None, "a connect is no longer held");
         let request = from_core.try_recv();
         assert!(
-            matches!(&request, Ok(CoreToWorker::RequestToRoot(RequestToRoot::KillswitchLockdown { peer_ips, peer_hosts, .. }))
-                if *peer_ips == expected && peer_hosts.get(RELAY) == Some(&vec![ipv4("79.184.15.90")])),
+            matches!(
+                &request,
+                Ok(CoreToWorker::RequestToRoot(RequestToRoot::KillswitchLockdown {
+                    tunnel: crate::killswitch::TunnelAccess::Closed,
+                    ..
+                }))
+            ),
             "{request:?}"
         );
     }
 
-    // Once armed, DNS may run through the exit's tunnel, which could hand out any address.
     #[tokio::test]
-    async fn answers_from_a_lookup_that_outlived_a_lockdown_are_dropped() {
-        let TestCore {
-            mut core,
-            mut from_core,
-            results,
-            ..
-        } = fresh_core().await;
-        core.announced_peers = Some(HashMap::from([peer(1, &[], &[RELAY])]));
-        core.pending_peer_hosts_lookup = Some(1);
-        core.killswitch_armed = true;
-        core.on_results(lockdown(crate::killswitch::TunnelAccess::Closed), &results)
-            .await;
-        let _lockdown_request = from_core.try_recv();
-        core.killswitch_armed = false;
-
-        let resolved = answers(&[(RELAY, &["79.184.15.90"])]);
-        core.on_results(Results::PeerHostsResolved { lookup: 1, resolved }, &results)
-            .await;
-
-        assert!(core.peer_hosts.is_empty());
-        assert!(from_core.try_recv().is_err());
+    async fn a_worker_spawned_armed_starts_armed() {
+        let TestCore { core, .. } = core_spawned_with(|spawn| spawn.armed()).await;
+        assert!(core.killswitch_armed);
     }
 
-    // A lookup started between a lockdown request and its answer settles armed; a reconnect must not wait on it forever.
+    // The worker routes by identity, so a connect has nothing to wait for in the peer list.
     #[tokio::test]
-    async fn a_pending_lookup_answered_while_armed_still_releases_the_connect() {
-        let TestCore { mut core, results, .. } = fresh_core().await;
-        core.announced_peers = Some(HashMap::from([peer(1, &[], &[RELAY])]));
-        core.pending_peer_hosts_lookup = Some(1);
-        core.killswitch_armed = true;
-
-        let resolved = answers(&[(RELAY, &["79.184.15.90"])]);
-        core.on_results(Results::PeerHostsResolved { lookup: 1, resolved }, &results)
-            .await;
-
-        assert_eq!(core.pending_peer_hosts_lookup, None);
-        assert!(core.peer_hosts.is_empty());
-    }
-
-    #[tokio::test]
-    async fn hostnames_are_looked_up_only_while_unarmed() {
-        let TestCore { mut core, .. } = fresh_core().await;
-        core.announced_peers = Some(HashMap::from([peer(1, &[], &["localhost"])]));
-        let (results, mut lookups) = mpsc::channel(4);
-
-        core.killswitch_armed = true;
-        core.spawn_peer_hosts_resolve(&results);
-        let while_armed = tokio::time::timeout(Duration::from_millis(200), lookups.recv()).await;
-        let pending_while_armed = core.pending_peer_hosts_lookup;
-        core.killswitch_armed = false;
-        core.spawn_peer_hosts_resolve(&results);
-        let while_unarmed = tokio::time::timeout(Duration::from_secs(5), lookups.recv()).await;
-
-        assert!(while_armed.is_err(), "no lookup while armed");
-        assert_eq!(pending_while_armed, None);
-        assert!(
-            matches!(while_unarmed, Ok(Some(Results::PeerHostsResolved { lookup, .. })) if Some(lookup) == core.pending_peer_hosts_lookup),
-            "a lookup while unarmed, which a connect waits for"
-        );
-        core.cancel_on_shutdown.cancel();
-    }
-
-    // Answers from before the last connection may be stale, and the next connect must not arm with them.
-    #[tokio::test]
-    async fn a_disconnect_looks_the_hostnames_up_again() {
-        let TestCore { mut core, .. } = fresh_core().await;
-        core.announced_peers = Some(HashMap::from([peer(1, &[], &["localhost"])]));
-        core.killswitch_armed = true;
-        let (results, mut lookups) = mpsc::channel(4);
-        let (resp, _) = oneshot::channel();
-
-        core.on_event(
-            WorkerToCore::WorkerCommand {
-                cmd: WorkerCommand::Disconnect,
-                resp,
-            },
-            &results,
-        )
-        .await;
-
-        assert!(core.pending_peer_hosts_lookup.is_some());
-        let lookup = tokio::time::timeout(Duration::from_secs(5), lookups.recv()).await;
-        assert!(matches!(lookup, Ok(Some(Results::PeerHostsResolved { .. }))));
-        core.cancel_on_shutdown.cancel();
-    }
-
-    // A worker respawned while armed cannot resolve, so it starts from what root kept.
-    #[tokio::test]
-    async fn a_worker_spawned_armed_starts_from_the_pinned_answers() {
-        let pinned = answers(&[(RELAY, &["79.184.15.90"])]);
-        let TestCore {
-            mut core,
-            mut from_core,
-            results,
-            ..
-        } = core_spawned_with(|spawn| spawn.with_pinned_peer_hosts(pinned.into_iter().collect())).await;
-
-        core.on_results(
-            Results::AnnouncedPeers {
-                res: Ok(HashMap::from([peer(1, &[], &[RELAY])])),
-            },
-            &results,
-        )
-        .await;
-
-        assert_eq!(update_peer_ips(from_core.try_recv()), Some(vec![ipv4("79.184.15.90")]));
-    }
-
-    #[tokio::test]
-    async fn a_failed_fetch_shows_on_a_waiting_connect_until_the_first_snapshot() {
+    async fn a_failed_fetch_does_not_hold_a_connect() {
         let TestCore { mut core, results, .. } = fresh_core().await;
         core.target = Some(destination("exit").connect_id.clone());
         let error = runner::Error::Hopr(HoprError::HoprLib(edgli::hopr_lib::errors::HoprLibError::GeneralError(
@@ -7270,22 +7246,13 @@ mod tests {
 
         core.on_results(Results::AnnouncedPeers { res: Err(error) }, &results)
             .await;
-        let while_failing = core.connect_issue.as_ref().map(|issue| issue.kind);
-        core.on_results(
-            Results::AnnouncedPeers {
-                res: Ok(HashMap::from([peer(1, &["78.60.147.136"], &[])])),
-            },
-            &results,
-        )
-        .await;
 
-        assert_eq!(while_failing, Some(ipc::ConnectIssueKind::PeersUnavailable));
         assert!(core.connect_issue.is_none());
         core.cancel_on_shutdown.cancel();
     }
 
     #[tokio::test]
-    async fn an_empty_fetch_keeps_connects_waiting_and_the_last_snapshot() {
+    async fn an_empty_fetch_keeps_the_last_snapshot() {
         let TestCore {
             mut core,
             mut from_core,
@@ -7295,16 +7262,7 @@ mod tests {
 
         core.on_results(
             Results::AnnouncedPeers {
-                res: Ok(HashMap::new()),
-            },
-            &results,
-        )
-        .await;
-        assert!(core.announced_peers.is_none(), "no snapshot yet");
-
-        core.on_results(
-            Results::AnnouncedPeers {
-                res: Ok(HashMap::from([peer(1, &["78.60.147.136"], &[])])),
+                res: Ok(HashMap::from([peer(1, &["78.60.147.136"])])),
             },
             &results,
         )

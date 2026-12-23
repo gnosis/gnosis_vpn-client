@@ -16,7 +16,8 @@ use gnosis_vpn_lib::core::{self, Core, startup_issue};
 use gnosis_vpn_lib::event::{CoreToWorker, ResponseFromRoot, RootToWorker, WorkerToCore, WorkerToRoot};
 use gnosis_vpn_lib::hopr::hopr_lib;
 use gnosis_vpn_lib::logging::StartupLog;
-use gnosis_vpn_lib::{command, config, logging, socket, worker_params};
+use gnosis_vpn_lib::wan_resolver::{WanLink, WanResolver};
+use gnosis_vpn_lib::{command, config, logging, socket, worker_identity, worker_params};
 
 mod cli;
 // Avoid musl's default allocator due to degraded performance
@@ -42,6 +43,8 @@ struct State {
     pending_startup: Option<PendingStartup>,
     lookup_sender: mpsc::Sender<NetworkLookup>,
     lookup_receiver: mpsc::Receiver<NetworkLookup>,
+    /// Shared with the Blokli lookup and the core, so root's updates reach every later lookup.
+    wan_resolver: WanResolver,
     /// Back to `Full` once the core starts: past that point a failure is new to root.
     startup_log: StartupLog,
 }
@@ -49,7 +52,7 @@ struct State {
 /// Core init waits until Blokli names the network that keys the identity; status answers from here meanwhile.
 struct PendingStartup {
     config: config::Config,
-    /// Kept so a Disconnect can restart the lookup without the pin.
+    /// Its armed flag, not the lookup's copy, decides whether the core starts armed.
     spawn_params: worker_params::SpawnParams,
     target_dest_id: Option<String>,
     issue: Option<ipc::StartupIssue>,
@@ -92,6 +95,7 @@ enum IncomingResolution {
     Shutdown(exitcode::ExitCode),
     ShutdownToCore,
     ForceReconnectToCore,
+    WanToCore(WanLink),
     SustainLoop,
 }
 
@@ -267,9 +271,18 @@ async fn send_to_root(
 }
 
 fn main() {
+    let args = cli::parse();
+    // Before the runtime starts threads and before any file or socket exists.
+    if let Err(error) = settle_identity() {
+        // Root logged this cause on the first attempt.
+        if args.startup_log == StartupLog::Full {
+            eprintln!("refusing to run: {error}");
+        }
+        process::exit(exitcode::NOPERM);
+    }
     match hopr_lib::prepare_tokio_runtime(None, None, None) {
         Ok(rt) => {
-            rt.block_on(main_inner());
+            rt.block_on(main_inner(args));
         }
         Err(e) => {
             eprintln!("error preparing tokio runtime: {}", e);
@@ -278,9 +291,19 @@ fn main() {
     }
 }
 
-async fn main_inner() {
-    let args = cli::parse();
+/// Linux identifies the worker by its cgroup; it only has to keep other processes off its sockets.
+#[cfg(target_os = "linux")]
+fn settle_identity() -> Result<(), worker_identity::Error> {
+    worker_identity::deny_process_access()
+}
 
+/// pf passes the worker by its effective gid, so no other id may remain reachable.
+#[cfg(target_os = "macos")]
+fn settle_identity() -> Result<(), worker_identity::Error> {
+    worker_identity::settle_worker_ids()
+}
+
+async fn main_inner(args: cli::Cli) {
     let _app_nap_token = gnosis_vpn_lib::app_nap::disable("Gnosis VPN session monitoring requires timely execution");
 
     match daemon(args).await {
@@ -310,6 +333,14 @@ fn setup_logging(log_file: Option<&std::path::Path>, startup_log: StartupLog) {
 }
 
 impl PendingStartup {
+    /// The lookup ran on a copy; a Disconnect since then lifted the killswitch only on the pending params.
+    fn core_params(&self, mut found: worker_params::WorkerParams) -> worker_params::WorkerParams {
+        if !self.spawn_params.killswitch_armed() {
+            found.lift_killswitch();
+        }
+        found
+    }
+
     /// Root forwards every socket command once the worker exists; only the config-level ones have an answer yet.
     fn answer(&self, cmd: command::WorkerCommand, id: u64) -> WorkerToRoot {
         let resp = match cmd {
@@ -354,6 +385,7 @@ impl State {
             pending_startup: None,
             lookup_sender,
             lookup_receiver,
+            wan_resolver: WanResolver::default(),
             startup_log,
         }
     }
@@ -386,6 +418,14 @@ impl State {
                 tracing::debug!("received force reconnect from root");
                 IncomingResolution::ForceReconnectToCore
             }
+            RootToWorker::Wan(link) => {
+                tracing::info!(interface = ?link.interface, servers = ?link.servers, "WAN link changed");
+                self.wan_resolver.set_link(link.clone());
+                if self.core_task.is_empty() {
+                    return IncomingResolution::SustainLoop;
+                }
+                IncomingResolution::WanToCore(link)
+            }
             RootToWorker::ResponseFromRoot(response) => {
                 tracing::debug!(?response, "received response from root");
                 IncomingResolution::ResponseToCore(Box::new(response))
@@ -414,6 +454,9 @@ impl State {
             return IncomingResolution::SustainLoop;
         }
         tracing::debug!(?config, ?spawn_params, "received startup params from root");
+        let link = spawn_params.wan();
+        startup_event!(self.startup_log, info, interface = ?link.interface, servers = ?link.servers, "WAN link");
+        self.wan_resolver.set_link(link);
         let lookup = self.spawn_network_lookup(&config, spawn_params.clone());
         self.pending_startup = Some(PendingStartup {
             config,
@@ -431,6 +474,7 @@ impl State {
         spawn_params: worker_params::SpawnParams,
     ) -> tokio::task::JoinHandle<()> {
         let sender = self.lookup_sender.clone();
+        let wan_resolver = self.wan_resolver.clone();
         let (request_timeout, resolve_timeout) = (config.blokli.request_timeout, config.blokli.resolve_timeout);
         tokio::spawn(async move {
             let on_failure = |kind, message| {
@@ -438,7 +482,7 @@ impl State {
                 let _ = sender.try_send(NetworkLookup::Failed { kind, message });
             };
             let params = spawn_params
-                .query_network(request_timeout, resolve_timeout, on_failure)
+                .query_network(wan_resolver, request_timeout, resolve_timeout, on_failure)
                 .await;
             let _ = sender.send(NetworkLookup::Found(Box::new(params))).await;
         })
@@ -446,19 +490,11 @@ impl State {
 
     /// Root already cleared its target and lifted the killswitch; the core must not resurrect either.
     fn disconnect_before_core(&mut self, id: u64) -> IncomingResolution {
-        let Some(mut pending) = self.pending_startup.take() else {
+        let Some(pending) = &mut self.pending_startup else {
             return IncomingResolution::SustainLoop;
         };
         pending.target_dest_id = None;
-        if pending.spawn_params.is_pinned() {
-            tracing::info!("killswitch lifted before core init - looking blokli up again");
-            pending.lookup.abort();
-            // A fresh channel drops anything the pinned lookup already queued.
-            (self.lookup_sender, self.lookup_receiver) = mpsc::channel(8);
-            pending.spawn_params = pending.spawn_params.without_pin();
-            pending.lookup = self.spawn_network_lookup(&pending.config, pending.spawn_params.clone());
-        }
-        self.pending_startup = Some(pending);
+        pending.spawn_params.lift_killswitch();
         let resp = ipc::Response::Disconnect(ipc::DisconnectResponse::NotConnected);
         IncomingResolution::ToRoot(Box::new(WorkerToRoot::Response {
             resp: Box::new(resp),
@@ -489,9 +525,10 @@ impl State {
                     network = worker_params.network(),
                     "blokli network"
                 );
+                let worker_params = pending.core_params(*worker_params);
                 self.start_core(
                     pending.config,
-                    *worker_params,
+                    worker_params,
                     pending.target_dest_id,
                     worker_to_core_receiver_wrapper,
                     core_to_worker_sender,
@@ -609,6 +646,9 @@ impl State {
                     IncomingResolution::ForceReconnectToCore => {
                         let _ = worker_to_core_sender.send(WorkerToCore::ForceReconnect).await;
                     }
+                    IncomingResolution::WanToCore(link) => {
+                        let _ = worker_to_core_sender.send(WorkerToCore::Wan(link)).await;
+                    }
                     IncomingResolution::SustainLoop => {}
                     }
                 }
@@ -665,7 +705,6 @@ mod tests {
             spawn_params: worker_params::SpawnParams::new(
                 worker_params::AllowFlags::default(),
                 "https://blokli.invalid".parse().expect("valid url"),
-                None,
                 gnosis_vpn_lib::hopr::DEFAULT_COW_API_URL.parse().expect("valid url"),
                 gnosis_vpn_lib::dirs::user_dirs(std::path::Path::new("/tmp")),
             ),
@@ -695,19 +734,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn disconnect_before_core_init_drops_the_target_and_the_pin() {
+    async fn disconnect_before_core_init_drops_the_target_and_the_armed_flag() {
         let (root_end, _worker_end) = TokioUnixStream::pair().expect("socket pair");
         let (_, writer) = io::split(root_end);
         let mut state = State::new(BufWriter::new(writer), StartupLog::Full);
         let mut startup = pending(None);
         startup.target_dest_id = Some("exit-1".to_string());
-        startup.spawn_params = worker_params::SpawnParams::new(
-            worker_params::AllowFlags::default(),
-            "https://blokli.invalid".parse().expect("valid url"),
-            Some(std::net::Ipv4Addr::new(203, 0, 113, 7)),
-            gnosis_vpn_lib::hopr::DEFAULT_COW_API_URL.parse().expect("valid url"),
-            gnosis_vpn_lib::dirs::user_dirs(std::path::Path::new("/tmp")),
-        );
+        startup.spawn_params = startup.spawn_params.armed();
         state.pending_startup = Some(startup);
 
         let resolution = state.disconnect_before_core(7);
@@ -722,8 +755,31 @@ mod tests {
         ));
         let pending = state.pending_startup.take().expect("still pending");
         assert_eq!(pending.target_dest_id, None);
-        assert!(!pending.spawn_params.is_pinned());
+        assert!(!pending.spawn_params.killswitch_armed());
         pending.lookup.abort();
+    }
+
+    #[tokio::test]
+    async fn a_core_built_after_a_disconnect_before_init_starts_unarmed() {
+        let (root_end, _worker_end) = TokioUnixStream::pair().expect("socket pair");
+        let (_, writer) = io::split(root_end);
+        let mut state = State::new(BufWriter::new(writer), StartupLog::Full);
+        let mut startup = pending(None);
+        startup.spawn_params = startup.spawn_params.armed();
+        let looked_up_armed = worker_params::WorkerParams::new(
+            startup.spawn_params.clone(),
+            WanResolver::default(),
+            std::net::Ipv4Addr::LOCALHOST,
+            "rotsee".to_string(),
+        )
+        .expect("valid network");
+        state.pending_startup = Some(startup);
+
+        state.disconnect_before_core(7);
+
+        let pending = state.pending_startup.take().expect("still pending");
+        pending.lookup.abort();
+        assert!(!pending.core_params(looked_up_armed).spawned_armed());
     }
 
     #[tokio::test]
@@ -739,12 +795,61 @@ mod tests {
         ));
     }
 
+    /// INFO lines this thread logs while the guard lives.
+    #[derive(Clone, Default)]
+    struct InfoLines(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl Write for InfoLines {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("lock").extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl InfoLines {
+        fn capture(&self) -> tracing::subscriber::DefaultGuard {
+            let subscriber = tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::INFO)
+                .with_ansi(false)
+                .with_writer({
+                    let lines = self.clone();
+                    move || lines.clone()
+                })
+                .finish();
+            tracing::subscriber::set_default(subscriber)
+        }
+
+        fn count(&self, message: &str) -> usize {
+            let text = String::from_utf8(self.0.lock().expect("lock").clone()).expect("utf8");
+            text.lines().filter(|line| line.contains(message)).count()
+        }
+    }
+
+    // Root respawns a failed worker every few seconds and already logged the failure once.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_quiet_retry_logs_its_wan_link_at_debug() {
+        for (startup_log, info_lines) in [(StartupLog::Full, 1), (StartupLog::QuietRetry, 0)] {
+            let lines = InfoLines::default();
+            let _guard = lines.capture();
+            let (root_end, _worker_end) = TokioUnixStream::pair().expect("socket pair");
+            let (_, writer) = io::split(root_end);
+            let mut state = State::new(BufWriter::new(writer), startup_log);
+            let startup = pending(None);
+
+            state.cmd_startup_params(startup.config, startup.spawn_params, None);
+
+            state.pending_startup.take().expect("pending").lookup.abort();
+            assert_eq!(lines.count("WAN link"), info_lines, "{startup_log:?}");
+        }
+    }
+
     fn lockdown_request(request_id: u64) -> CoreToWorker {
         CoreToWorker::RequestToRoot(RequestToRoot::KillswitchLockdown {
             request_id,
-            peer_ips: Vec::new(),
-            peer_hosts: Default::default(),
-            blokli_ip: std::net::Ipv4Addr::LOCALHOST,
             tunnel: gnosis_vpn_lib::killswitch::TunnelAccess::Closed,
         })
     }

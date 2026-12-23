@@ -208,6 +208,7 @@
               # bypassing pkg-config which can fail in cross-compilation contexts
               LIBMNL_LIB_DIR = "${pkgs.pkgsStatic.libmnl}/lib";
               LIBNFTNL_LIB_DIR = "${pkgs.pkgsStatic.libnftnl}/lib";
+              GNOSISVPN_WORKER_MARK_BPF = "${gnosisvpnPackages.worker-mark-bpf}/worker_mark.o";
             }
           );
 

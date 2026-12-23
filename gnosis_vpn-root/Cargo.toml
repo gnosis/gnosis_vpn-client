@@ -30,6 +30,7 @@ url.workspace            = true
 
 # Target-specific dependencies
 [target.'cfg(target_os = "linux")'.dependencies]
+aya               = { workspace = true }
 futures           = { workspace = true }
 rtnetlink         = { workspace = true }
 tikv-jemallocator = { workspace = true }

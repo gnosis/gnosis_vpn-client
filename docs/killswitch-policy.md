@@ -16,25 +16,25 @@ The decisions live in `gnosis_vpn-root/src/killswitch_policy.rs`; the firewall r
 
 ## Policy states
 
-| Policy     | Firewall rules                                    | Entered when                          |
-| ---------- | ------------------------------------------------- | ------------------------------------- |
-| Off        | table / anchor removed                            | nothing secured, lockdown off         |
-| Blocked    | `Closed`                                          | secured without a tunnel, or lockdown |
-| Connecting | `Closed`, then `GatewayOnly`, plus peer addresses | the worker's `KillswitchLockdown`     |
-| Connected  | `Open`                                            | the worker asks for `Open`            |
+| Policy     | Firewall rules                                | Entered when                          |
+| ---------- | --------------------------------------------- | ------------------------------------- |
+| Off        | table / anchor removed                        | nothing secured, lockdown off         |
+| Blocked    | worker identity, `Closed`                     | secured without a tunnel, or lockdown |
+| Connecting | worker identity, `Closed`, then `GatewayOnly` | the worker's `KillswitchLockdown`     |
+| Connected  | worker identity, `Open`                       | the worker asks for `Open`            |
 
 - `TunnelAccess` (`Closed`, `GatewayOnly`, `Open`) is the rule set; `Policy` is what `Status`
   shows and what decides who may change state. Blocked and the first Connecting step emit the same
   `Closed` rules.
-- While Connecting, the worker's peer and Blokli addresses pass outside the tunnel. On an accepted
-  connect from Off the worker asks for `Closed` and replies only once root applied it; if root
-  cannot, the reply is `KillswitchFailed` and nothing is targeted. On macOS a refused apply can
-  leave PF enabled with empty `gnosis_vpn_ks` anchor references; they filter nothing, and the next
-  lift (Disconnect, stop, or a later connect's lift) removes them and restores PF's previous
-  enablement. A switch to another exit keeps
-  the armed state and replies at once. The connection's own `KillswitchLockdown` steps then
-  re-assert it on every attempt. Root refuses a request a lift overtook, unless a target or a later
-  Connect stands, so a Disconnect racing the accept ends Off.
+- The worker passes by identity in every state, so a reconnect needs no extra hole (see
+  [Worker egress identity](#worker-egress-identity)).
+- On an accepted connect from Off the worker asks for `Closed` and replies only once root applied
+  it; if root cannot, the reply is `KillswitchFailed` and nothing is targeted. On macOS a refused
+  apply can leave PF enabled with empty `gnosis_vpn_ks` anchor references; they filter nothing, and
+  the next lift (Disconnect, stop, or a later connect's lift) removes them and restores PF's previous
+  enablement. A switch to another exit keeps the armed state and replies at once. The connection's
+  own `KillswitchLockdown` steps then re-assert it on every attempt. Root refuses a request a lift
+  overtook, unless a target or a later Connect stands, so a Disconnect racing the accept ends Off.
 - **Secured** means a connect was accepted and no Disconnect followed. It is persisted and keeps the
   block across restarts.
 - There is no Disconnecting state: teardown runs before the lift.
@@ -95,8 +95,9 @@ struct KillswitchSettings { lockdown: bool, lan_lockdown: bool }
   `StateUnreadable` and no worker. Until root writes the file again, by a Disconnect or a saved
   Connect, every stop except uninstall keeps the block.
 
-The teardown record of the routing side effects (bypass routes, blackholes, DNS, pf enablement) is
-separate and lives in the runtime dir: those effects die at reboot, and so does the record.
+The teardown record of the routing side effects (LAN bypass routes, the worker's WAN route,
+blackholes, DNS, pf enablement) is separate and lives in the runtime dir: those effects die at
+reboot, and so does the record.
 
 ## Lift matrix
 
@@ -178,18 +179,20 @@ the table otherwise.
 
 ## Startup
 
-1. Take the daemon lock, delete both installer markers, read `killswitch.json`.
-2. Secured, lockdown or unreadable: keep the firewall the previous root left. Otherwise reset it.
-3. Sweep routing leftovers (bypass routes, blackholes, DNS). They belong to a dead tunnel; the
-   reconnect rebuilds them.
-4. Secured, lockdown or unreadable: apply Blocked at once, LAN included. Blocked needs only the
-   state file and the firewall, no config and no network interface.
-5. Read the config, open the socket, start the routing actor.
-6. Secured, lockdown or unreadable: apply Blocked again with the configured LAN rules.
-7. Secured: restore owner, mode and target, start the idle countdown with the saved keepalive as
+1. Take the daemon lock. Set up the worker identity: on Linux attach the mark program to the worker
+   cgroup, on macOS check that the worker gid is unclaimed. Either failing stops root.
+2. Delete both installer markers, read `killswitch.json`.
+3. Secured, lockdown or unreadable: keep the firewall the previous root left. Otherwise reset it.
+4. Sweep routing leftovers (LAN bypass routes, the worker's WAN route, blackholes, DNS). They belong
+   to a dead tunnel; the reconnect rebuilds them.
+5. Secured, lockdown or unreadable: apply Blocked at once, LAN included. Blocked needs only the
+   state file, the firewall and the worker identity, no config and no network interface.
+6. Read the config, open the socket, start the routing actor.
+7. Secured, lockdown or unreadable: apply Blocked again with the configured LAN rules.
+8. Secured: restore owner, mode and target, start the idle countdown with the saved keepalive as
    StartClient does, then spawn the owner's worker, which reconnects to the target.
 
-The worker dies with root on both OSes, so step 7 runs after every root crash.
+The worker dies with root on both OSes, so step 8 runs after every root crash.
 
 ## Worker exits
 
@@ -214,15 +217,15 @@ Root decides by the worker's exit status, never by a message from it.
   A worker respawned under `WorkerFailed` logs its startup and failure at debug until its core starts,
   and root logs one line when it recovers.
 
-Permanent exit codes are the sysexits a respawn cannot fix until the user acts. `WorkerFailed` carries a typed `cause`,
-so user interfaces show a plain message without parsing text; the detail goes to root's log.
+Permanent exit codes are the sysexits a respawn cannot fix until the user acts. `WorkerFailed`
+carries a typed `cause`, so user interfaces show a plain message without parsing text; the detail goes to root's log.
 
-| Exit code | Meaning                                   | `cause`                        |
-| --------- | ----------------------------------------- | ------------------------------ |
-| 73        | user data unavailable, e.g. a locked home | `data_unavailable`             |
-| 77        | identity or its file permissions rejected | `identity_rejected`            |
-| 64, 78    | usage or configuration rejected           | `invalid_config { exit_code }` |
-| –         | root could not start the worker           | `start_failed`                 |
+| Exit code | Meaning                                                   | `cause`                        |
+| --------- | --------------------------------------------------------- | ------------------------------ |
+| 73        | user data unavailable, e.g. a locked home                 | `data_unavailable`             |
+| 77        | identity, its file permissions or the worker gid rejected | `identity_rejected`            |
+| 64, 78    | usage or configuration rejected                           | `invalid_config { exit_code }` |
+| –         | root could not start the worker                           | `start_failed`                 |
 
 A locked encrypted home at boot therefore stays Blocked with `data_unavailable`. After login, the
 next `StartClient` respawns the worker for the persisted owner.
@@ -233,14 +236,38 @@ next `StartClient` respawns the worker for the persisted owner.
 network comes up.
 
 - **Linux:** the early-boot unit runs `gnosis_vpn-root --early-boot-block` before
-  `network-pre.target`. With a secured, lockdown or unreadable state it applies Blocked and exits;
+  `network-pre.target`. With a secured, lockdown or unreadable state it applies Blocked and exits
+  (its worker rule matches nothing yet: no mark program is attached before the service starts);
   otherwise it touches nothing, so users who never connected see no boot-time block. The LAN rules
   follow the config's `lan_lockdown`; an unreadable config blocks the LAN too. The unit orders
   before `network-pre.target` but cannot make networking wait for its success: if nft fails at boot,
   root's own startup block fails the same way.
-- **macOS:** launchd has no equivalent of `network-pre.target`. The firewall a previous root left
-  stays across a service restart; after a reboot, root applies Blocked as the first step of its
-  startup.
+- **macOS:** there is no early-boot block; launchd has no equivalent of `network-pre.target`. The
+  firewall a previous root left stays across a service restart; after a reboot, root applies Blocked
+  right after its worker identity check.
+
+## Worker egress identity
+
+The worker gets out by who sends: a socket mark set by a BPF program on its cgroup (Linux), its
+effective gid (macOS). Its routing follows the same identity: the mark selects the worker's table
+(Linux), and every worker socket is bound to the WAN interface (macOS). No rule or route names a
+peer, Blokli or DNS server address. The worker resolves its own names in-process with the WAN link's
+servers. Details in [worker-egress-identity.md](worker-egress-identity.md).
+
+## Rule order
+
+Output chain; pf mirrors it with `quick`.
+
+1. loopback accept
+2. worker identity accept (on macOS in its own anchor ahead of the main one, see
+   [pf states](worker-egress-identity.md#macos-worker-gid))
+3. tunnel verdict: `Open` accepts the tunnel; `GatewayOnly` accepts the gateway and drops the rest
+   of the tunnel
+4. DHCP, NDP
+5. LAN (unless `lan_lockdown`)
+6. policy drop
+
+DHCP, NDP and LAN match any interface, so the tunnel verdict must come first.
 
 ## IPC and Status
 
