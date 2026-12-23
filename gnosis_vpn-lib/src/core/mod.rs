@@ -35,6 +35,7 @@ use crate::peer::Peer;
 use crate::probe::{self, OpenRetries, OurSlot, Probe};
 use crate::recent_exits::RecentExits;
 use crate::route_health::RouteHealth;
+use crate::wan_resolver::WanLink;
 use crate::worker_params::{self, WorkerParams};
 use crate::{balance, foreign_vpn, log_output, wire, wireguard};
 
@@ -2150,10 +2151,14 @@ impl Core {
         let Some(safe_address) = self.refuel_safe else {
             return;
         };
-        self.refuel = RefuelState::InFlight { forced: false };
+        let interface = self.current_refuel_interface();
+        self.refuel = RefuelState::InFlight {
+            forced: false,
+            interface: interface.clone(),
+        };
         self.refuel_attempt += 1;
-        tracing::info!(%node_xdai, "gas below the refuel line - refueling via cow protocol");
-        self.spawn_refuel_runner(safe_address, false, results_sender);
+        tracing::info!(%node_xdai, ?interface, "gas below the refuel line - refueling via cow protocol");
+        self.spawn_refuel_runner(safe_address, false, interface, results_sender);
     }
 
     /// Asked for by hand, so neither the cooldown nor an earlier permanent failure holds it back.
@@ -2174,30 +2179,48 @@ impl Core {
                 ipc::RefuelResponse::NotConnected
             };
         }
-        self.refuel = RefuelState::InFlight { forced: force };
+        let interface = self.current_refuel_interface();
+        self.refuel = RefuelState::InFlight {
+            forced: force,
+            interface: interface.clone(),
+        };
         self.refuel_attempt += 1;
-        tracing::info!(force, "refueling via cow protocol on request");
-        self.spawn_refuel_runner(safe_address, true, results_sender);
+        tracing::info!(force, ?interface, "refueling via cow protocol on request");
+        self.spawn_refuel_runner(safe_address, true, interface, results_sender);
         ipc::RefuelResponse::Started
     }
 
     /// `forced` leaves only the armed killswitch in the way, which blocks the call anyway.
     fn refuel_reaches_cow(&self, forced: bool) -> bool {
         match (&self.phase, forced, self.config.cowswap.wxhopr2xdai.only_when_connected) {
-            (Phase::Connected(_), ..) => true,
+            // Without the device name the call could not be bound to the tunnel.
+            (Phase::Connected(conn), ..) => conn.tunnel_interface.is_some(),
             (_, true, _) => !self.killswitch_armed,
             (_, false, true) => false,
             (phase, false, false) => refuel_reaches_cow_directly(phase, self.killswitch_armed, self.target.is_some()),
         }
     }
 
+    fn current_refuel_interface(&self) -> Option<String> {
+        refuel_interface(&self.phase, &self.worker_params.wan_resolver().link())
+    }
+
+    /// An attempt bound to the tunnel must not outlive it, and a WAN-bound one must not run into a connection.
     fn sync_refuel_reach(&mut self) {
-        if let RefuelState::InFlight { forced } = self.refuel
-            && !self.refuel_reaches_cow(forced)
-        {
-            tracing::info!("refuel can no longer reach cow - attempt stopped until it can");
-            self.cancel_refuel_attempt();
+        let RefuelState::InFlight { forced, interface } = &self.refuel else {
+            return;
+        };
+        let reaches_cow = self.refuel_reaches_cow(*forced);
+        let same_interface = *interface == self.current_refuel_interface();
+        if reaches_cow && same_interface {
+            return;
         }
+        tracing::info!(
+            reaches_cow,
+            same_interface,
+            "refuel can no longer reach cow as bound - attempt stopped until it can"
+        );
+        self.cancel_refuel_attempt();
     }
 
     /// Dropping the attempt abandons only its wait; the next one resumes the open order.
@@ -2234,12 +2257,24 @@ impl Core {
         self.cancel_buy_attempt(results_sender);
     }
 
-    fn spawn_refuel_runner(&self, safe_address: Address, manual: bool, results_sender: &mpsc::Sender<Results>) {
+    fn spawn_refuel_runner(
+        &self,
+        safe_address: Address,
+        manual: bool,
+        interface: Option<String>,
+        results_sender: &mpsc::Sender<Results>,
+    ) {
         let cancel = self.cancel_refuel.clone();
         let attempt = self.refuel_attempt;
         let worker_params = self.worker_params.clone();
         let blokli_timeout = self.config.blokli.request_timeout;
-        let cfg = self.config.cowswap.clone();
+        let api_url = self.worker_params.cow_api_url();
+        let cfg = if manual {
+            self.config.cowswap.manual_refuel_attempt(api_url)
+        } else {
+            self.config.cowswap.refuel_attempt(api_url)
+        };
+        let cfg = cowswap::RefuelConfig { interface, ..cfg };
         let results_sender = results_sender.clone();
         tokio::spawn(async move {
             cancel
@@ -2249,7 +2284,6 @@ impl Core {
                     cfg,
                     safe_address,
                     attempt,
-                    manual,
                     results_sender,
                 ))
                 .await
@@ -4255,12 +4289,14 @@ fn scrape_telemetry() -> Option<String> {
 }
 
 /// What Core keeps between refuel attempts to decide whether the next one may start.
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 enum RefuelState {
     Idle,
     /// `forced` was asked for by hand to run outside the tunnel.
     InFlight {
         forced: bool,
+        /// The interface the attempt's CoW calls are bound to.
+        interface: Option<String>,
     },
     /// Since when; set after a failed or expired attempt, a fill does not wait.
     CoolingDown(Instant),
@@ -4274,6 +4310,14 @@ impl RefuelState {
             RefuelState::CoolingDown(at) => cooldown.checked_sub(now.saturating_duration_since(*at)),
             _ => None,
         }
+    }
+}
+
+/// The interface the CoW calls leave through: api.cow.fi is a third party, so while connected it must not see the WAN.
+fn refuel_interface(phase: &Phase, wan: &WanLink) -> Option<String> {
+    match phase {
+        Phase::Connected(conn) => conn.tunnel_interface.clone(),
+        _ => wan.bound_interface().map(String::from),
     }
 }
 
@@ -4806,7 +4850,10 @@ mod tests {
         } = fresh_core().await;
         core.phase = Phase::HoprSyncing;
         core.refuel_safe = Some(safe_address(&cached_safe()));
-        core.refuel = RefuelState::InFlight { forced: false };
+        core.refuel = RefuelState::InFlight {
+            forced: false,
+            interface: None,
+        };
         let attempt = core.cancel_refuel.clone();
 
         let confirmed = Results::CachedSafeChecked {
@@ -4831,7 +4878,10 @@ mod tests {
         let cooldown = Duration::from_secs(1800);
         for state in [
             RefuelState::Idle,
-            RefuelState::InFlight { forced: false },
+            RefuelState::InFlight {
+                forced: false,
+                interface: None,
+            },
             RefuelState::Disabled,
         ] {
             assert_eq!(state.cooldown_remaining(cooldown, failed_at), None);
@@ -4851,7 +4901,10 @@ mod tests {
             ..
         } = fresh_core().await;
         core.refuel_safe = Some(safe_address(&cached_safe()));
-        core.refuel = RefuelState::InFlight { forced: false };
+        core.refuel = RefuelState::InFlight {
+            forced: false,
+            interface: None,
+        };
         core.on_results_refuel(
             safe_address(&cached_safe()),
             core.refuel_attempt,
@@ -4875,7 +4928,10 @@ mod tests {
             ..
         } = fresh_core().await;
         core.refuel_safe = Some(safe_address(&cached_safe()));
-        core.refuel = RefuelState::InFlight { forced: false };
+        core.refuel = RefuelState::InFlight {
+            forced: false,
+            interface: None,
+        };
         let attempt = core.cancel_refuel.clone();
 
         core.start_hopr_runner(chain_safe(), &results);
@@ -4885,13 +4941,40 @@ mod tests {
         assert!(matches!(core.refuel, RefuelState::Idle));
     }
 
+    fn connected_through(id: &str, tunnel: &str) -> Phase {
+        let mut up = attempt(id, UpPhase::AdjustToMain);
+        up.tunnel_interface = Some(tunnel.to_string());
+        Phase::Connected(up)
+    }
+
+    #[test]
+    fn a_refuel_takes_the_tunnel_only_while_connected() {
+        let wan = WanLink {
+            interface: Some("en0".to_string()),
+            servers: Vec::new(),
+        };
+        let mut connected = attempt("exit", UpPhase::AdjustToMain);
+        connected.tunnel_interface = Some("wg0_gnosisvpn".to_string());
+        let wan_binding = wan.bound_interface().map(String::from);
+
+        assert_eq!(
+            refuel_interface(&Phase::Connected(connected.clone()), &wan),
+            Some("wg0_gnosisvpn".to_string())
+        );
+        assert_eq!(refuel_interface(&Phase::Connecting(connected), &wan), wan_binding);
+        assert_eq!(refuel_interface(&Phase::HoprRunning, &wan), wan_binding);
+    }
+
     #[tokio::test]
     async fn a_refuel_in_flight_stops_once_cow_is_out_of_reach() {
         let TestCore {
             mut core, _state_home, ..
         } = fresh_core().await;
-        core.refuel = RefuelState::InFlight { forced: false };
-        core.phase = Phase::Connected(attempt("exit", UpPhase::AdjustToMain));
+        core.refuel = RefuelState::InFlight {
+            forced: false,
+            interface: Some("wg0_gnosisvpn".to_string()),
+        };
+        core.phase = connected_through("exit", "wg0_gnosisvpn");
         core.target = Some("exit".to_string());
         let attempt = core.cancel_refuel.clone();
 
@@ -4905,18 +4988,62 @@ mod tests {
         assert!(matches!(core.refuel, RefuelState::Idle));
     }
 
+    // Forced and out of the killswitch, the gate still lets it run; only its binding is gone.
+    #[tokio::test]
+    async fn a_forced_refuel_bound_to_the_tunnel_stops_on_disconnect() {
+        let TestCore {
+            mut core,
+            results,
+            _state_home,
+            ..
+        } = fresh_core().await;
+        core.refuel_safe = Some(safe_address(&chain_safe()));
+        core.phase = connected_through("exit", "wg0_gnosisvpn");
+        assert_eq!(core.refuel_on_request(true, &results), ipc::RefuelResponse::Started);
+        let attempt = core.cancel_refuel.clone();
+
+        core.phase = Phase::HoprRunning;
+        core.sync_refuel_reach();
+        core.cancel_on_shutdown.cancel();
+        assert!(attempt.is_cancelled());
+        assert!(matches!(core.refuel, RefuelState::Idle));
+    }
+
+    #[tokio::test]
+    async fn a_refuel_is_not_started_on_a_connection_without_its_tunnel_name() {
+        let TestCore {
+            mut core,
+            results,
+            _state_home,
+            ..
+        } = fresh_core().await;
+        core.refuel_safe = Some(safe_address(&chain_safe()));
+        core.phase = Phase::Connected(attempt("exit", UpPhase::AdjustToMain));
+
+        assert_eq!(
+            core.refuel_on_request(false, &results),
+            ipc::RefuelResponse::NotConnected
+        );
+    }
+
     #[tokio::test]
     async fn a_cancelled_refuel_attempt_cannot_decide_for_the_next_one() {
         let TestCore {
             mut core, _state_home, ..
         } = fresh_core().await;
         core.refuel_safe = Some(safe_address(&chain_safe()));
-        core.refuel = RefuelState::InFlight { forced: false };
+        core.refuel = RefuelState::InFlight {
+            forced: false,
+            interface: None,
+        };
         core.phase = Phase::HoprRunning;
         core.target = Some("exit".to_string());
         let cancelled = core.refuel_attempt;
         core.sync_refuel_reach();
-        core.refuel = RefuelState::InFlight { forced: false };
+        core.refuel = RefuelState::InFlight {
+            forced: false,
+            interface: None,
+        };
 
         core.on_results_refuel(
             safe_address(&chain_safe()),
@@ -4932,7 +5059,10 @@ mod tests {
             mut core, _state_home, ..
         } = fresh_core().await;
         core.refuel_safe = Some(safe_address(&chain_safe()));
-        core.refuel = RefuelState::InFlight { forced: false };
+        core.refuel = RefuelState::InFlight {
+            forced: false,
+            interface: None,
+        };
 
         core.on_results_refuel(
             safe_address(&cached_safe()),
@@ -4941,7 +5071,10 @@ mod tests {
         );
         assert!(matches!(core.refuel, RefuelState::Idle));
 
-        core.refuel = RefuelState::InFlight { forced: false };
+        core.refuel = RefuelState::InFlight {
+            forced: false,
+            interface: None,
+        };
         core.on_results_refuel(
             safe_address(&chain_safe()),
             core.refuel_attempt,
@@ -4957,7 +5090,10 @@ mod tests {
             mut core, _state_home, ..
         } = fresh_core().await;
         core.refuel_safe = Some(safe_address(&chain_safe()));
-        core.refuel = RefuelState::InFlight { forced: false };
+        core.refuel = RefuelState::InFlight {
+            forced: false,
+            interface: None,
+        };
 
         let unreadable = worker_params::Error::PassFileMissing { dir: "identity".into() };
         core.on_results_refuel(safe_address(&chain_safe()), core.refuel_attempt, Err(unreadable.into()));
@@ -4985,7 +5121,7 @@ mod tests {
             _state_home,
             ..
         } = fresh_core().await;
-        core.phase = Phase::Connected(attempt("exit", UpPhase::AdjustToMain));
+        core.phase = connected_through("exit", "wg0_gnosisvpn");
         core.refuel_safe = Some(safe_address(&chain_safe()));
 
         core.trigger_refuel(xdai("0.005 xDai"), &results);
@@ -4993,7 +5129,11 @@ mod tests {
 
         core.trigger_refuel(xdai("0.0049 xDai"), &results);
         core.cancel_on_shutdown.cancel();
-        assert!(matches!(core.refuel, RefuelState::InFlight { forced: false }));
+        let bound_to_tunnel = RefuelState::InFlight {
+            forced: false,
+            interface: Some("wg0_gnosisvpn".to_string()),
+        };
+        assert_eq!(core.refuel, bound_to_tunnel);
     }
 
     #[tokio::test]
@@ -6677,7 +6817,7 @@ mod tests {
             ..
         } = fresh_core().await;
         core.refuel_safe = Some(safe_address(&chain_safe()));
-        core.phase = Phase::Connected(attempt("exit", UpPhase::AdjustToMain));
+        core.phase = connected_through("exit", "wg0_gnosisvpn");
 
         for state in [RefuelState::CoolingDown(Instant::now()), RefuelState::Disabled] {
             core.refuel = state;
@@ -6715,7 +6855,7 @@ mod tests {
             core.phase = phase;
             assert!(!core.refuel_reaches_cow(false), "{:?}", core.phase);
         }
-        core.phase = Phase::Connected(attempt("exit", UpPhase::AdjustToMain));
+        core.phase = connected_through("exit", "wg0_gnosisvpn");
         core.killswitch_armed = true;
         core.target = Some("exit".to_string());
         assert!(core.refuel_reaches_cow(false));

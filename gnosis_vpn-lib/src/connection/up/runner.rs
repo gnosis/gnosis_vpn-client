@@ -199,6 +199,9 @@ impl Runner {
             .await;
         let allowed_ips = parse_allowed_ips(self.wg_config.allowed_ips.as_deref());
         let interface = request_setup_tunnel(&registration, &self.wg_config, &results_sender).await?;
+        let _ = results_sender
+            .send(progress(generation, Progress::TunnelInterface(interface.clone())))
+            .await;
         let (engine, tun_reader, tun_writer) = prepare_pump(&wg, &registration, allowed_ips).await?;
         let pump_exited = CancellationToken::new();
         let handshake_done = self.spawn_pump_task(

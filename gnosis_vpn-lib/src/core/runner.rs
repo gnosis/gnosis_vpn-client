@@ -24,7 +24,7 @@ use crate::connection::destination::{Destination, ExitKey};
 use crate::hopr::api::resolve_peer_host;
 use crate::hopr::blokli_config::BlokliConfig;
 use crate::hopr::types::SessionClientMetadata;
-use crate::hopr::{self, CowswapConfig, Hopr, HoprError, PixPool, config as hopr_config};
+use crate::hopr::{self, Hopr, HoprError, PixPool, config as hopr_config};
 use crate::probe;
 use crate::route_health::RouteWalk;
 use crate::wan_resolver::WanResolver;
@@ -412,13 +412,12 @@ pub(crate) async fn node_wxhopr_withdraw(
 pub(crate) async fn refuel(
     worker_params: WorkerParams,
     blokli_timeout: Duration,
-    cfg: CowswapConfig,
+    cfg: cowswap::RefuelConfig,
     safe_address: Address,
     attempt: u64,
-    manual: bool,
     results_sender: mpsc::Sender<Results>,
 ) {
-    let res = run_refuel(&worker_params, blokli_timeout, &cfg, safe_address, manual).await;
+    let res = run_refuel(&worker_params, blokli_timeout, &cfg, safe_address).await;
     let _ = results_sender
         .send(Results::Refuel {
             safe: safe_address,
@@ -726,22 +725,12 @@ async fn run_node_wxhopr_withdraw(
 async fn run_refuel(
     worker_params: &WorkerParams,
     blokli_timeout: Duration,
-    cfg: &CowswapConfig,
+    cfg: &cowswap::RefuelConfig,
     safe_address: Address,
-    manual: bool,
 ) -> Result<cowswap::Outcome, Error> {
     let chain_key = worker_params.calc_keys().await?.chain_key;
     let endpoint = worker_params.blokli_endpoint(blokli_timeout);
-    let attempt = if manual {
-        cfg.manual_refuel_attempt(worker_params.cow_api_url())
-    } else {
-        cfg.refuel_attempt(worker_params.cow_api_url())
-    };
-    let attempt = cowswap::RefuelConfig {
-        interface: worker_params.wan_resolver().link().bound_interface().map(String::from),
-        ..attempt
-    };
-    Ok(cowswap::refuel(&endpoint, &chain_key, safe_address, &attempt).await?)
+    Ok(cowswap::refuel(&endpoint, &chain_key, safe_address, cfg).await?)
 }
 
 /// One attempt from the identity on disk, as the refuel: it sends with the node key but not through the node.
