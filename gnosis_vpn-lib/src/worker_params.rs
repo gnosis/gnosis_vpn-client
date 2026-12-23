@@ -20,7 +20,7 @@ use crate::dirs::{self, UserDirs};
 use crate::hopr::blokli_config::BlokliConfig;
 use crate::hopr::{config, identity};
 use crate::remote_data;
-use crate::wan_resolver::WanResolver;
+use crate::wan_resolver::{WanLink, WanResolver};
 
 const TICKET_STORE_FILE: &str = "tickets.redb";
 
@@ -49,8 +49,8 @@ pub struct SpawnParams {
     cow_api_url: Url,
     /// Root's killswitch is armed, so the worker must keep payment traffic off the WAN.
     killswitch_armed: bool,
-    /// The WAN link's DNS servers, which the worker resolves its WAN names with.
-    wan_dns: Vec<IpAddr>,
+    /// The WAN link the worker resolves its WAN names with and, on macOS, binds its sockets to.
+    wan: WanLink,
     user_dirs: UserDirs,
 }
 
@@ -106,13 +106,13 @@ impl SpawnParams {
             blokli_url,
             cow_api_url,
             killswitch_armed: false,
-            wan_dns: Vec::new(),
+            wan: WanLink::default(),
             user_dirs,
         }
     }
 
-    pub fn with_wan_dns(self, wan_dns: Vec<IpAddr>) -> Self {
-        Self { wan_dns, ..self }
+    pub fn with_wan(self, wan: WanLink) -> Self {
+        Self { wan, ..self }
     }
 
     pub fn armed(self) -> Self {
@@ -130,8 +130,8 @@ impl SpawnParams {
         self.killswitch_armed
     }
 
-    pub fn wan_dns(&self) -> Vec<IpAddr> {
-        self.wan_dns.clone()
+    pub fn wan(&self) -> WanLink {
+        self.wan.clone()
     }
 
     /// Retries until Blokli names a usable network; every failure goes to `on_failure` for status.
@@ -190,7 +190,7 @@ impl WorkerParams {
             blokli_url,
             cow_api_url,
             killswitch_armed,
-            wan_dns: _,
+            wan: _,
             user_dirs,
         } = spawn;
         Ok(Self {
@@ -359,9 +359,14 @@ impl WorkerParams {
     /// rather than a stored field.
     pub fn blokli_endpoint(&self, request_timeout: Duration) -> BlokliEndpoint {
         // A `None` port keeps the endpoint URL's port, which is what the IP was resolved for.
-        BlokliEndpoint::new(self.blokli_url())
+        let endpoint = BlokliEndpoint::new(self.blokli_url())
             .with_request_timeout(request_timeout)
-            .with_dns_override(BlokliDnsOverride::new(IpAddr::V4(self.blokli_ip), None))
+            .with_dns_override(BlokliDnsOverride::new(IpAddr::V4(self.blokli_ip), None));
+        #[cfg(target_os = "macos")]
+        if let Some(interface) = self.wan_resolver.link().interface {
+            return endpoint.with_interface(interface);
+        }
+        endpoint
     }
 
     pub fn network(&self) -> &str {
@@ -483,20 +488,23 @@ mod tests {
 
     /// Root hands `SpawnParams` to the worker serialized.
     #[test]
-    fn the_armed_flag_and_wan_dns_survive_a_serde_roundtrip() {
-        let wan_dns = vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 53))];
+    fn the_armed_flag_and_wan_link_survive_a_serde_roundtrip() {
+        let wan = WanLink {
+            interface: Some("en0".to_string()),
+            servers: vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 53))],
+        };
         let spawn = spawn(
             url("https://blokli.example.com/"),
             dirs::user_dirs(std::path::Path::new("/tmp")),
         )
         .armed()
-        .with_wan_dns(wan_dns.clone());
+        .with_wan(wan.clone());
 
         let json = serde_json::to_string(&spawn).unwrap();
         let mut restored: SpawnParams = serde_json::from_str(&json).unwrap();
 
         assert!(restored.killswitch_armed());
-        assert_eq!(restored.wan_dns(), wan_dns);
+        assert_eq!(restored.wan(), wan);
         restored.lift_killswitch();
         assert!(!restored.killswitch_armed());
     }

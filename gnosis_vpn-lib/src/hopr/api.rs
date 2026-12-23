@@ -1,6 +1,6 @@
 use bytesize::ByteSize;
 use edgli::multiaddr;
-use edgli::{BlockchainConnectorConfig, BlokliEndpoint, EdgeNodeApi, EdgliInitState, EdgliOptions};
+use edgli::{BlokliEndpoint, EdgeNodeApi, EdgliInitState, EdgliOptions, NetworkEgress};
 use edgli::{
     Edgli,
     hopr_lib::{
@@ -38,14 +38,13 @@ use tracing::instrument;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::{
     net::{Ipv4Addr, SocketAddr},
-    path::PathBuf,
     sync::Arc,
     time::{Duration, SystemTime},
 };
 
 use crate::peer::Peer;
 use crate::route_health::RouteWalk;
-use crate::wan_resolver::WanResolver;
+use crate::wan_resolver::{WanLink, WanResolver};
 use crate::{
     balance::{self, Balances},
     hopr::{
@@ -60,6 +59,32 @@ use crate::{
 /// Bounded, since a resolver behind the armed killswitch never answers.
 const PEER_HOST_RESOLVE_TIMEOUT: Duration = Duration::from_secs(3);
 
+/// How a running node follows a new WAN link.
+#[derive(Debug, PartialEq, Eq)]
+pub enum WanFollow {
+    InPlace,
+    NewNode,
+}
+
+/// The tunnel's routes take the routing table over, so the node's sockets leave through the WAN interface.
+#[cfg(target_os = "macos")]
+pub fn network_egress(wan: &WanLink) -> Option<NetworkEgress> {
+    let interface = wan.interface.clone()?;
+    if wan.servers.is_empty() {
+        return None;
+    }
+    Some(NetworkEgress {
+        interface,
+        nameservers: wan.servers.clone(),
+    })
+}
+
+/// The worker's mark already routes it via the WAN; edgli's interface would add `SO_BINDTODEVICE` on top.
+#[cfg(target_os = "linux")]
+pub fn network_egress(_wan: &WanLink) -> Option<NetworkEgress> {
+    None
+}
+
 /// The packet payload size hopr-strategy converts a data capacity with.
 struct PacketPayload;
 
@@ -71,6 +96,8 @@ impl PacketTransport for PacketPayload {
 
 pub struct Hopr {
     edgli: Arc<edgli::Edgli>,
+    /// The interface edgli bound its sockets to; `None` follows the routing table.
+    egress_interface: Option<String>,
     open_listeners: Arc<ListenerJoinHandles>,
     pix_chunks: PixChunks,
     pix_chunk_bytes: u64,
@@ -100,18 +127,11 @@ impl Hopr {
         cfg: edgli::hopr_lib::config::HoprLibConfig,
         keys: edgli::hopr_lib::HoprKeys,
         blokli_endpoint: BlokliEndpoint,
-        blokli_config: BlockchainConnectorConfig,
-        probe_local_addresses: bool,
-        ticket_store_file: PathBuf,
+        options: EdgliOptions,
         init_visitor: impl Fn(EdgliInitState) + Send + 'static,
     ) -> Result<Self, HoprError> {
         tracing::debug!("running hopr edge node");
-        let options = EdgliOptions {
-            blokli_connector_config: Some(blokli_config),
-            probe_local_addresses,
-            ticket_store_path: Some(ticket_store_file),
-            network_egress: None,
-        };
+        let egress_interface = options.network_egress.as_ref().map(|egress| egress.interface.clone());
         let edge_node = Edgli::new(cfg, keys, blokli_endpoint, options, init_visitor)
             .await
             .map_err(HoprError::Start)?;
@@ -126,6 +146,7 @@ impl Hopr {
             .map_err(|e| HoprError::Construction(format!("no local port for the relayer side-car: {e}")))?;
         Ok(Self {
             edgli: Arc::new(edge_node),
+            egress_interface,
             open_listeners: Default::default(),
             pix_chunks,
             pix_chunk_bytes: edgli::strategy::quota_per_ssa(&pix_params),
@@ -139,6 +160,21 @@ impl Hopr {
 
     pub fn pix_chunks(&self) -> &PixChunks {
         &self.pix_chunks
+    }
+
+    /// New nameservers apply in place; edgli binds its sockets once, so another interface needs a new node.
+    pub fn follow_wan(&self, wan: &WanLink) -> WanFollow {
+        let wanted = network_egress(wan);
+        let wanted_interface = wanted.as_ref().map(|egress| egress.interface.clone());
+        if wanted_interface != self.egress_interface {
+            return WanFollow::NewNode;
+        }
+        if let Some(egress) = wanted
+            && let Err(error) = self.edgli.set_egress_nameservers(&egress.nameservers)
+        {
+            tracing::warn!(%error, "failed to hand the new WAN nameservers to the node");
+        }
+        WanFollow::InPlace
     }
 
     /// What one deposit buys; exits ask for chunks of this size.

@@ -693,6 +693,21 @@ impl Core {
                 true
             }
 
+            WorkerToCore::Wan(link) => {
+                let Some(hopr) = &self.hopr else {
+                    return true;
+                };
+                match hopr.follow_wan(&link) {
+                    hopr::WanFollow::InPlace => true,
+                    // edgli binds its sockets once, so only a new worker leaves through the new interface.
+                    hopr::WanFollow::NewNode => {
+                        tracing::info!(interface = ?link.interface, "WAN interface changed - exiting so root restarts the worker on it");
+                        self.shut_down().await;
+                        false
+                    }
+                }
+            }
+
             WorkerToCore::ForceReconnect => {
                 let active_conn = match self.phase.clone() {
                     Phase::Connected(conn) => Some(conn),

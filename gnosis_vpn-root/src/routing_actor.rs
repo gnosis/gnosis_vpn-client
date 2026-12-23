@@ -7,7 +7,6 @@
 
 #[cfg(target_os = "macos")]
 use std::collections::HashSet;
-use std::net::IpAddr;
 #[cfg(target_os = "macos")]
 use std::net::Ipv4Addr;
 use std::os::fd::OwnedFd;
@@ -17,6 +16,7 @@ use std::time::Instant;
 
 use gnosis_vpn_lib::killswitch::{self, Firewall, PfWasEnabled, TunnelAccess};
 use gnosis_vpn_lib::shell_command_ext::Logs;
+use gnosis_vpn_lib::wan_resolver::WanLink;
 use gnosis_vpn_lib::wireguard;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time;
@@ -80,8 +80,8 @@ pub enum ExitFirewall {
 /// A settled burst of network events, as root acts on it.
 #[derive(Debug, PartialEq)]
 pub struct NetworkChange {
-    /// The WAN link's DNS servers now; empty when none could be read.
-    pub wan_dns: Vec<IpAddr>,
+    /// The WAN link now; without servers when none could be read.
+    pub wan: WanLink,
     pub session: SessionAction,
 }
 
@@ -232,7 +232,7 @@ impl Actor {
             SessionAction::Keep
         };
         NetworkChange {
-            wan_dns: wan_dns::read().await,
+            wan: wan_dns::read().await,
             session,
         }
     }

@@ -15,9 +15,8 @@ use tokio_util::sync::CancellationToken;
 use std::collections::HashMap;
 use std::fs::File;
 use std::future::Future;
-use std::net::IpAddr;
 #[cfg(target_os = "macos")]
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
@@ -30,6 +29,7 @@ use gnosis_vpn_lib::command::{CommandRoute, RootCommand, WorkerCommand};
 use gnosis_vpn_lib::config::{self, Config};
 use gnosis_vpn_lib::event::{RequestToRoot, ResponseFromRoot, RootToWorker, WorkerToRoot};
 use gnosis_vpn_lib::killswitch::{PfWasEnabled, TunnelAccess};
+use gnosis_vpn_lib::wan_resolver::WanLink;
 use gnosis_vpn_lib::worker::{self, WorkerOwner};
 #[cfg(target_os = "macos")]
 use gnosis_vpn_lib::worker_identity;
@@ -84,8 +84,8 @@ struct DaemonState {
     worker_owner: Option<WorkerOwner>,
     /// Whose killswitch is armed; outlives a crashed owner so no other user can lift it.
     killswitch_holder: Option<u32>,
-    /// The WAN link's DNS servers as last read; the worker resolves its WAN names with them.
-    wan_dns: Vec<IpAddr>,
+    /// The WAN link as last read; the worker resolves its WAN names with it and, on macOS, binds to it.
+    wan: WanLink,
     /// The config file as read; workers run [`DaemonState::effective_config`].
     config: Config,
     /// The mode the app asked for; a restarted service takes it from the persisted target, else runs normal mode.
@@ -667,7 +667,7 @@ async fn daemon(args: cli::Cli) -> Result<(), exitcode::ExitCode> {
         worker_binary,
         worker_owner: None,
         killswitch_holder: None,
-        wan_dns: Vec::new(),
+        wan: WanLink::default(),
         config,
         mode: ipc::Mode::Normal,
         config_path,
@@ -1026,7 +1026,7 @@ impl DaemonState {
 
     /// Hands new WAN servers to the worker; a changed tunnel or WAN also restarts its HOPR session, fire-and-forget.
     async fn incoming_network_change(&mut self, change: routing_actor::NetworkChange) {
-        self.offer_wan_dns(change.wan_dns).await;
+        self.offer_wan(change.wan).await;
         if change.session == routing_actor::SessionAction::Keep {
             return;
         }
@@ -1039,23 +1039,23 @@ impl DaemonState {
         }
     }
 
-    async fn refresh_wan_dns(&mut self) {
-        let servers = wan_dns::read().await;
-        self.offer_wan_dns(servers).await;
+    async fn refresh_wan(&mut self) {
+        let wan = wan_dns::read().await;
+        self.offer_wan(wan).await;
     }
 
-    /// Hands changed servers to a running worker; an empty read keeps the last ones.
-    async fn offer_wan_dns(&mut self, servers: Vec<IpAddr>) {
-        let changed = !servers.is_empty() && servers != self.wan_dns;
+    /// Hands a changed link to a running worker; a read without servers keeps the last one.
+    async fn offer_wan(&mut self, wan: WanLink) {
+        let changed = !wan.servers.is_empty() && wan != self.wan;
         if !changed {
             return;
         }
-        tracing::info!(?servers, "WAN DNS servers changed");
-        self.wan_dns = servers.clone();
+        tracing::info!(interface = ?wan.interface, servers = ?wan.servers, "WAN link changed");
+        self.wan = wan.clone();
         if matches!(self.shutdown_ongoing, Shutdown::None)
             && let Some(ref mut child) = self.worker_child
         {
-            send_to_worker_lossy(RootToWorker::WanDns { servers }, &mut child.socket_writer).await;
+            send_to_worker_lossy(RootToWorker::Wan(wan), &mut child.socket_writer).await;
         }
     }
 
@@ -1589,7 +1589,7 @@ impl DaemonState {
                 let may_arm = self.target_dest_id.is_some() || connect_since_lift;
                 let res = if may_arm {
                     // Each connect starts here, so the worker's lookups for it see the current WAN.
-                    self.refresh_wan_dns().await;
+                    self.refresh_wan().await;
                     self.apply_killswitch(tunnel).await
                 } else {
                     tracing::info!(request_id, "refusing killswitch lockdown after a lift");
@@ -2077,11 +2077,8 @@ impl DaemonState {
         let mut socket_writer = BufWriter::new(writer_half);
 
         // send initial configuration and resources to worker
-        self.refresh_wan_dns().await;
-        let mut spawn_params = self
-            .cli
-            .spawn_params(owner.dirs.clone())
-            .with_wan_dns(self.wan_dns.clone());
+        self.refresh_wan().await;
+        let mut spawn_params = self.cli.spawn_params(owner.dirs.clone()).with_wan(self.wan.clone());
         if self.killswitch_armed() {
             spawn_params = spawn_params.armed();
         }
@@ -2200,7 +2197,7 @@ impl DaemonState {
         // macOS still routes the worker's WAN destinations by address; Linux routes it by its mark.
         #[cfg(target_os = "macos")]
         let worker_remotes = {
-            let wan_dns_v4 = self.wan_dns.iter().filter_map(|ip| match ip {
+            let wan_dns_v4 = self.wan.servers.iter().filter_map(|ip| match ip {
                 IpAddr::V4(v4) => Some(*v4),
                 IpAddr::V6(_) => None,
             });
@@ -2524,7 +2521,7 @@ mod tests {
             worker_binary: PathBuf::from("/nonexistent/gnosis_vpn-worker"),
             worker_owner: None,
             killswitch_holder: None,
-            wan_dns: Vec::new(),
+            wan: WanLink::default(),
             config: config::parse("version = 7").expect("minimal config"),
             mode: ipc::Mode::Normal,
             config_path: PathBuf::from("/nonexistent/config.toml"),
@@ -2621,9 +2618,9 @@ mod tests {
 
     // Root may start before the network; the servers it brings must reach the worker whatever the policy.
     #[tokio::test(flavor = "current_thread")]
-    async fn a_network_change_hands_only_new_wan_dns_to_the_worker_in_every_policy() -> anyhow::Result<()> {
+    async fn a_network_change_hands_only_a_new_wan_link_to_the_worker_in_every_policy() -> anyhow::Result<()> {
         use routing_actor::{NetworkChange, SessionAction};
-        let servers: Vec<IpAddr> = vec!["192.0.2.53".parse()?];
+        let servers: Vec<std::net::IpAddr> = vec!["192.0.2.53".parse()?];
         let policies = [
             ipc::Policy::Off,
             ipc::Policy::Blocked {
@@ -2641,10 +2638,18 @@ mod tests {
             state.policy = policy.clone();
             let mut worker = attach_worker(&mut state)?;
 
-            for wan_dns in [servers.clone(), servers.clone(), Vec::new()] {
+            let link = WanLink {
+                interface: Some("en0".to_string()),
+                servers: servers.clone(),
+            };
+            let moved = WanLink {
+                interface: Some("en1".to_string()),
+                ..link.clone()
+            };
+            for wan in [link.clone(), link.clone(), WanLink::default(), moved.clone()] {
                 state
                     .incoming_network_change(NetworkChange {
-                        wan_dns,
+                        wan,
                         session: SessionAction::Keep,
                     })
                     .await;
@@ -2655,9 +2660,14 @@ mod tests {
             while let Some(line) = worker.next_line().await? {
                 sent.push(serde_json::from_str::<RootToWorker>(&line)?);
             }
-            assert_eq!(sent.len(), 1, "{policy:?}: {sent:?}");
+            assert_eq!(sent.len(), 2, "{policy:?}: {sent:?}");
             assert!(
-                matches!(&sent[0], RootToWorker::WanDns { servers: sent_servers } if *sent_servers == servers),
+                matches!(&sent[0], RootToWorker::Wan(sent_link) if *sent_link == link),
+                "{policy:?}: {sent:?}"
+            );
+            // The interface alone moving is a change: on macOS the worker's sockets are bound to it.
+            assert!(
+                matches!(&sent[1], RootToWorker::Wan(sent_link) if *sent_link == moved),
                 "{policy:?}: {sent:?}"
             );
         }

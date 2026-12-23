@@ -7,7 +7,7 @@ use edgli::cowswap;
 use edgli::hopr_lib::HopRouting;
 use edgli::hopr_lib::api::node::HoprState;
 use edgli::hopr_lib::api::types::primitive::prelude::{Address, HoprBalance};
-use edgli::{BlockchainConnectorConfig, EdgliInitState};
+use edgli::{BlockchainConnectorConfig, EdgliInitState, EdgliOptions};
 use futures_util::StreamExt;
 use thiserror::Error;
 use tokio::sync::{mpsc, oneshot};
@@ -24,7 +24,7 @@ use crate::connection::destination::{Destination, ExitKey};
 use crate::hopr::api::resolve_peer_host;
 use crate::hopr::blokli_config::BlokliConfig;
 use crate::hopr::types::SessionClientMetadata;
-use crate::hopr::{CowswapConfig, Hopr, HoprError, PixPool, config as hopr_config};
+use crate::hopr::{self, CowswapConfig, Hopr, HoprError, PixPool, config as hopr_config};
 use crate::probe;
 use crate::route_health::RouteWalk;
 use crate::wan_resolver::WanResolver;
@@ -722,6 +722,11 @@ async fn run_refuel(
     } else {
         cfg.refuel_attempt(worker_params.cow_api_url())
     };
+    #[cfg(target_os = "macos")]
+    let attempt = cowswap::RefuelConfig {
+        interface: worker_params.wan_resolver().link().interface,
+        ..attempt
+    };
     Ok(cowswap::refuel(&endpoint, &chain_key, safe_address, &attempt).await?)
 }
 
@@ -1009,17 +1014,15 @@ async fn run_hopr(
         }
     };
 
-    Hopr::new(
-        cfg,
-        keys,
-        blokli_endpoint,
-        blokli_config.into(),
+    let options = EdgliOptions {
+        blokli_connector_config: Some(blokli_config.into()),
         probe_local_addresses,
-        worker_params.ticket_store_file(),
-        visitor,
-    )
-    .await
-    .map_err(Error::from)
+        ticket_store_path: Some(worker_params.ticket_store_file()),
+        network_egress: hopr::network_egress(&worker_params.wan_resolver().link()),
+    };
+    Hopr::new(cfg, keys, blokli_endpoint, options, visitor)
+        .await
+        .map_err(Error::from)
 }
 
 async fn run_create_incentive_operations(

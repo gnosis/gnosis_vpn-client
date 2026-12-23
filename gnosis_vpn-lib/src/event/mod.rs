@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::Ipv4Addr;
 use std::time::Duration;
 
 use gnosis_vpn_ipc::{Response, ServiceError};
@@ -12,6 +12,7 @@ use crate::command::WorkerCommand;
 use crate::config::Config;
 use crate::killswitch::TunnelAccess;
 use crate::ping;
+use crate::wan_resolver::WanLink;
 use crate::worker_params::SpawnParams;
 
 /// Messages sent from worker to core application logic
@@ -24,6 +25,8 @@ pub enum WorkerToCore {
     },
     /// Root saw the network change; nobody waits for an answer.
     ForceReconnect,
+    /// Root reported a new WAN link; the worker's resolver already uses it.
+    Wan(WanLink),
     Shutdown,
     /// Result of a request to root
     ResponseFromRoot(ResponseFromRoot),
@@ -51,8 +54,8 @@ pub enum RootToWorker {
     WorkerCommand { cmd: WorkerCommand, id: u64 },
     /// The network changed; re-establish the connection, fire-and-forget
     ForceReconnect,
-    /// The WAN link's DNS servers changed; the worker's own resolver switches to them
-    WanDns { servers: Vec<IpAddr> },
+    /// The WAN link changed; the worker follows it, fire-and-forget
+    Wan(WanLink),
     /// Result of a request to root
     ResponseFromRoot(ResponseFromRoot),
 }

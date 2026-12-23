@@ -3,6 +3,7 @@
 use hickory_resolver::Resolver;
 use hickory_resolver::config::{LookupIpStrategy, NameServerConfig, ResolverConfig};
 use hickory_resolver::net::runtime::TokioRuntimeProvider;
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use std::net::{IpAddr, Ipv4Addr};
@@ -19,28 +20,40 @@ pub enum Error {
     Timeout,
 }
 
-/// Shared by every lookup of one worker; root replaces the servers when the WAN link changes.
+/// The WAN link root reads for the worker.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WanLink {
+    /// On macOS the worker binds its sockets to it, since the tunnel's routes take the routing table over.
+    pub interface: Option<String>,
+    pub servers: Vec<IpAddr>,
+}
+
+/// Shared by every lookup of one worker; root replaces the link when the WAN changes.
 #[derive(Clone, Debug, Default)]
 pub struct WanResolver {
-    servers: Arc<RwLock<Vec<IpAddr>>>,
+    link: Arc<RwLock<WanLink>>,
 }
 
 impl WanResolver {
-    pub fn new(servers: Vec<IpAddr>) -> Self {
+    pub fn new(link: WanLink) -> Self {
         Self {
-            servers: Arc::new(RwLock::new(servers)),
+            link: Arc::new(RwLock::new(link)),
         }
     }
 
-    pub fn set_servers(&self, servers: Vec<IpAddr>) {
-        *self.servers.write().unwrap_or_else(|poisoned| poisoned.into_inner()) = servers;
+    pub fn set_link(&self, link: WanLink) {
+        *self.link.write().unwrap_or_else(|poisoned| poisoned.into_inner()) = link;
     }
 
-    pub fn servers(&self) -> Vec<IpAddr> {
-        self.servers
+    pub fn link(&self) -> WanLink {
+        self.link
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
+    }
+
+    pub fn servers(&self) -> Vec<IpAddr> {
+        self.link().servers
     }
 
     /// The host's IPv4 addresses, bounded by `timeout`.
@@ -96,10 +109,14 @@ mod tests {
     }
 
     #[test]
-    fn clones_share_the_servers_root_sends_later() {
+    fn clones_share_the_link_root_sends_later() {
         let resolver = WanResolver::default();
         let held_by_core = resolver.clone();
-        resolver.set_servers(vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 53))]);
-        assert_eq!(held_by_core.servers(), vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 53))]);
+        let link = WanLink {
+            interface: Some("en0".to_string()),
+            servers: vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 53))],
+        };
+        resolver.set_link(link.clone());
+        assert_eq!(held_by_core.link(), link);
     }
 }
