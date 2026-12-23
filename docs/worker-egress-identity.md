@@ -72,9 +72,10 @@ process can take as its effective gid.
 System resolvers (systemd-resolved, mDNSResponder) send from their own identity, so their queries
 never carry the worker's mark or gid. The worker resolves Blokli, and the announced peer hostnames
 for destination geo and the traffic view, with an in-process resolver and the WAN link's servers.
-On macOS edgli resolves the peers' `/dns*` addresses itself, with the same servers through sockets
-bound to the WAN. On Linux edgli runs without `network_egress`: the mark already routes it, and
-binding would add `SO_BINDTODEVICE` for nothing.
+edgli resolves the peers' `/dns*` addresses itself with the same servers (`network_egress`), through
+sockets bound to the WAN on macOS. On Linux `network_egress` carries the servers only: the mark
+already routes the node, and binding would add `SO_BINDTODEVICE` for nothing. A worker that spawned
+without servers exits once they arrive, so root respawns it with them.
 
 Root reads the WAN link, its interface and servers, before each spawn and each connect, and after
 each settled network change while a worker runs or the killswitch holds, including the network

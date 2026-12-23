@@ -2022,6 +2022,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "attohttpc"
+version = "0.30.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "16e2cdb6d5ed835199484bb92bb8b3edd526effe995c61732580439c1a67e2e9"
+dependencies = [
+ "base64 0.22.1",
+ "http",
+ "log",
+ "url",
+]
+
+[[package]]
 name = "auto_impl"
 version = "1.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2328,7 +2340,7 @@ dependencies = [
 [[package]]
 name = "blokli-client"
 version = "0.38.3"
-source = "git+https://github.com/hoprnet/blokli-client?rev=ee9bf4f20fade79f7e4e9af1514495f8a7095e3c#ee9bf4f20fade79f7e4e9af1514495f8a7095e3c"
+source = "git+https://github.com/hoprnet/blokli-client?rev=f0c01ecd16b9178b67a628b5b293a0bc6101ab6a#f0c01ecd16b9178b67a628b5b293a0bc6101ab6a"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3627,7 +3639,7 @@ dependencies = [
 [[package]]
 name = "edgli"
 version = "6.0.0"
-source = "git+https://github.com/hoprnet/edge-client.git?branch=feature%2Fcore-1581-let-embedders-bind-every-node-socket-to-main#0a0f1aa9343ce61f635d008078f9e69c10c1e534"
+source = "git+https://github.com/hoprnet/edge-client.git?branch=feature%2Fcore-1581-let-embedders-bind-every-node-socket-to-main#0fc8aefc6b30188dd2f49ee6fbd4ba3b4fe9b1e3"
 dependencies = [
  "anyhow",
  "async-signal",
@@ -3640,7 +3652,7 @@ dependencies = [
  "cynic",
  "futures",
  "hickory-resolver",
- "hopr-chain-connector 0.40.0",
+ "hopr-chain-connector",
  "hopr-ct-full-network",
  "hopr-lib",
  "hopr-network-graph",
@@ -4866,37 +4878,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "hopr-chain-connector"
-version = "0.40.0"
-source = "git+https://github.com/hoprnet/hopr-impls?rev=5c78db6927803c5e8fab1e3253b2cd1f05046e8f#5c78db6927803c5e8fab1e3253b2cd1f05046e8f"
-dependencies = [
- "ahash",
- "anyhow",
- "async-broadcast",
- "async-trait",
- "atomic_enum",
- "blokli-client",
- "const-hex",
- "futures",
- "futures-concurrency",
- "futures-time",
- "hopr-api",
- "hopr-utilities",
- "moka",
- "parking_lot 0.12.5",
- "petgraph",
- "postcard",
- "redb",
- "serde",
- "serde_json",
- "smart-default",
- "tempfile",
- "thiserror 2.0.21",
- "tracing",
- "validator",
-]
-
-[[package]]
 name = "hopr-crypto-packet"
 version = "2.5.0"
 source = "git+https://github.com/hoprnet/hoprnet?branch=master#d83aa28ff902a3770ddb955fe1ba6a0305be4042"
@@ -4950,7 +4931,7 @@ dependencies = [
  "futures-concurrency",
  "futures-time",
  "hopr-api",
- "hopr-chain-connector 0.39.0",
+ "hopr-chain-connector",
  "hopr-network-graph",
  "hopr-transport",
  "hopr-transport-p2p",
@@ -4968,6 +4949,42 @@ dependencies = [
  "toml_edit",
  "tracing",
  "validator",
+]
+
+[[package]]
+name = "hopr-libp2p-quic"
+version = "0.14.0"
+source = "git+https://github.com/hoprnet/rust-libp2p?rev=bb7ce112ec42d7c0065a417eb1271dac916020c2#bb7ce112ec42d7c0065a417eb1271dac916020c2"
+dependencies = [
+ "futures",
+ "futures-timer",
+ "if-watch",
+ "libp2p-core",
+ "libp2p-identity",
+ "libp2p-tls",
+ "quinn",
+ "quinn-proto",
+ "rand 0.10.5",
+ "ring",
+ "socket2",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "hopr-libp2p-tcp"
+version = "0.45.0"
+source = "git+https://github.com/hoprnet/rust-libp2p?rev=bb7ce112ec42d7c0065a417eb1271dac916020c2#bb7ce112ec42d7c0065a417eb1271dac916020c2"
+dependencies = [
+ "futures",
+ "futures-timer",
+ "if-watch",
+ "libc",
+ "libp2p-core",
+ "socket2",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -5113,7 +5130,7 @@ dependencies = [
 [[package]]
 name = "hopr-strategy"
 version = "15.0.0"
-source = "git+https://github.com/hoprnet/hopr-strategy?rev=fa9ea73b1f1c9b91f9da847e633a9e681b120df2#fa9ea73b1f1c9b91f9da847e633a9e681b120df2"
+source = "git+https://github.com/hoprnet/hopr-strategy?rev=7be2db515ad2ee8121552bba021fd43c07015b70#7be2db515ad2ee8121552bba021fd43c07015b70"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5134,7 +5151,7 @@ dependencies = [
  "futures-concurrency",
  "futures-time",
  "hopr-api",
- "hopr-chain-connector 0.39.0",
+ "hopr-chain-connector",
  "hopr-utilities",
  "humantime-serde",
  "lazy_static",
@@ -5250,7 +5267,7 @@ dependencies = [
 [[package]]
 name = "hopr-transport-p2p"
 version = "0.17.1"
-source = "git+https://github.com/hoprnet/hopr-impls?rev=5c78db6927803c5e8fab1e3253b2cd1f05046e8f#5c78db6927803c5e8fab1e3253b2cd1f05046e8f"
+source = "git+https://github.com/hoprnet/hopr-impls?rev=9dbb2f2324d0a52ec973f4611bc945df834639f2#9dbb2f2324d0a52ec973f4611bc945df834639f2"
 dependencies = [
  "async-broadcast",
  "async-trait",
@@ -5261,6 +5278,8 @@ dependencies = [
  "futures-timer",
  "hickory-resolver",
  "hopr-api",
+ "hopr-libp2p-quic",
+ "hopr-libp2p-tcp",
  "hopr-utilities",
  "libp2p",
  "libp2p-stream",
@@ -5804,10 +5823,11 @@ dependencies = [
 
 [[package]]
 name = "igd-next"
-version = "0.18.0"
+version = "0.17.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c71312255fdc5364bff7eec0adf68146bc4e72aba85075261af40d234c11be99"
+checksum = "de7238d487a9aff61f81b5ab41c0a841532a115a398b5fa92a2fadd0885e2581"
 dependencies = [
+ "attohttpc",
  "bytes",
  "futures",
  "http",
@@ -5816,10 +5836,8 @@ dependencies = [
  "hyper-util",
  "log",
  "rand 0.10.5",
- "thiserror 2.0.21",
  "tokio",
  "url",
- "xml-rs",
  "xmltree",
 ]
 
@@ -6326,7 +6344,8 @@ dependencies = [
 [[package]]
 name = "libp2p"
 version = "0.57.1"
-source = "git+https://github.com/hoprnet/rust-libp2p?rev=f426e9a0a0b90e67f19a9dbb5c2f198fff39280d#f426e9a0a0b90e67f19a9dbb5c2f198fff39280d"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9bd752f66522780daa3acfd0103a2dccb3921e4c09db5f777bfca98227c8e74d"
 dependencies = [
  "bytes",
  "either",
@@ -6358,7 +6377,8 @@ dependencies = [
 [[package]]
 name = "libp2p-allow-block-list"
 version = "0.7.0"
-source = "git+https://github.com/hoprnet/rust-libp2p?rev=f426e9a0a0b90e67f19a9dbb5c2f198fff39280d#f426e9a0a0b90e67f19a9dbb5c2f198fff39280d"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3074eaa93c889a9f56e5e4ecbbb8a5213652b22af0a1d880504345f2bd8768c4"
 dependencies = [
  "libp2p-core",
  "libp2p-identity",
@@ -6368,7 +6388,8 @@ dependencies = [
 [[package]]
 name = "libp2p-autonat"
 version = "0.16.0"
-source = "git+https://github.com/hoprnet/rust-libp2p?rev=f426e9a0a0b90e67f19a9dbb5c2f198fff39280d#f426e9a0a0b90e67f19a9dbb5c2f198fff39280d"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "651fcbe0470d52db88ace805e94fd074aa18537312d43cbb531f761fa6916b43"
 dependencies = [
  "asynchronous-codec",
  "either",
@@ -6391,18 +6412,19 @@ dependencies = [
 [[package]]
 name = "libp2p-connection-limits"
 version = "0.7.0"
-source = "git+https://github.com/hoprnet/rust-libp2p?rev=f426e9a0a0b90e67f19a9dbb5c2f198fff39280d#f426e9a0a0b90e67f19a9dbb5c2f198fff39280d"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "11b98b22c89fc70113a8988db523b0715e299c804e08da7eb20b8440b8249833"
 dependencies = [
  "libp2p-core",
  "libp2p-identity",
  "libp2p-swarm",
- "tracing",
 ]
 
 [[package]]
 name = "libp2p-core"
 version = "0.44.0"
-source = "git+https://github.com/hoprnet/rust-libp2p?rev=f426e9a0a0b90e67f19a9dbb5c2f198fff39280d#f426e9a0a0b90e67f19a9dbb5c2f198fff39280d"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c2b1a55b9d5e51389db344a609d8c2ff35eabd870a8400067d66d2b1b6f8df68"
 dependencies = [
  "either",
  "fnv",
@@ -6426,7 +6448,8 @@ dependencies = [
 [[package]]
 name = "libp2p-dns"
 version = "0.45.0"
-source = "git+https://github.com/hoprnet/rust-libp2p?rev=f426e9a0a0b90e67f19a9dbb5c2f198fff39280d#f426e9a0a0b90e67f19a9dbb5c2f198fff39280d"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "18694695e98ff9ce26ee245fdede7cd0b4186cb793b25da3258d9c053400a291"
 dependencies = [
  "futures",
  "hickory-resolver",
@@ -6440,7 +6463,8 @@ dependencies = [
 [[package]]
 name = "libp2p-identify"
 version = "0.48.0"
-source = "git+https://github.com/hoprnet/rust-libp2p?rev=f426e9a0a0b90e67f19a9dbb5c2f198fff39280d#f426e9a0a0b90e67f19a9dbb5c2f198fff39280d"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b2dd130b2cbbcecb55e923c5ba4183e6b9af542b4251680017300c693a6e183c"
 dependencies = [
  "asynchronous-codec",
  "either",
@@ -6479,7 +6503,8 @@ dependencies = [
 [[package]]
 name = "libp2p-mdns"
 version = "0.49.0"
-source = "git+https://github.com/hoprnet/rust-libp2p?rev=f426e9a0a0b90e67f19a9dbb5c2f198fff39280d#f426e9a0a0b90e67f19a9dbb5c2f198fff39280d"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9e82fb6db53f8ba1642bc0695ee589f7bcc1ff9028a9d068a88ee0db5b94667f"
 dependencies = [
  "futures",
  "hickory-proto",
@@ -6497,7 +6522,8 @@ dependencies = [
 [[package]]
 name = "libp2p-metrics"
 version = "0.18.0"
-source = "git+https://github.com/hoprnet/rust-libp2p?rev=f426e9a0a0b90e67f19a9dbb5c2f198fff39280d#f426e9a0a0b90e67f19a9dbb5c2f198fff39280d"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3106bb2e4116c9cfa6b87ece6632d9582606fe923aabde27a42a001f3061ff82"
 dependencies = [
  "futures",
  "libp2p-core",
@@ -6512,7 +6538,8 @@ dependencies = [
 [[package]]
 name = "libp2p-noise"
 version = "0.47.0"
-source = "git+https://github.com/hoprnet/rust-libp2p?rev=f426e9a0a0b90e67f19a9dbb5c2f198fff39280d#f426e9a0a0b90e67f19a9dbb5c2f198fff39280d"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7895a7bf90479291bff16ffddca81f539fc59d62c17b3cce17620cf75abaa6fd"
 dependencies = [
  "asynchronous-codec",
  "bytes",
@@ -6535,7 +6562,8 @@ dependencies = [
 [[package]]
 name = "libp2p-quic"
 version = "0.14.0"
-source = "git+https://github.com/hoprnet/rust-libp2p?rev=f426e9a0a0b90e67f19a9dbb5c2f198fff39280d#f426e9a0a0b90e67f19a9dbb5c2f198fff39280d"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4f78ca359466657b380e469fe8c04df2f4447d1430838e6c3cef4a1c51ccb2ee"
 dependencies = [
  "futures",
  "futures-timer",
@@ -6556,7 +6584,8 @@ dependencies = [
 [[package]]
 name = "libp2p-request-response"
 version = "0.30.0"
-source = "git+https://github.com/hoprnet/rust-libp2p?rev=f426e9a0a0b90e67f19a9dbb5c2f198fff39280d#f426e9a0a0b90e67f19a9dbb5c2f198fff39280d"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ca1d1f3a4d7b7080eb959098f276f57ecbc3102f7d3d46f109ccdaa00d2842d9"
 dependencies = [
  "futures",
  "futures-bounded",
@@ -6585,7 +6614,8 @@ dependencies = [
 [[package]]
 name = "libp2p-swarm"
 version = "0.48.0"
-source = "git+https://github.com/hoprnet/rust-libp2p?rev=f426e9a0a0b90e67f19a9dbb5c2f198fff39280d#f426e9a0a0b90e67f19a9dbb5c2f198fff39280d"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "57ccbe1baeaef036ffde4b265871e11c64d29464036bba635378f356bcdca854"
 dependencies = [
  "either",
  "fnv",
@@ -6608,7 +6638,8 @@ dependencies = [
 [[package]]
 name = "libp2p-swarm-derive"
 version = "0.36.0"
-source = "git+https://github.com/hoprnet/rust-libp2p?rev=f426e9a0a0b90e67f19a9dbb5c2f198fff39280d#f426e9a0a0b90e67f19a9dbb5c2f198fff39280d"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fbfd25141698cdf6878f26a839f28caa54a7906fbb3e6d0988b9eeb34dea3103"
 dependencies = [
  "heck 0.5.0",
  "quote",
@@ -6618,7 +6649,8 @@ dependencies = [
 [[package]]
 name = "libp2p-tcp"
 version = "0.45.0"
-source = "git+https://github.com/hoprnet/rust-libp2p?rev=f426e9a0a0b90e67f19a9dbb5c2f198fff39280d#f426e9a0a0b90e67f19a9dbb5c2f198fff39280d"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e753c9e69fec40b3687e38a25e34fc5dfa9c6d0e29614c9b4d28ee7dc8c32a7a"
 dependencies = [
  "futures",
  "futures-timer",
@@ -6633,7 +6665,8 @@ dependencies = [
 [[package]]
 name = "libp2p-tls"
 version = "0.7.0"
-source = "git+https://github.com/hoprnet/rust-libp2p?rev=f426e9a0a0b90e67f19a9dbb5c2f198fff39280d#f426e9a0a0b90e67f19a9dbb5c2f198fff39280d"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "01dc85ad2bbc3506502f430a00dd913ec87f31e1894291cb9b923168babb6485"
 dependencies = [
  "futures",
  "futures-rustls",
@@ -6651,7 +6684,8 @@ dependencies = [
 [[package]]
 name = "libp2p-upnp"
 version = "0.7.0"
-source = "git+https://github.com/hoprnet/rust-libp2p?rev=f426e9a0a0b90e67f19a9dbb5c2f198fff39280d#f426e9a0a0b90e67f19a9dbb5c2f198fff39280d"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "298e2b41af943bc4e429f03a72b9991c1353a4c5bbb0a45ae06b393002965b70"
 dependencies = [
  "futures",
  "futures-timer",
@@ -6665,7 +6699,8 @@ dependencies = [
 [[package]]
 name = "libp2p-yamux"
 version = "0.48.0"
-source = "git+https://github.com/hoprnet/rust-libp2p?rev=f426e9a0a0b90e67f19a9dbb5c2f198fff39280d#f426e9a0a0b90e67f19a9dbb5c2f198fff39280d"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "308e4033fd1ac9312c827405d3bf568ae335a7d8248071dc7c75c8c0b64977f9"
 dependencies = [
  "futures",
  "libp2p-core",
@@ -6975,7 +7010,8 @@ dependencies = [
 [[package]]
 name = "multistream-select"
 version = "0.14.0"
-source = "git+https://github.com/hoprnet/rust-libp2p?rev=f426e9a0a0b90e67f19a9dbb5c2f198fff39280d#f426e9a0a0b90e67f19a9dbb5c2f198fff39280d"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1365a5fcbeb5c688f3c849229d06692e27c9af0c16c3126bd1589b680aa39f88"
 dependencies = [
  "bytes",
  "futures",
@@ -8199,7 +8235,8 @@ dependencies = [
 [[package]]
 name = "prost-codec"
 version = "0.4.0"
-source = "git+https://github.com/hoprnet/rust-libp2p?rev=f426e9a0a0b90e67f19a9dbb5c2f198fff39280d#f426e9a0a0b90e67f19a9dbb5c2f198fff39280d"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f1da63327bb7a8c30a2227df7f43379d0a4731a2eb517b0f61416da6c2a3c739"
 dependencies = [
  "asynchronous-codec",
  "bytes",
@@ -8912,7 +8949,8 @@ dependencies = [
 [[package]]
 name = "rw-stream-sink"
 version = "0.5.0"
-source = "git+https://github.com/hoprnet/rust-libp2p?rev=f426e9a0a0b90e67f19a9dbb5c2f198fff39280d#f426e9a0a0b90e67f19a9dbb5c2f198fff39280d"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "57736c2b47f266c94699b56dc7b4f0a5a669ee87e5ef62bc4a54d8e05945353d"
 dependencies = [
  "futures",
  "pin-project",

@@ -26,18 +26,18 @@ let
   outputHashes = {
     "git+https://github.com/NordSecurity/neptun.git?tag=v3.0.8#2a8f5bea15dfbcf789c45c18e93a8b650bf3e56f" =
       "sha256-HTBWQn5pTPjlkEWg7njQzDv0Sa3T6HajyJKg0PnKt5c=";
-    "git+https://github.com/hoprnet/blokli-client?rev=ee9bf4f20fade79f7e4e9af1514495f8a7095e3c#ee9bf4f20fade79f7e4e9af1514495f8a7095e3c" =
-      "sha256-8GGezoH4KpN9QbEBUq85kb1Qil+Yy4TC3OZqicfH3oI=";
-    "git+https://github.com/hoprnet/edge-client.git?branch=feature/core-1581-let-embedders-bind-every-node-socket-to-main#0a0f1aa9343ce61f635d008078f9e69c10c1e534" =
-      "sha256-B4iNL4Pq0WKiGuMPG4uQiCFCwXtKA4Ygv+F2v/NzQ3o=";
-    "git+https://github.com/hoprnet/hopr-impls?rev=5c78db6927803c5e8fab1e3253b2cd1f05046e8f#5c78db6927803c5e8fab1e3253b2cd1f05046e8f" =
-      "sha256-ukjjMZFoPn/yqtwF9CAsC27O6IGgKz1qFcfmNR/ix9c=";
-    "git+https://github.com/hoprnet/hopr-strategy?rev=fa9ea73b1f1c9b91f9da847e633a9e681b120df2#fa9ea73b1f1c9b91f9da847e633a9e681b120df2" =
-      "sha256-MrXmUWtLikDCd211hQYu6ycvLnKdnpwoA2+EJMee54Y=";
+    "git+https://github.com/hoprnet/blokli-client?rev=f0c01ecd16b9178b67a628b5b293a0bc6101ab6a#f0c01ecd16b9178b67a628b5b293a0bc6101ab6a" =
+      "sha256-Wyy6m0uVRvIW7JEclUD3IvX/GB6/3MbyHQ/mIPw57UE=";
+    "git+https://github.com/hoprnet/edge-client.git?branch=feature/core-1581-let-embedders-bind-every-node-socket-to-main#0fc8aefc6b30188dd2f49ee6fbd4ba3b4fe9b1e3" =
+      "sha256-bQwWMiZsrM3Xnth9p3kKln64f/kcfLaTv8R/VB+xh+Q=";
+    "git+https://github.com/hoprnet/hopr-impls?rev=9dbb2f2324d0a52ec973f4611bc945df834639f2#9dbb2f2324d0a52ec973f4611bc945df834639f2" =
+      "sha256-/mrPw3pLbI4rkNhCIMPwXSTxDlsZGFlYDfIFizKVhTA=";
+    "git+https://github.com/hoprnet/hopr-strategy?rev=7be2db515ad2ee8121552bba021fd43c07015b70#7be2db515ad2ee8121552bba021fd43c07015b70" =
+      "sha256-LY6xaXsIHjnjtQAFX4nXwKzD6GBuLR+y5p8P+4coHzg=";
     "git+https://github.com/hoprnet/hoprnet?branch=master#d83aa28ff902a3770ddb955fe1ba6a0305be4042" =
       "sha256-5F5GnxqKkL18dhizlQfHmr9IQVQe+3rdwFilRwVhQ6o=";
-    "git+https://github.com/hoprnet/rust-libp2p?rev=f426e9a0a0b90e67f19a9dbb5c2f198fff39280d#f426e9a0a0b90e67f19a9dbb5c2f198fff39280d" =
-      "sha256-O96vCjvMjtnQXkZ3CLTw52Biok8l+k9xsJ3tJpdeqH4=";
+    "git+https://github.com/hoprnet/rust-libp2p?rev=bb7ce112ec42d7c0065a417eb1271dac916020c2#bb7ce112ec42d7c0065a417eb1271dac916020c2" =
+      "sha256-+aAsqvjis4N3eL3uwXU46VkDnGpKbZHf8ozlv+exBRY=";
   };
 
   builders = nixLib.mkRustBuilders {

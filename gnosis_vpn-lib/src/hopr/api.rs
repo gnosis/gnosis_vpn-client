@@ -66,14 +66,14 @@ pub enum WanFollow {
     NewNode,
 }
 
-/// The node's sockets leave like the worker's own: bound to the WAN interface where [`WanLink::bound_interface`] says so.
+/// The node resolves peers with the WAN servers, never the host's resolver, and on macOS binds where [`WanLink::bound_interface`] says.
 pub fn network_egress(wan: &WanLink) -> Option<NetworkEgress> {
-    let interface = wan.bound_interface()?.to_string();
     if wan.servers.is_empty() {
         return None;
     }
     Some(NetworkEgress {
-        interface,
+        #[cfg(target_os = "macos")]
+        interface: wan.bound_interface()?.to_string(),
         nameservers: wan.servers.clone(),
     })
 }
@@ -89,8 +89,8 @@ impl PacketTransport for PacketPayload {
 
 pub struct Hopr {
     edgli: Arc<edgli::Edgli>,
-    /// The interface edgli bound its sockets to; `None` follows the routing table.
-    egress_interface: Option<String>,
+    /// The egress edgli started with; `None` leaves routing and DNS to the host.
+    start_egress: Option<NetworkEgress>,
     open_listeners: Arc<ListenerJoinHandles>,
     pix_chunks: PixChunks,
     pix_chunk_bytes: u64,
@@ -124,7 +124,7 @@ impl Hopr {
         init_visitor: impl Fn(EdgliInitState) + Send + 'static,
     ) -> Result<Self, HoprError> {
         tracing::debug!("running hopr edge node");
-        let egress_interface = options.network_egress.as_ref().map(|egress| egress.interface.clone());
+        let start_egress = options.network_egress.clone();
         let edge_node = Edgli::new(cfg, keys, blokli_endpoint, options, init_visitor)
             .await
             .map_err(HoprError::Start)?;
@@ -139,7 +139,7 @@ impl Hopr {
             .map_err(|e| HoprError::Construction(format!("no local port for the relayer side-car: {e}")))?;
         Ok(Self {
             edgli: Arc::new(edge_node),
-            egress_interface,
+            start_egress,
             open_listeners: Default::default(),
             pix_chunks,
             pix_chunk_bytes: edgli::strategy::quota_per_ssa(&pix_params),
@@ -155,12 +155,19 @@ impl Hopr {
         &self.pix_chunks
     }
 
-    /// New nameservers apply in place; edgli binds its sockets once, so another interface needs a new node.
+    /// New nameservers apply in place; edgli fixes its egress at start, so gaining one or another interface needs a new node.
     pub fn follow_wan(&self, wan: &WanLink) -> WanFollow {
         let wanted = network_egress(wan);
-        let wanted_interface = wanted.as_ref().map(|egress| egress.interface.clone());
-        if wanted_interface != self.egress_interface {
+        if wanted.is_some() != self.start_egress.is_some() {
             return WanFollow::NewNode;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let wanted_interface = wanted.as_ref().map(|egress| &egress.interface);
+            let start_interface = self.start_egress.as_ref().map(|egress| &egress.interface);
+            if wanted_interface != start_interface {
+                return WanFollow::NewNode;
+            }
         }
         if let Some(egress) = wanted
             && let Err(error) = self.edgli.set_egress_nameservers(&egress.nameservers)
@@ -989,6 +996,36 @@ mod tests {
     async fn resolve_peer_host_drops_addresses_that_must_not_be_routed() {
         let resolver = WanResolver::default();
         assert_eq!(resolve_peer_host(&resolver, "127.0.0.1").await, Some(vec![]));
+    }
+
+    #[test]
+    fn network_egress_needs_wan_servers() {
+        assert_eq!(network_egress(&WanLink::default()), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn network_egress_on_linux_carries_the_wan_servers_only() {
+        let wan = WanLink {
+            interface: Some("eth0".to_string()),
+            servers: vec!["192.0.2.53".parse().unwrap()],
+        };
+        let egress = network_egress(&wan).expect("egress with WAN servers");
+        assert_eq!(egress.nameservers, wan.servers);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn network_egress_on_macos_binds_the_wan_interface() {
+        let wan = WanLink {
+            interface: Some("en0".to_string()),
+            servers: vec!["192.0.2.53".parse().unwrap()],
+        };
+        let egress = network_egress(&wan).expect("egress with WAN servers");
+        assert_eq!(egress.interface, "en0");
+        assert_eq!(egress.nameservers, wan.servers);
+        let unbound = WanLink { interface: None, ..wan };
+        assert_eq!(network_egress(&unbound), None);
     }
 
     #[test]
