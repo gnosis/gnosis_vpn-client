@@ -14,9 +14,9 @@ name = "gnosis_vpn"
 [workspace.dependencies]
 anyhow = { version = "~1.0.104" }
 async-trait = "~0.1.92"
-backon = { version = "~1.6.0" }
+backon = { version = "~1.7.0" }
 base64 = "~0.23.1"
-bytesize = "~2.7.0"
+bytesize = "~2.9.0"
 cfg-if = "~1.0.5"
 clap = { version = "~4.6.7", features = ["derive", "env"] }
 clap_complete = "~4.6.11"
@@ -53,7 +53,7 @@ mnl = "~0.3.1"
 neptun = { git = "https://github.com/NordSecurity/neptun.git", tag = "v3.0.8" }
 nftnl = "~0.9.4"
 notify = "~8.2.0"
-parking_lot = "~0.12.5"
+parking_lot = "~0.13.0"
 pfctl = "~0.7.0"
 ping = { version = "~0.10.0", features = ["tokio"] }
 pnet_datalink = "~0.35.0"
@@ -63,13 +63,13 @@ rtnetlink = "~0.24.0"
 rustix = { version = "~1.1.5", features = ["fs", "net", "pipe", "stdio"] }
 semver = { version = "~1.0.28", features = ["serde"] }
 serde = { version = "~1.0.229", features = ["derive"] }
-serde-saphyr = "~2.1.0"
+serde-saphyr = "~2.2.0"
 serde_json = "~1.0.151"
-serde_with = "~3.24.0"
+serde_with = "~3.25.0"
 sha3 = "~0.12.0"
 tempfile = "~3.27.0"
 thiserror = "~2.0.21"
-tikv-jemallocator = "~0.7.0"
+tikv-jemallocator = "~0.8.0"
 tokio = { version = "~1.54.1", features = ["full"] }
 tokio-util = { version = "~0.7.19", features = ["rt"] }
 toml = "~1.2.0"
