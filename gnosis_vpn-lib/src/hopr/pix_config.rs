@@ -218,6 +218,7 @@ impl PixConfig {
             ..pool
         };
         edgli::strategy::PixEntryConfig {
+            pool_id: edgli::strategy::PixPoolId::ORIGINAL,
             strategy: edgli::strategy::PixEntryStrategy {
                 price_per_byte: self.price_per_byte,
                 max_ssa_allocation: self.max_ssa_allocation,
