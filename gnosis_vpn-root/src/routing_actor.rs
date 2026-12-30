@@ -173,11 +173,14 @@ impl Actor {
                 }
             }
             Msg::DisableKillswitch => {
-                self.applied_policy = None;
+                let was_armed = self.applied_policy.take().is_some();
                 if let Err(error) = self.firewall.reset_policy() {
                     tracing::warn!(?error, "failed to disable killswitch on disconnect");
                 } else {
                     routing::sweep::clear_killswitch();
+                    if was_armed {
+                        tracing::info!("killswitch lifted");
+                    }
                 }
                 Some(MonitorAction::Stop)
             }
@@ -423,6 +426,9 @@ impl Actor {
         .map_err(|e| e.to_string());
         match result {
             Ok(()) => {
+                if is_first_arm {
+                    tracing::info!("killswitch armed");
+                }
                 // Floor only; the expiring tier is re-added on every refresh.
                 self.applied_policy = Some(AppliedPolicy {
                     tunnel,
@@ -458,6 +464,9 @@ impl Actor {
             tracing::warn!(?error, "failed to reset killswitch policy on shutdown");
         } else {
             routing::sweep::clear_killswitch();
+            if self.applied_policy.take().is_some() {
+                tracing::info!("killswitch lifted");
+            }
         }
     }
 }
