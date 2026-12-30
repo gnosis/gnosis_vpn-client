@@ -217,6 +217,8 @@ pub struct Core {
     connect_retries: Option<ExponentialBackoff>,
     /// Takes over from `connect_retries` for payment blockers only; reset with it.
     unfunded_retries: Option<ExponentialBackoff>,
+    /// Generation of the failed attempt that waits for data instead of a timer.
+    waiting_for_data: Option<u64>,
     /// What holds the connect up; kept across in-place retries so the count spans them.
     connect_issue: Option<ipc::ConnectIssue>,
     /// Bumped on every connection teardown so an already-queued RetryConnect of an older attempt is dropped.
@@ -440,6 +442,7 @@ impl Core {
             pix_hold_failures: PixHoldFailures::default(),
             connect_retries: None,
             unfunded_retries: None,
+            waiting_for_data: None,
             connect_issue: None,
             start_retries: None,
             start_issue: None,
@@ -524,6 +527,7 @@ impl Core {
                     self.sync_exit_quality_log();
                     self.sync_network_probing();
                     self.sync_pix_deposit_hold();
+                    self.resume_with_data(&results_sender);
                     self.sync_refuel_reach();
                     self.sync_other_vpn_watch(&results_sender);
                 }
@@ -539,6 +543,7 @@ impl Core {
                     self.sync_exit_quality_log();
                     self.sync_network_probing();
                     self.sync_pix_deposit_hold();
+                    self.resume_with_data(&results_sender);
                     self.sync_refuel_reach();
                     self.sync_other_vpn_watch(&results_sender);
                 }
@@ -1629,6 +1634,17 @@ impl Core {
                     return true;
                 }
                 match self.phase.clone() {
+                    Phase::Connecting(conn)
+                        if self.target.as_deref() == Some(conn.destination.connect_id.as_str())
+                            && self.needs_data(&conn) =>
+                    {
+                        tracing::info!(%conn, "out of data - reconnecting once there is some");
+                        self.waiting_for_data = Some(generation);
+                        let kind = ipc::ConnectIssueKind::InsufficientFunds;
+                        if self.connect_issue.as_ref().is_none_or(|issue| issue.kind != kind) {
+                            self.note_connect_issue(kind, "no data left to pay the exit".to_string());
+                        }
+                    }
                     Phase::Connecting(conn) if self.target.as_deref() == Some(conn.destination.connect_id.as_str()) => {
                         let device_lost = conn.pump_exit.as_ref().is_some_and(|exit| exit.device_lost);
                         self.reconnect_in_place(conn, !device_lost, results_sender).await;
@@ -3858,7 +3874,7 @@ impl Core {
         self.close_relayer_sidecar(&conn);
         self.recent_exits.restart_pump();
         let resume = connection::up::Resume::try_from(&conn).map(|mut resume| {
-            resume.paid_pseudonym = self.paid_pseudonym(&conn).or(conn.unoffered_paid_pseudonym);
+            resume.paid_pseudonym = self.resumable_paid_pseudonym(&conn);
             resume
         });
         let carried_over = resume.as_ref().ok().and_then(|resume| resume.paid_pseudonym);
@@ -3887,6 +3903,24 @@ impl Core {
             Err(reason) => tracing::debug!(reason, "reconnecting with a fresh key"),
         }
         self.act_on_target(results_sender);
+    }
+
+    /// The session the next attempt can resume without paying again.
+    fn resumable_paid_pseudonym(&self, conn: &connection::up::Up) -> Option<HoprPseudonym> {
+        self.paid_pseudonym(conn).or(conn.unoffered_paid_pseudonym)
+    }
+
+    /// No attempt can succeed before a top-up.
+    fn needs_data(&self, conn: &connection::up::Up) -> bool {
+        self.out_of_data() && self.resumable_paid_pseudonym(conn).is_none()
+    }
+
+    fn resume_with_data(&mut self, results_sender: &mpsc::Sender<Results>) {
+        let has_data = !self.out_of_data();
+        if self.waiting_for_data.take_if(|_| has_data) == Some(self.connection_generation) {
+            tracing::info!("data available again - reconnecting");
+            self.spawn_connect_retry(results_sender, Duration::ZERO);
+        }
     }
 
     fn paid_pseudonym(&self, conn: &connection::up::Up) -> Option<HoprPseudonym> {
@@ -6066,6 +6100,121 @@ mod tests {
         let issue = core.connect_issue.as_ref().expect("connect issue noted");
         assert_eq!(issue.kind, ipc::ConnectIssueKind::PaymentFailed);
         assert_eq!(issue.attempts, 6);
+        core.cancel_on_shutdown.cancel();
+    }
+
+    /// A settled channel list and `funds` in the PIX pool at 1 wei a byte, of which one is kept.
+    async fn read_funds(core: &mut Core, results: &mpsc::Sender<Results>, funds: u64) {
+        core.ideal_balance_recommendation = Some(recommendation(0));
+        for _ in 0..4 {
+            let caps = balance::CapacityAllocations {
+                exit_traffic: balance::ExitTrafficFunds::new(wxhopr(funds), wxhopr(1)),
+                ..Default::default()
+            };
+            core.on_results(Results::CapacityAllocations { res: Ok(caps) }, results)
+                .await;
+        }
+    }
+
+    async fn fire_connect_retry(core: &mut Core, results: &mpsc::Sender<Results>) {
+        let generation = core.connection_generation;
+        core.on_results(Results::RetryConnect { generation }, results).await;
+    }
+
+    #[tokio::test]
+    async fn a_failed_attempt_out_of_data_waits_for_a_top_up() {
+        let TestCore {
+            mut core, _state_home, ..
+        } = fresh_core().await;
+        let (results, mut from_tasks) = mpsc::channel(64);
+        read_funds(&mut core, &results, 1).await;
+        assert!(core.out_of_data());
+        let err = connection::up::Error::Runtime("boom".to_string());
+        assert!(fail_connecting(&mut core, &results, err).await);
+        let generation = core.connection_generation;
+
+        fire_connect_retry(&mut core, &results).await;
+        core.resume_with_data(&results);
+
+        assert!(matches!(core.phase, Phase::Connecting(_)), "no new attempt");
+        assert_eq!(core.waiting_for_data, Some(generation));
+        let issue = core.connect_issue.as_ref().expect("connect issue noted");
+        assert_eq!(issue.kind, ipc::ConnectIssueKind::InsufficientFunds);
+        assert_eq!(issue.attempts, 1, "the wait is not another failure");
+
+        read_funds(&mut core, &results, 100).await;
+        core.resume_with_data(&results);
+
+        assert_eq!(core.waiting_for_data, None);
+        let retried = async {
+            loop {
+                if let Some(Results::RetryConnect { generation }) = from_tasks.recv().await {
+                    return generation;
+                }
+            }
+        };
+        let retried = time::timeout(Duration::from_secs(1), retried).await;
+        assert_eq!(retried.expect("retried at once, not on a timer"), generation);
+        fire_connect_retry(&mut core, &results).await;
+        assert!(matches!(core.phase, Phase::HoprRunning), "a new attempt");
+        core.cancel_on_shutdown.cancel();
+    }
+
+    #[tokio::test]
+    async fn data_running_out_before_the_retry_is_reported() {
+        let TestCore {
+            mut core,
+            results,
+            _state_home,
+            ..
+        } = fresh_core().await;
+        let err = connection::up::Error::Runtime("boom".to_string());
+        assert!(fail_connecting(&mut core, &results, err).await);
+        read_funds(&mut core, &results, 1).await;
+
+        fire_connect_retry(&mut core, &results).await;
+
+        let issue = core.connect_issue.as_ref().expect("connect issue noted");
+        assert_eq!(issue.kind, ipc::ConnectIssueKind::InsufficientFunds);
+        core.cancel_on_shutdown.cancel();
+    }
+
+    #[tokio::test]
+    async fn a_paid_session_is_resumed_even_out_of_data() {
+        use edgli::hopr_lib::api::types::crypto_random::Randomizable;
+        let TestCore {
+            mut core,
+            results,
+            _state_home,
+            ..
+        } = fresh_core().await;
+        read_funds(&mut core, &results, 1).await;
+        let mut conn = connected_with_key("exit");
+        conn.unoffered_paid_pseudonym = Some(HoprPseudonym::random());
+        core.target = Some(conn.destination.connect_id.clone());
+        core.phase = Phase::Connecting(conn);
+
+        fire_connect_retry(&mut core, &results).await;
+
+        assert_eq!(core.waiting_for_data, None);
+        assert!(core.resume.is_some_and(|resume| resume.paid_pseudonym.is_some()));
+        core.cancel_on_shutdown.cancel();
+    }
+
+    #[tokio::test]
+    async fn a_top_up_leaves_an_attempt_that_replaced_the_waiting_one_alone() {
+        let TestCore {
+            mut core, _state_home, ..
+        } = fresh_core().await;
+        let (results, mut from_tasks) = mpsc::channel(64);
+        core.waiting_for_data = Some(core.connection_generation);
+        core.connection_generation += 1;
+
+        core.resume_with_data(&results);
+        tokio::task::yield_now().await;
+
+        assert_eq!(core.waiting_for_data, None);
+        assert!(from_tasks.try_recv().is_err());
         core.cancel_on_shutdown.cancel();
     }
 

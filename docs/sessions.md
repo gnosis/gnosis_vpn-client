@@ -112,6 +112,8 @@ for client-triggered reconnects.
 - Two exceptions keep the tunnel up instead: a stall while the exit awaits PIX payment and still
   answers is held (`judge_stall`, [up/mod.rs](../gnosis_vpn-lib/src/connection/up/mod.rs)), and
   nothing reconnects while the node is out of data (`out_of_data`, [core/mod.rs](../gnosis_vpn-lib/src/core/mod.rs)).
+- A failed attempt out of data waits for a top-up instead of a retry timer (`needs_data`), unless it
+  has a paid session to resume.
 - Runs past `COUNTER_STALL_MARKER` (16 s) log `inbound stall ended on its own … crossed_marker`;
   count those before lowering the trigger.
 - The ping-strike path (10 s interval, 15 s timeout, 3 failures) stays as the idle-tunnel
