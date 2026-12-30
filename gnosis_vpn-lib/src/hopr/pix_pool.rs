@@ -26,14 +26,13 @@ impl PixPool {
     pub fn of(reactor: &edgli::ReactorHandle) -> Option<Self> {
         #[cfg(feature = "pix-curvy")]
         return reactor
-            .pix_float
-            .clone()
-            .zip(reactor.pix_deposits.clone())
-            .zip(reactor.pix_deposit_cancel.clone())
-            .map(|((float, hold), cancel)| Self {
-                float,
-                hold,
-                cancel,
+            .pix_pools
+            .get(&edgli::strategy::PixPoolId::ORIGINAL)
+            .cloned()
+            .map(|pool| Self {
+                float: pool.float,
+                hold: pool.deposits,
+                cancel: pool.deposit_cancel,
                 reserve: reactor.safe_reserve.clone(),
                 freeze: reactor.channel_freeze.clone(),
             });
