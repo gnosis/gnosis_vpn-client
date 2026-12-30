@@ -26,8 +26,8 @@ let
   outputHashes = {
     "git+https://github.com/NordSecurity/neptun.git?tag=v3.0.8#2a8f5bea15dfbcf789c45c18e93a8b650bf3e56f" =
       "sha256-HTBWQn5pTPjlkEWg7njQzDv0Sa3T6HajyJKg0PnKt5c=";
-    "git+https://github.com/hoprnet/edge-client.git?branch=mj/pix-last-session#4ced2ad257d8a7b379900ce17307950724e6072e" =
-      "sha256-IFMCBNyGgMIzNbXjf8poiz9Gt4PRpXN3vmWZqZ/Ii3o=";
+    "git+https://github.com/hoprnet/edge-client.git?branch=mj/pix-last-session#a4dba22d6d63591aa8892e00bc4655a89264dcc6" =
+      "sha256-jiJhfavir1/07ZVIYBkV+s97Pxtj4fuBVFA3dVsfUSw=";
     "git+https://github.com/hoprnet/hoprnet?branch=master#d83aa28ff902a3770ddb955fe1ba6a0305be4042" =
       "sha256-5F5GnxqKkL18dhizlQfHmr9IQVQe+3rdwFilRwVhQ6o=";
   };

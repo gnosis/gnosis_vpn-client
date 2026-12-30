@@ -334,13 +334,13 @@ path    = { hops = 1 }
 # data left is all wxHOPR beyond the Activation Fee: one funding_top_up and the opening stake of min_open_channels channels, times activation_fee_multiplier
 # while a top-up may still be needed for it, funding_top_up of the Safe is kept from the channels; the last top-up may use part of the Activation Fee, so any data left pays for one more session
 # with none left, nothing is paid to exits and no channel is opened, topped up or closed
-# PIX pool balance below which a top-up is shielded, raised to two session deposits if lower; keep it at most half of funding_top_up; default: 2 wxHOPR
-# funding_min_available = "2 wxHOPR"
+# PIX pool balance below which a top-up is shielded, raised to two session deposits if lower; keep it at most half of funding_top_up; default: 17.675 wxHOPR
+# funding_min_available = "17.675 wxHOPR"
 # wxHOPR one top-up shields from the Safe, gross of the shield fee; default: 35.35 wxHOPR
 # funding_top_up = "35.35 wxHOPR"
 # also top up once at startup; default: true
 # fund_at_startup = true
-# while a top-up may still be needed for the data left and the Safe can't cover it, close the worst channels until it can; one channel always stays; default: true
+# while the PIX pool holds less than funding_top_up, a top-up may still be needed for the data left and the Safe can't cover it, close the worst channels until it can; one channel always stays; default: true
 # reclaim_channels = true
 # scales the Activation Fee, the wxHOPR kept from data: one funding_top_up and the opening stake of min_open_channels channels; the default makes it 10 GiB at 9 gwei wxHOPR per byte; default: 0.87573
 # activation_fee_multiplier = 0.87573

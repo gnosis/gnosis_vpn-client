@@ -150,9 +150,9 @@ impl PixConfig {
         edgli::strategy::PixEntryPool::default().max_deposit_tracking_time
     }
 
-    /// About three deposits of 0.66 wxHOPR, well under half of `funding_top_up` as upstream asks.
+    /// Half of the default `funding_top_up`, the most upstream recommends; leaves room for the relayer's fee.
     fn default_funding_min_available() -> HoprBalance {
-        "2 wxHOPR".parse().expect("default funding floor is valid")
+        "17.675 wxHOPR".parse().expect("default funding floor is valid")
     }
 
     /// The GNO-1151 onboarding PIX pool funding.

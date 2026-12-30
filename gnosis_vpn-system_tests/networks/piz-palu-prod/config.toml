@@ -4,7 +4,7 @@ version = 7
 
 [pix_strategy]
 deposit_buffer_period     = "500ms"
-funding_min_available     = "6 wxHOPR"
+funding_min_available     = "17.675 wxHOPR"
 funding_top_up            = "35.35 wxHOPR"
 max_deposit_retries       = 3
 max_deposit_tracking_time = "3m"
